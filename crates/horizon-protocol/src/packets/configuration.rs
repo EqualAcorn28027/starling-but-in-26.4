@@ -37,8 +37,37 @@ packet!(ResourcePackPush {
 /// Vanilla's cookie payloads are `ByteBufCodecs.byteArray(5120)`.
 pub const MAX_COOKIE: usize = 5120;
 packet!(StoreCookie { key: String => Ident, payload: Vec<u8> => crate::buf::BytesN<MAX_COOKIE> });
-packet!(Transfer { host: String => Str, port: i32 => VarInt });
+// `ClientboundTransferPacket`'s `properties` (`ByteBufCodecs.map`): string to
+// string, appended to the target server's intention host as `?key=value`.
+// A transfer without properties reads an empty map, as 26.3 servers sent.
+packet!(Transfer {
+    host: String => Str,
+    port: i32 => VarInt,
+    properties: Vec<(String, String)> => TransferProperties,
+});
 packet!(UpdateEnabledFeatures { features: Vec<String> => List<Ident> });
+/// `ByteBufCodecs.map(HashMap::new, STRING_UTF8, STRING_UTF8)`: a VarInt count,
+/// then that many string pairs with no cap beyond the packet's own limit.
+pub struct TransferProperties;
+impl Codec<Vec<(String, String)>> for TransferProperties {
+    fn read(r: &mut Reader) -> Result<Vec<(String, String)>> {
+        let n = r.count(i32::MAX as usize)?;
+        let mut out = Vec::with_capacity(r.initial_capacity(n));
+        for _ in 0..n {
+            let key = Str::read(r)?;
+            let value = Str::read(r)?;
+            out.push((key, value));
+        }
+        Ok(out)
+    }
+    fn write(v: &Vec<(String, String)>, w: &mut Writer) {
+        w.varint(v.len() as i32);
+        for (key, value) in v {
+            w.string(key);
+            w.string(value);
+        }
+    }
+}
 packet!(TagEntry { name: String => Ident, ids: Vec<i32> => List<VarInt> });
 packet!(RegistryTags { registry: String => Ident, tags: Vec<TagEntry> => List<TagEntry> });
 packet!(
@@ -165,6 +194,7 @@ packet_enum!(Clientbound, crate::ids::configuration::clientbound {
     ServerLinks(ServerLinks) = SERVER_LINKS,
     ShowDialog(ShowDialog) = SHOW_DIALOG,
     CodeOfConduct(CodeOfConduct) = CODE_OF_CONDUCT,
+    Commands(crate::packets::play::Commands) = COMMANDS,
 });
 
 /// ClientInformation.
@@ -417,6 +447,29 @@ mod tests {
                 dialog: Tag::compound([("type", Tag::String("minecraft:notice".into()))]),
             }),
             Clientbound::ClearDialog(Empty),
+            Clientbound::Transfer(Transfer {
+                host: "example.net".into(),
+                port: 25565,
+                properties: vec![("_id".into(), "@other".into())],
+            }),
+            Clientbound::Transfer(Transfer {
+                host: "example.net".into(),
+                port: 25565,
+                properties: vec![],
+            }),
+            Clientbound::Commands(crate::packets::play::Commands {
+                nodes: vec![crate::packets::play::CommandNode {
+                    kind: 0,
+                    executable: false,
+                    restricted: false,
+                    children: vec![],
+                    redirect: None,
+                    name: String::new(),
+                    parser: None,
+                    suggestions: None,
+                }],
+                root: 0,
+            }),
         ] {
             round_trip(p, Clientbound::encode, Clientbound::decode);
         }

@@ -960,6 +960,12 @@ impl ClientSession {
     ) -> Result<Option<Vec<u8>>> {
         let v = self.version;
         let _client_ids = ClientIds(CLIENT_IDS.replace(v.ids()));
+        // 26.4 ends login_finished with the connection options; older clients never saw them.
+        if v.at_most(ServerVersion::V26_2)
+            && (state, id) == (State::Login, packet_ids::login::clientbound::LOGIN_FINISHED)
+        {
+            payload.pop();
+        }
         // 1.21.2 reworked the recipe book (recipe displays, no ids a 1.21.1 client knows): a 1.21.1 client gets no
         // recipe book, so its update_recipes and place_ghost_recipe are not sent. Its recipe_book_add, _remove and
         // _settings have no 1.21.1 id at all (the id tables drop them).
@@ -4083,9 +4089,11 @@ mod tests {
             });
             let sent = s.clientbound(&p.encode()).unwrap().unwrap();
             let mut r = Reader::new(&sent);
-            // block_update: 8 in both.
+            // block_update: 8 before 26.4, whose add_entity_motion moved it to 9.
             assert_eq!(r.varint().unwrap(), 8);
-            match play::Clientbound::decode(8, r.rest()).unwrap() {
+            match play::Clientbound::decode(crate::ids::play::clientbound::BLOCK_UPDATE, r.rest())
+                .unwrap()
+            {
                 play::Clientbound::BlockUpdate(b) => b.state,
                 other => panic!("{other:?}"),
             }

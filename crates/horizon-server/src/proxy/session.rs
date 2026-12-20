@@ -255,6 +255,9 @@ fn finish_login(
                 properties: who.properties.clone(),
             },
             session: who.uuid,
+            // 26.4: the options this finishes the login with — compression,
+            // whose threshold was already sent, or nothing else.
+            options: u8::from(inner.compression >= 0) * login::FLAG_COMPRESSION,
         })
         .encode(),
     )?;

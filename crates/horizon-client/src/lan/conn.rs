@@ -23,7 +23,10 @@ use crate::text::Text;
 use horizon_protocol::{
     PROTOCOL_VERSION,
     connection::{ConnWriter, Connection, Counters},
-    crypto::{offline_uuid, server_hash, uuid_string},
+    crypto::{offline_uuid, random_bytes, uuid_string},
+    crypto::session::{
+        KeyPair, PublicPeerInfo, SERVER_SIDE, SessionCommonInfo, SessionKeyExchange,
+    },
     packets::{
         Empty,
         configuration::{self as cfg, ClientInformation, KnownPack},
@@ -1652,10 +1655,11 @@ fn lost(shared: &Shared, user: &str, text: &str) {
 /// UNIQUE_THREAD_ID: the User Authenticator threads are numbered from 1.
 static AUTHENTICATORS: AtomicU32 = AtomicU32::new(0);
 
-/// ServerLoginPacketListenerImpl.handleKey and the User Authenticator
-/// thread: check the client's answer to the encryption request, encrypt the
-/// connection, and ask the session service whether the player joined with
-/// this server's hash. The profile, or the text of the refusal.
+/// ServerLoginPacketListenerImpl.handleHello's key establishment and
+/// handleKey: a fresh X25519 exchange per login, the client's signature over
+/// it, the encryption after the client's acknowledgement, and the session
+/// service's verdict. The profile, or the text of the refusal.
+#[allow(clippy::too_many_arguments)]
 fn authenticate(
     c: &mut Connection,
     shared: &Shared,
@@ -1665,13 +1669,22 @@ fn authenticate(
     user: &str,
 ) -> Result<Result<(u128, Vec<login::Property>), String>, String> {
     let e = |e: horizon_protocol::Error| e.to_string();
-    let mut challenge = [0u8; 4];
-    horizon_protocol::crypto::random_bytes(&mut challenge).map_err(e)?;
+    let mut salt = [0u8; 8];
+    random_bytes(&mut salt).map_err(e)?;
+    let exchange = SessionKeyExchange::server_side(
+        SessionCommonInfo {
+            protocol_version: PROTOCOL_VERSION,
+            salt: i64::from_be_bytes(salt),
+            authentication_requested: true,
+        },
+        "server",
+        KeyPair::generate(),
+    );
     c.send(
-        &login::Clientbound::Hello(login::Hello {
-            server_id: String::new(),
-            public_key: online.public_der.clone(),
-            challenge: challenge.to_vec(),
+        &login::Clientbound::Key(login::Key {
+            salt: i64::from_be_bytes(salt),
+            server_id: "server".into(),
+            public_key: exchange.encoded_public().to_vec(),
             should_authenticate: true,
         })
         .encode(),
@@ -1682,19 +1695,17 @@ fn authenticate(
         login::Serverbound::Key(k) => k,
         _ => return Err("Unexpected packet during login".into()),
     };
-    // ServerboundKeyPacket.isChallengeValid and getSecretKey.
+    // ServerLoginPacketListenerImpl.handleKey: the signature decides.
     let protocol_error = || "Protocol error".to_owned();
-    if online.key.decrypt(&key.challenge).ok().as_deref() != Some(&challenge[..]) {
+    let peer = PublicPeerInfo::new(&key.client_key, name).map_err(|_| protocol_error())?;
+    let session_keys = exchange
+        .create_session_keys(peer)
+        .map_err(|_| protocol_error())?;
+    // `MessageDigest.isEqual`: the comparison must not leak timing.
+    if session_keys.compute_integrity_digest() != key.signature {
         return Err(protocol_error());
     }
-    let secret: [u8; 16] = online
-        .key
-        .decrypt(&key.key)
-        .ok()
-        .and_then(|s| s.try_into().ok())
-        .ok_or_else(protocol_error)?;
-    let digest = server_hash("", &secret, &online.public_der);
-    c.enable_encryption(&secret);
+    let digest = session_keys.compute_keys_authentication_digest();
     let thread = format!(
         "User Authenticator #{}",
         AUTHENTICATORS.fetch_add(1, Ordering::Relaxed) + 1
@@ -1710,6 +1721,28 @@ fn authenticate(
             log(
                 "INFO",
                 &format!("UUID of player {name} is {}", uuid_string(profile.uuid)),
+            );
+            // applyConnectionEncryption, then handleOptionsEnabled: the read
+            // side turns on after the client's acknowledgement, the write
+            // side with it, so the acknowledgement arrives unencrypted.
+            c.send(
+                &login::Clientbound::ApplyOptions(login::ApplyOptions {
+                    options: login::FLAG_ENCRYPTION,
+                })
+                .encode(),
+            )
+            .map_err(e)?;
+            let (id, payload) = c.recv().map_err(e)?;
+            match login::Serverbound::decode(id, &payload).map_err(e)? {
+                login::Serverbound::OptionsApplied(_) => {}
+                _ => return Err("unexpected packet during login".into()),
+            }
+            let (server_to_client, client_to_server) = session_keys.generate_iv_pair();
+            c.enable_session_encryption(
+                session_keys.outbound_stream_key(SERVER_SIDE),
+                session_keys.inbound_stream_key(SERVER_SIDE),
+                &server_to_client,
+                &client_to_server,
             );
             Ok(Ok((profile.uuid, profile.properties)))
         }
@@ -2214,6 +2247,9 @@ fn configure(
                 properties: properties.clone(),
             },
             session: uuid,
+            // 26.4: the options the login ends with — the compression whose
+            // threshold was just sent, or nothing.
+            options: u8::from(threshold >= 0 && !c.is_memory()) * login::FLAG_COMPRESSION,
         })
         .encode(),
     )

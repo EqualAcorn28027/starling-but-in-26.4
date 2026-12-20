@@ -93,6 +93,12 @@ packet!(AddEntity {
     data: i32 => VarInt,
 });
 packet!(Animate { id: i32 => VarInt, action: u8 => UByte });
+// `ClientboundAddEntityMotionPacket` (new in 26.4): the impulse to add to a
+// just-spawned entity's motion, `Vec3.LP_STREAM_CODEC` (`LpVec3`).
+packet!(AddEntityMotion {
+    id: i32 => VarInt,
+    impulse: [f64; 3] => LpVec3,
+});
 packet!(BlockChangedAck { sequence: i32 => VarInt });
 packet!(
     /// ClientboundSelectAdvancementsTabPacket: the advancement tab the server keeps for the
@@ -1088,6 +1094,7 @@ impl Codec<Vec<(i32, i32, i32)>> for StatList {
 packet_enum!(Clientbound, crate::ids::play::clientbound {
     BundleDelimiter(Empty) = BUNDLE_DELIMITER,
     AddEntity(AddEntity) = ADD_ENTITY,
+    AddEntityMotion(AddEntityMotion) = ADD_ENTITY_MOTION,
     Animate(Animate) = ANIMATE,
     AwardStats(AwardStats) = AWARD_STATS,
     BlockChangedAck(BlockChangedAck) = BLOCK_CHANGED_ACK,

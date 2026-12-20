@@ -1043,7 +1043,10 @@ fn join(o: &Options, name: &str, far: &far::Far) -> Result<Connection, String> {
                 break;
             }
             login::Clientbound::Disconnect(p) => return Err(format!("refused: {}", p.reason_json)),
-            login::Clientbound::Hello(_) => {
+            login::Clientbound::Key(_) => {
+                return Err("the server is in online mode; bots need online-mode=false".into());
+            }
+            login::Clientbound::ApplyOptions(_) => {
                 return Err("the server is in online mode; bots need online-mode=false".into());
             }
             login::Clientbound::CustomQuery(p) => c

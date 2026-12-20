@@ -271,6 +271,7 @@ mod tests {
             .unwrap();
         let mut zeroed = profile;
         zeroed.extend_from_slice(&[0; 16]);
+        zeroed.push(0); // 26.4's connection options: none to give.
         assert_eq!(back, zeroed);
         assert!(clientbound(State::Login, id, &[0; 15]).is_err());
     }

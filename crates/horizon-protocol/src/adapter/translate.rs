@@ -436,6 +436,11 @@ pub fn serverbound(
         return renumbered(id, payload.to_vec());
     };
     use packet_ids::play::serverbound as sb;
+    if state == State::Login && id == packet_ids::login::serverbound::KEY {
+        // The 26.4 X25519 answer means nothing to an older server: its RSA
+        // handshake cannot be honored (see v1_20_3's clientbound login note).
+        return Ok(None);
+    }
     if session.version.at_most(ServerVersion::V1_20_2) {
         if matches!(
             (state, id),
@@ -1523,6 +1528,7 @@ pub(crate) mod v26_1 {
             (State::Login, packet_ids::login::clientbound::LOGIN_FINISHED) => {
                 let mut body = payload.to_vec();
                 body.extend_from_slice(&[0; 16]);
+                body.push(0);
                 Some(body)
             }
             (State::Play, cb::LOGIN) => Some(login(

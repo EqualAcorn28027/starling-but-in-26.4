@@ -20,6 +20,11 @@ getrandom = "0.3"
 sha1 = "0.10"
 # Secure chat: SHA256withRSA message signatures.
 sha2 = "0.10"
+# 26.4's key establishment: X25519 agreement and HKDF-SHA256 key schedule
+# (crypto/session.rs, `SessionKeyExchange`).
+x25519-dalek = { version = "2.0.1", default-features = false, features = ["alloc", "static_secrets"] }
+hkdf = "0.12.4"
+hmac = "0.12.1"
 # AES-NI at run time on x86 for the connection cipher (crypto/blocks.rs).
 aes = "0.8.4"
 socket2 = { version = "0.5", features = ["all"] }

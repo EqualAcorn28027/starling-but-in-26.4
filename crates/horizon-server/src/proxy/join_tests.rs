@@ -162,6 +162,7 @@ fn serve(stream: TcpStream, seen: &Mutex<Seen>, secret: &[u8]) -> Result<(), wir
                 properties: vec![],
             },
             session: uuid,
+            options: 0,
         })
         .encode(),
     )?;

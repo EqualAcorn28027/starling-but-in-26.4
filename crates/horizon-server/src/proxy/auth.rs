@@ -3,7 +3,10 @@
 //! lan/conn.rs, without a connection to the account service's other endpoints).
 
 use super::wire::{
-    Connection, RsaPrivateKey, login, offline_uuid, random_bytes, server_hash, translated_json,
+    Connection, PROTOCOL_VERSION, login, offline_uuid, random_bytes, session, translated_json,
+};
+use session::{
+    KeyPair, PublicPeerInfo, SERVER_SIDE, SessionCommonInfo, SessionKeyExchange,
 };
 use std::{
     sync::Mutex,
@@ -27,19 +30,19 @@ pub struct Profile {
     pub properties: Vec<login::Property>,
 }
 
-/// Online mode's key pair, made once.
+/// Online mode's X25519 key pair and salt, made once.
 pub struct Keys {
-    key: RsaPrivateKey,
-    public_der: Vec<u8>,
+    key: KeyPair,
+    salt: i64,
 }
 
 impl Keys {
     pub fn generate() -> Result<Self, String> {
-        let key = RsaPrivateKey::generate(1024)
-            .map_err(|e| format!("Failed to generate key pair: {e}"))?;
+        let mut salt = [0u8; 8];
+        random_bytes(&mut salt).map_err(|e| format!("Failed to generate a salt: {e}"))?;
         Ok(Self {
-            public_der: key.public_der(),
-            key,
+            key: KeyPair::generate(),
+            salt: i64::from_be_bytes(salt),
         })
     }
 }
@@ -64,13 +67,24 @@ pub fn profile(
             properties: Vec::new(),
         }));
     };
-    let mut challenge = [0u8; 4];
-    random_bytes(&mut challenge).map_err(e)?;
+    // The 26.4 key establishment: the server offers an X25519 key and a salt
+    // (`ServerLoginPacketListenerImpl.handleHello`), the client answers with
+    // its own key and an HMAC signature over the whole exchange, and the
+    // stream keys and IVs derive from the agreement (`SessionKeyExchange`).
+    let exchange = SessionKeyExchange::server_side(
+        SessionCommonInfo {
+            protocol_version: PROTOCOL_VERSION,
+            salt: keys.salt,
+            authentication_requested: true,
+        },
+        "server",
+        keys.key.clone(),
+    );
     c.send(
-        &login::Clientbound::Hello(login::Hello {
-            server_id: String::new(),
-            public_key: keys.public_der.clone(),
-            challenge: challenge.to_vec(),
+        &login::Clientbound::Key(login::Key {
+            salt: keys.salt,
+            server_id: "server".into(),
+            public_key: exchange.encoded_public().to_vec(),
             should_authenticate: true,
         })
         .encode(),
@@ -81,18 +95,39 @@ pub fn profile(
         login::Serverbound::Key(k) => k,
         _ => return Err("Unexpected packet during login".into()),
     };
-    if keys.key.decrypt(&key.challenge).ok().as_deref() != Some(&challenge[..]) {
-        return Err("Protocol error".into());
+    let protocol_error = || "Protocol error".to_owned();
+    let peer = PublicPeerInfo::new(&key.client_key, name).map_err(|_| protocol_error())?;
+    let session_keys = exchange.create_session_keys(peer).map_err(|_| protocol_error())?;
+    // `MessageDigest.isEqual`: the comparison must not leak timing.
+    let signature = session_keys.compute_integrity_digest();
+    if signature != key.signature {
+        return Err(protocol_error());
     }
-    let secret: [u8; 16] = keys
-        .key
-        .decrypt(&key.key)
-        .ok()
-        .and_then(|s| s.try_into().ok())
-        .ok_or("Protocol error")?;
-    let digest = server_hash("", &secret, &keys.public_der);
-    c.enable_encryption(&secret);
-    Ok(match has_joined(name, &digest) {
+    let digest = session_keys.compute_keys_authentication_digest();
+    // The account service's answer decides whether the player gets in at all;
+    // the encryption only switches on after the client's acknowledgement
+    // (`applyConnectionEncryption`, then `handleOptionsEnabled`).
+    let joined = has_joined(name, &digest);
+    c.send(
+        &login::Clientbound::ApplyOptions(login::ApplyOptions {
+            options: login::FLAG_ENCRYPTION,
+        })
+        .encode(),
+    )
+    .map_err(e)?;
+    let (id, payload) = c.recv().map_err(e)?;
+    match login::Serverbound::decode(id, &payload).map_err(e)? {
+        login::Serverbound::OptionsApplied(_) => {}
+        _ => return Err("Unexpected packet during login".into()),
+    }
+    let (server_to_client, client_to_server) = session_keys.generate_iv_pair();
+    c.enable_session_encryption(
+        session_keys.outbound_stream_key(SERVER_SIDE),
+        session_keys.inbound_stream_key(SERVER_SIDE),
+        &server_to_client,
+        &client_to_server,
+    );
+    Ok(match joined {
         Ok(Some(p)) => Ok(p),
         Ok(None) => Err(translated_json(
             "multiplayer.disconnect.unverified_username",

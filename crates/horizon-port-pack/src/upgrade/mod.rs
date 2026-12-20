@@ -26,8 +26,8 @@ use registries::{biome, carver, dimension_type, structure};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, path::Path};
 
-/// 26.3's data pack format (`version.json`'s `pack_version.data_major`).
-pub const PACK_FORMAT: u64 = 121;
+/// 26.4's data pack format (`version.json`'s `pack_version.data_major`).
+pub const PACK_FORMAT: u64 = 129;
 
 /// Data folders renamed in 26.3 under `data/<namespace>/`: `(26.2 folder, 26.3 folder)`.
 pub const RENAMED_FOLDERS: &[(&str, &str)] = &[

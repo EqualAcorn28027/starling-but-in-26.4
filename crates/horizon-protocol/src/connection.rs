@@ -419,6 +419,41 @@ impl Connection {
         self.reader.decrypt = Some(decrypt);
         self.writer.encrypt = Some(Cfb8::new(secret, secret));
     }
+    /// 26.4's per-direction stream keys and IVs
+    /// (`Connection.setEncryptionKey(decryptCipher, encryptCipher)`).
+    pub fn enable_session_encryption(
+        &mut self,
+        outbound_key: &[u8; 16],
+        inbound_key: &[u8; 16],
+        outbound_iv: &[u8; 16],
+        inbound_iv: &[u8; 16],
+    ) {
+        self.enable_inbound_encryption(inbound_key, inbound_iv);
+        self.enable_outbound_encryption(outbound_key, outbound_iv);
+    }
+    /// `Connection.setInboundEncryptionKey`: 26.4 turns the read side on
+    /// before it answers the options, and the write side after.
+    pub fn enable_inbound_encryption(&mut self, key: &[u8; 16], iv: &[u8; 16]) {
+        let mut decrypt = Cfb8::new(key, iv);
+        // Bytes already read past the last packet were sent encrypted.
+        let r = &mut self.reader;
+        decrypt.decrypt(&mut r.buffer[r.start..r.end]);
+        self.reader.decrypt = Some(decrypt);
+    }
+    /// `Connection.setOutboundEncryptionKey`.
+    pub fn enable_outbound_encryption(&mut self, key: &[u8; 16], iv: &[u8; 16]) {
+        self.writer.encrypt = Some(Cfb8::new(key, iv));
+    }
+    /// `Connection.setupInboundCompression`: 26.4 defers the compression a
+    /// setup packet announced to the options that turn it on, one side at a
+    /// time, with the acknowledgement going out uncompressed.
+    pub fn set_inbound_compression(&mut self, threshold: i32) {
+        self.reader.threshold = usize::try_from(threshold).ok();
+    }
+    /// `Connection.setupOutboundCompression`.
+    pub fn set_outbound_compression(&mut self, threshold: i32) {
+        self.writer.threshold = usize::try_from(threshold).ok();
+    }
     pub fn send(&mut self, body: &[u8]) -> Result<()> {
         self.writer.send(body)
     }
@@ -1341,7 +1376,9 @@ mod tests {
             .clientbound_body_down(crate::State::Play, body)
             .unwrap();
         let older_id = crate::buf::Reader::new(&down).varint().unwrap();
-        assert_ne!(older_id, crate::ids::play::clientbound::CUSTOM_PAYLOAD);
+        // 1.21.4 numbered custom_payload one up from 26.3; 26.4's own
+        // add_entity_motion lands it back on the same number as 1.21.4.
+        assert_eq!(older_id, crate::ids::play::clientbound::CUSTOM_PAYLOAD);
         let mut w = writer(false);
         w.older_client = Some(Arc::new(crate::adapter::ClientSession::in_play(version)));
         w.set_rewriter(Arc::new(Mark), None);

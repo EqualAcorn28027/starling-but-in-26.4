@@ -7,6 +7,9 @@ use sha1::{Digest, Sha1};
 
 mod blocks;
 pub use blocks::Blocks as Aes128;
+/// Vanilla 26.4's session key establishment (`net.minecraft.util.crypto.SessionKeyExchange`):
+/// X25519 agreement, an HKDF-SHA256 schedule and Java-Random-seeded IVs.
+pub mod session;
 use blocks::LANES;
 
 /// AES/CFB8 stream state for one direction of a connection.

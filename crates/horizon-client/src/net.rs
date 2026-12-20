@@ -17,10 +17,12 @@ pub(crate) mod queued_writer;
 use horizon_protocol::{
     PROTOCOL_VERSION,
     connection::{ConnReader, Connection, Counters},
-    crypto::{generate_secret, offline_uuid, server_hash},
+    crypto::offline_uuid,
     packets::{Empty, configuration as cfg, handshake, login, play},
     registry::Dynamic,
-    rsa::RsaPublicKey,
+    crypto::session::{
+        KeyPair, PublicPeerInfo, SessionCommonInfo, SessionKeyExchange, SessionKeys, CLIENT_SIDE,
+    },
     servers::parse_address,
     text::{Language, plain, translatable},
 };
@@ -1475,15 +1477,36 @@ fn login_once(
     )
     .map_err(e)?;
     let mut rate_limited: Option<crate::auth::JoinError> = None;
+    // The pending key exchange (`ClientHandshakePacketListenerImpl`'s
+    // pendingSessionKeys and pendingIvSeeds) and compression threshold.
+    let mut pending: Option<(SessionKeys, [u8; 16], [u8; 16])> = None;
+    let mut pending_compression: Option<i32> = None;
     let profile = loop {
         let (id, payload) = c.recv().map_err(e)?;
         match login::Clientbound::decode(id, &payload).map_err(e)? {
-            login::Clientbound::Compression(p) => c.set_compression(p.threshold),
+            login::Clientbound::Compression(p) => {
+                // handleCompression: the threshold waits for the options that
+                // turn it on (the login's or an apply-options packet's).
+                pending_compression = Some(p.threshold);
+            }
             login::Clientbound::LoginFinished(p) => {
                 // handleLoginFinished: the configuration listener takes over.
+                // The compression the options announce switches on around the
+                // acknowledgement, which goes out as the connection was.
+                let options = p.options;
+                if login::is_compression(options) {
+                    c.set_inbound_compression(
+                        pending_compression.expect("compression without a threshold"),
+                    );
+                }
                 reached.store(Reached::LoggedIn as u8, Ordering::Release);
                 c.send(&login::Serverbound::LoginAcknowledged(Empty).encode())
                     .map_err(e)?;
+                if login::is_compression(options) {
+                    c.set_outbound_compression(
+                        pending_compression.expect("compression without a threshold"),
+                    );
+                }
                 break Some(p.profile);
             }
             login::Clientbound::Disconnect(p) => {
@@ -1492,18 +1515,38 @@ fn login_once(
                     lang,
                 ))));
             }
-            login::Clientbound::Hello(hello) => {
+            login::Clientbound::Key(hello) => {
                 status(send, &tr(lang, "connect.authorizing"));
-                let key = RsaPublicKey::from_der(&hello.public_key)
+                // SessionKeyExchange.createClientSide: the client's own key
+                // pair, the server's salt and whether it checks accounts.
+                let exchange = SessionKeyExchange::client_side(
+                    SessionCommonInfo {
+                        protocol_version: PROTOCOL_VERSION,
+                        salt: hello.salt,
+                        authentication_requested: hello.should_authenticate,
+                    },
+                    name,
+                    KeyPair::generate(),
+                );
+                let server_info = PublicPeerInfo::new(&hello.public_key, &hello.server_id)
                     .map_err(|err| Reason::plain(format!("Protocol error: {err}")))?;
-                let secret = generate_secret().map_err(e)?;
+                let session_keys = exchange
+                    .create_session_keys(server_info)
+                    .map_err(|err| Reason::plain(format!("Protocol error: {err}")))?;
+                let signature = session_keys.compute_integrity_digest();
+                let (server_to_client, client_to_server) = session_keys.generate_iv_pair();
+                pending = Some((session_keys, server_to_client, client_to_server));
                 if hello.should_authenticate {
                     let signed_in = auth.is_some();
                     let Some(account) = auth else {
                         // No account: nothing joins, LAN included.
                         return Err(Reason::keyed("horizon.multiplayer.not_signed_in", lang));
                     };
-                    let hash = server_hash(&hello.server_id, &secret, &hello.public_key);
+                    let hash = pending
+                        .as_ref()
+                        .expect("keys just derived")
+                        .0
+                        .compute_keys_authentication_digest();
                     // Join the server, waiting out a 429 where one is owed:
                     // on a fresh socket the wait (and the fresh handshake
                     // after it) is the caller's; over a local pipe, which
@@ -1549,15 +1592,50 @@ fn login_once(
                     return Err(aborted(lang));
                 }
                 status(send, &tr(lang, "connect.encrypting"));
+                // sendKeys: the client's SPKI key and the signature over the
+                // exchange. The encryption waits for the server's options.
+                let keys = pending.as_ref().expect("keys just derived");
                 c.send(
-                    &login::Serverbound::Key(login::Key {
-                        key: key.encrypt(&secret).map_err(e)?,
-                        challenge: key.encrypt(&hello.challenge).map_err(e)?,
+                    &login::Serverbound::Key(login::ServerKey {
+                        client_key: keys.0.peer_info(CLIENT_SIDE).encoded().to_vec(),
+                        signature,
                     })
                     .encode(),
                 )
                 .map_err(e)?;
-                c.enable_encryption(&secret);
+            }
+            login::Clientbound::ApplyOptions(p) => {
+                // applyConnectionOptions: the read side turns on first, the
+                // acknowledgement goes out as it was, then the write side.
+                let options = p.options;
+                let (session_keys, server_to_client, client_to_server) =
+                    pending.as_ref().filter(|_| login::is_encryption(options)).expect(
+                        "the server applied encryption without a key exchange",
+                    );
+                if login::is_encryption(options) {
+                    c.enable_inbound_encryption(
+                        session_keys.inbound_stream_key(CLIENT_SIDE),
+                        server_to_client,
+                    );
+                }
+                if login::is_compression(options) {
+                    c.set_inbound_compression(
+                        pending_compression.expect("compression without a threshold"),
+                    );
+                }
+                c.send(&login::Serverbound::OptionsApplied(Empty).encode())
+                    .map_err(e)?;
+                if login::is_encryption(options) {
+                    c.enable_outbound_encryption(
+                        session_keys.outbound_stream_key(CLIENT_SIDE),
+                        client_to_server,
+                    );
+                }
+                if login::is_compression(options) {
+                    c.set_outbound_compression(
+                        pending_compression.expect("compression without a threshold"),
+                    );
+                }
             }
             login::Clientbound::CustomQuery(q) => {
                 c.send(

@@ -113,6 +113,13 @@ impl Session {
         self.login_requires_authentication.load(Ordering::Acquire)
     }
 
+    /// An older server's encryption request decided this before the native
+    /// packet was built (the RSA request itself cannot cross to a 26.4 client).
+    pub(super) fn set_login_requires_authentication(&self, value: bool) {
+        self.login_requires_authentication
+            .store(value, Ordering::Release)
+    }
+
     /// Before 1.20.5 this flag arrives in ServerData instead of the play login.
     pub fn legacy_secure_chat_enforcement(&self) -> Option<bool> {
         if !self.version.at_most(ServerVersion::V1_20_3) {
@@ -195,11 +202,11 @@ impl Session {
         };
         if state == State::Login
             && let Some((id, payload)) = &translated
-            && let Ok(crate::packets::login::Clientbound::Hello(hello)) =
+            && let Ok(crate::packets::login::Clientbound::Key(key)) =
                 crate::packets::login::Clientbound::decode(*id, payload)
         {
             self.login_requires_authentication
-                .store(hello.should_authenticate, Ordering::Release);
+                .store(key.should_authenticate, Ordering::Release);
         }
         if self.version.at_most(ServerVersion::V1_21_1)
             && state == State::Play
@@ -459,12 +466,12 @@ mod tests {
                         hello.bool(authenticated);
                     }
                     let (id, payload) = s.clientbound(1, hello.data).unwrap().unwrap();
-                    let login::Clientbound::Hello(hello) =
+                    let login::Clientbound::Key(key) =
                         login::Clientbound::decode(id, &payload).unwrap()
                     else {
-                        panic!("hello")
+                        panic!("key")
                     };
-                    assert_eq!(hello.should_authenticate, authenticated);
+                    assert_eq!(key.should_authenticate, authenticated);
                 }
                 assert_eq!(s.login_requires_authentication(), authenticated);
                 if version == ServerVersion::V1_20_3 {

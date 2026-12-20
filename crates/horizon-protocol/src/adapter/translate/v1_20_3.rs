@@ -7,6 +7,46 @@ use crate::entity_data::{
 };
 use std::collections::HashMap;
 
+/// The login layouts 1.20.2 through 1.20.6 share: an RSA-era encryption
+/// request and a login_finished ending with the strict-error flag from
+/// 1.20.5 on. 26.4's client only speaks X25519, so an RSA request cannot
+/// cross the adapter end-to-end any more: the flag is carried, but the key
+/// itself cannot be honored (the X25519 rewrite happens in v1_20_5's step).
+pub(super) fn login_clientbound(
+    session: &Session,
+    id: i32,
+    payload: &[u8],
+) -> Result<Option<Vec<u8>>> {
+    let mut r = Reader::new(payload);
+    match id {
+        packet_ids::login::clientbound::LOGIN_FINISHED => {
+            crate::packets::login::GameProfile::read(&mut r)?;
+        }
+        packet_ids::login::clientbound::KEY => {
+            r.string(20)?;
+            r.byte_array(r.remaining())?;
+            r.byte_array(r.remaining())?;
+            // 1.20.5 added the authentication opt-out bit; 1.20.6's request is
+            // already laid out alike, and only needs the X25519 rewrite later.
+            if !session.version.at_most(ServerVersion::V1_20_3) {
+                r.bool()?;
+            }
+        }
+        _ => return Ok(None),
+    }
+    finish(&r)?;
+    if id == packet_ids::login::clientbound::KEY
+        && !session.version.at_most(ServerVersion::V1_20_3)
+    {
+        return Ok(None);
+    }
+    let mut w = Writer::new();
+    w.bytes(payload);
+    // Encryption requests always authenticated; profile success had no strict-error switch.
+    w.bool(id == packet_ids::login::clientbound::KEY);
+    Ok(Some(w.data))
+}
+
 pub(super) fn clientbound(
     session: &Session,
     state: State,
@@ -14,24 +54,7 @@ pub(super) fn clientbound(
     payload: &[u8],
 ) -> Result<Option<Vec<u8>>> {
     if state == State::Login {
-        let mut r = Reader::new(payload);
-        match id {
-            packet_ids::login::clientbound::LOGIN_FINISHED => {
-                crate::packets::login::GameProfile::read(&mut r)?;
-            }
-            packet_ids::login::clientbound::HELLO => {
-                r.string(20)?;
-                r.byte_array(r.remaining())?;
-                r.byte_array(r.remaining())?;
-            }
-            _ => return Ok(None),
-        }
-        finish(&r)?;
-        let mut w = Writer::new();
-        w.bytes(payload);
-        // Encryption requests always authenticated; profile success had no strict-error switch.
-        w.bool(id == packet_ids::login::clientbound::HELLO);
-        return Ok(Some(w.data));
+        return login_clientbound(session, id, payload);
     }
     if state != State::Play {
         return Ok(None);
@@ -235,7 +258,7 @@ pub(super) fn upgrade_block_entity(
     }
 }
 
-fn finish(r: &Reader) -> Result<()> {
+pub(super) fn finish(r: &Reader) -> Result<()> {
     if r.remaining() == 0 {
         Ok(())
     } else {
@@ -928,7 +951,7 @@ mod tests {
             ),
             (
                 State::Login,
-                login::HELLO,
+                login::KEY,
                 "00020102020304",
                 "0002010202030401",
             ),

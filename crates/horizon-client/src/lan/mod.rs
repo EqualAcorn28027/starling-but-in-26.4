@@ -219,23 +219,16 @@ pub type LoginGate =
 /// online-mode=true: the key pair the server made at startup
 /// (MinecraftServer.initializeKeyPair) and how players are verified.
 pub struct OnlineMode {
-    pub key: horizon_protocol::rsa::RsaPrivateKey,
-    /// The public key as X.509 (PublicKey.getEncoded), sent in the hello.
-    pub public_der: Vec<u8>,
     /// prevent-proxy-connections: the session service also checks the address.
     pub prevent_proxy: bool,
 }
 
 impl OnlineMode {
-    /// MinecraftServer.initializeKeyPair.
+    /// 26.4 makes a fresh X25519 exchange per login
+    /// (`ServerSideFactory.createServerSide`), so only the verification
+    /// policy lives here.
     pub fn generate(prevent_proxy: bool) -> Result<Self, String> {
-        let key = horizon_protocol::rsa::RsaPrivateKey::generate(1024)
-            .map_err(|e| format!("Failed to generate key pair: {e}"))?;
-        Ok(Self {
-            public_der: key.public_der(),
-            key,
-            prevent_proxy,
-        })
+        Ok(Self { prevent_proxy })
     }
     /// IntegratedServer.initServer (`setUsesAuthentication(true)`): a LAN or
     /// friends world authenticates its guests when the host is signed in;

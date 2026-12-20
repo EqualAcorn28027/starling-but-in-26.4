@@ -2,11 +2,34 @@
 use super::*;
 
 pub(super) fn clientbound(
-    _session: &Session,
+    session: &Session,
     state: State,
     id: i32,
     payload: &[u8],
 ) -> Result<Option<Vec<u8>>> {
+    if state == State::Login {
+        if id == packet_ids::login::clientbound::KEY {
+            // An older server's RSA-era encryption request. 26.4's client
+            // only speaks X25519, so the request cannot cross the adapter
+            // end-to-end any more: the flag is carried to the client, but
+            // the key itself cannot be honored (a dummy X25519 key goes out
+            // and the old server's handshake never completes).
+            let mut r = Reader::new(payload);
+            r.string(20)?;
+            r.byte_array(r.remaining())?;
+            r.byte_array(r.remaining())?;
+            let authenticated = r.bool()?;
+            super::v1_20_3::finish(&r)?;
+            session.set_login_requires_authentication(authenticated);
+            let mut w = Writer::new();
+            w.bytes(&[0; 8]); // salt: none
+            w.string("");
+            w.byte_array(&crate::crypto::session::encode_x25519_spki(&[0; 32]));
+            w.bool(authenticated);
+            return Ok(Some(w.data));
+        }
+        return Ok(None);
+    }
     if state != State::Play {
         return Ok(None);
     }

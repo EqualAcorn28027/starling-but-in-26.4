@@ -706,6 +706,20 @@ impl<const N: usize> Codec<Vec<u8>> for RestN<N> {
         w.bytes(v)
     }
 }
+/// Exactly N raw bytes, with no length prefix
+/// (`ByteBufCodecs.fixedSizeByteArray(N)`, `ServerboundKeyPacket`'s signature).
+pub struct FixedBytes<const N: usize>;
+impl<const N: usize> Codec<[u8; N]> for FixedBytes<N> {
+    fn read(r: &mut Reader) -> Result<[u8; N]> {
+        let bytes = r.bytes(N)?;
+        let mut out = [0; N];
+        out.copy_from_slice(bytes);
+        Ok(out)
+    }
+    fn write(v: &[u8; N], w: &mut Writer) {
+        w.bytes(v)
+    }
+}
 /// Any network NBT tag (`Tag::End` when absent).
 pub struct Nbt;
 impl Codec<Tag> for Nbt {
