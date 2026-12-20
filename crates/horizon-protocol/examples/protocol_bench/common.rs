@@ -35,9 +35,10 @@ pub(super) fn play_session(version: ServerVersion) -> horizon_protocol::Result<S
     let mut success = Writer::new();
     if version == ServerVersion::Current {
         login::LoginFinished::write(
-            &login::LoginFinished {
+            &            login::LoginFinished {
                 profile,
                 session: 0,
+                options: 0,
             },
             &mut success,
         );

@@ -953,8 +953,8 @@ mod tests {
         let mut ops = OpList::new(&file);
         let loaded = ops.load();
         let saved_after = ops.save();
-        std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o600)).unwrap();
         if unreadable {
+            std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o600)).unwrap();
             assert!(loaded.is_err());
             assert!(saved_after.is_err());
             assert_eq!(std::fs::read_to_string(&copy).unwrap(), saved);
