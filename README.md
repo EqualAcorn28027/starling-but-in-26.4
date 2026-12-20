@@ -1,105 +1,62 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/media/readme/title-dark.png">
-    <img src="docs/media/readme/title-light.png" alt="Horizon" width="320">
-  </picture>
-</p>
+# starling-but-in-26.4
 
-<p align="center">
-  <b>Minecraft 26.3, rewritten from scratch in Rust.</b><br>
-  Play on existing worlds and servers.
-</p>
+**Minecraft 26.4（协议 778，"至深寒意"）的 Rust 重写版移植。**
 
-<p align="center">
-  <a href="https://playhorizon.dev/download"><img src="docs/media/readme/download-button.png" alt="Download the Horizon launcher for Windows, macOS and Linux" width="400"></a><br>
-  <sub>You need your own copy of Minecraft: Java Edition. Download Horizon only from playhorizon.dev or this repository's <a href="https://github.com/horizon-rust/horizon/releases">Releases</a>. Other sources are not Horizon. See <a href="docs/security.md#official-download-sources">official download sources</a>.</sub>
-</p>
+本仓库基于 [horizon-rust/horizon](https://github.com/horizon-rust/horizon)（上游钉住 26.3），按照上游自己的版本移植管线（`tools/version_port.py`）把整个项目移植到 **Minecraft 26.4**。原版 README 见 [README-UPSTREAM.md](README-UPSTREAM.md)。
 
-<p align="center">
-  <a href="https://playhorizon.dev/docs/install"><b>Install guide</b></a> ·
-  <a href="https://playhorizon.dev/docs/"><b>Docs</b></a> ·
-  <a href="https://playhorizon.dev/mods"><b>Mods</b></a> ·
-  <a href="#official-smp"><b>SMP</b></a> ·
-  <a href="https://discord.gg/playhorizon"><b>Discord</b></a>
-</p>
+> 铁律：**反编译的原版 Java 代码就是规范（vanilla is the spec）**。每个行为、每个字段、每张生成表都对齐 26.4 的真实实现。
 
-<p align="center">
-  <b>Official SMP:</b> <code>play.playhorizon.dev</code><br>
-  <sub>Running on Horizon's Rust server. Join with Horizon or any Minecraft: Java Edition 26.3 client.</sub>
-</p>
+---
 
-<p align="center">
-  <img src="docs/media/readme/hero-lookout.webp" alt="A player's view from a wooden lookout over a village: a friend in diamond armour sneaks at the edge while a creeper flashes white behind her, another friend rides a horse between the houses below, and forest, snowy peaks and the sea run to the horizon" width="100%">
-</p>
+## 这是什么
 
-<p align="center">
-  <img src="docs/media/readme/signs.webp" alt="Three wooden signs: 3.5x faster start than modded Java, 38 percent more FPS than Java with Sodium, and a mod API to port your mods to Rust" width="100%">
-</p>
+| | |
+|---|---|
+| 上游 | [horizon-rust/horizon](https://github.com/horizon-rust/horizon) — 用 Rust 从零重写的 Minecraft |
+| 本仓库 | 同一项目移植到 **Minecraft 26.4 / 协议 778** |
+| 用途 | [Starling 安卓汉化版](https://github.com/wenrongxx/starling-zh-cn)（安卓端 Horizon 启动器）的 26.4 代码基座 |
+| 许可 | 沿用上游 **LGPL-3.0**（见 [LICENSE](LICENSE) 与 [LICENSES/](LICENSES/)） |
 
-<p align="center">
-  <sub>*Against Java Edition with Sodium, Lithium, FerriteCore and ImmediatelyFast on a Ryzen 7 9800X3D with an RTX 5080. More computers on the <a href="https://playhorizon.dev/benchmarks">benchmarks page</a>.</sub>
-</p>
+## 26.4 移植做了什么
 
-<h2 align="center">Official SMP</h2>
+### 1. 登录协议全面重写（26.4 最大变化）
+- **X25519 + HKDF-SHA256 密钥协商**取代 RSA-1024 + verify token：服务器公钥 X.509 SPKI 编解码、方向性密钥派生（`a_to_b`/`b_to_a`/`authenticate`/`verify`）、完整性摘要 Base32hex、`java.util.Random` LCG 的 IV 生成全部逐位复刻
+- 登录阶段**显式协商**：新增 `apply_options` / `options_applied` 包（位 0=加密、位 1=压缩），`login_finished` 增加 session id + connection options
+- AES/CFB8 流密码改为**每方向独立密钥 + IV**，客户端按 `setInboundEncryptionKey` → ack → `setOutboundEncryptionKey` 时序分侧开启
 
-<p align="center">
-  Our community survival server at <code>play.playhorizon.dev</code> runs on Horizon's own Rust server.<br>
-  Everyone is welcome with Horizon or any Minecraft: Java Edition 26.3 client, no mods required. Say hi on <a href="https://discord.gg/playhorizon">Discord</a>.
-</p>
+### 2. 协议 778 wire 层
+- 新增 play clientbound `add_entity_motion`（id 2）→ **全部后续包 ID +1**，12 张版本适配表（1.20.2~26.2）共 1529 处更新
+- 命令树移入 configuration 阶段（新增 configuration `commands`）
+- `ClientIntentionPacket.host` 上限 255→1024；`transfer` 新增 properties map
 
-<h2 align="center">What you get</h2>
+### 3. 官方移植管线全部生成表已重新生成
+用上游 `tools/version_port.py` 跑了 prepare + regen，6 张生成表全部落位（version 常量、packet ids、entity tracking、command suggestions、lan/vanilla command order），其中两个 Java parity oracle（命令解析/建议导出器）也移植到了 26.4 的新 API（`SuggestionContext` / `SuggestionBox` / `registerVanillaCommands`）。
 
-- **Vanilla Minecraft:** survival, creative and hardcore in every dimension, with the same terrain, mobs, villagers and redstone. Your saves open as they are.
-- **Multiplayer:** play on vanilla and Horizon servers or over LAN, or share your world with friends by invite code. You can [host a server](https://playhorizon.dev/docs/hosting) too.
-- **Mods:** Horizon's own mod system, with mods like zoom and a minimap, and shader packs. Browse the [catalogue](https://playhorizon.dev/mods) or [make a mod](https://playhorizon.dev/docs/make-a-mod).
-- **Beyond vanilla:** terrain up to 1,024 chunks away, HDR, controller support, graphics presets and dynamic lights.
-- **Dedicated server:** Server software for high performance, low memory usage, and near instant startup. See [the server benchmark](docs/performance/server-benchmarks.md).
+### 4. 客户端全部登录链路
+正版验证、LAN 房主、bots、代理服务器的 X25519 流程全部重写；旧版本（1.20.x~26.2）适配器级联翻译链修复落位。
 
-<h2 align="center">What you need</h2>
+## 已知遗留（诚实清单）
 
-- **Your own copy of Minecraft: Java Edition.** Horizon ships no Minecraft files. It builds them from the game you bought, so install version 26.3 and start it once.
-- **Windows, macOS or Linux:** Windows on x64 or ARM64, macOS 12 or later, Linux on x86-64.
+1. **旧版（≤1.20.6）服务器的 RSA 登录**无法端到端穿透（26.4 客户端只讲 X25519）——离线旧服不受影响，适配器会给明确警告
+2. **行为模组（需要 JVM 的 jar）不能加载**；数据驱动的 jar（只含 `data/`+`assets/`）原生支持，数据包格式 121→129 升级已打通
+3. 26.4 新内容的行为层（脆冰碎裂、冻尸 AI 等）等 26.4 资源导出后按原内容管线进入
 
-<h2 align="center">Made by the Horizon Team</h2>
+## 构建
 
-<table align="center">
-  <tr>
-    <td align="center" width="140"><a href="https://github.com/kacpherek"><img src="https://github.com/kacpherek.png?size=160" width="80" alt="Kacper"><br><b>Kacper</b></a></td>
-    <td align="center" width="140"><a href="https://github.com/Online5277"><img src="https://github.com/Online5277.png?size=160" width="80" alt="Cosmic"><br><b>Cosmic</b></a></td>
-    <td align="center" width="140"><a href="https://github.com/levzzz5154"><img src="https://github.com/levzzz5154.png?size=160" width="80" alt="levzzz"><br><b>levzzz</b></a></td>
-    <td align="center" width="140"><a href="https://github.com/rdbtCVS"><img src="https://github.com/rdbtCVS.png?size=160" width="80" alt="rdbt"><br><b>rdbt</b></a></td>
-    <td align="center" width="140"><a href="https://github.com/dezer-x"><img src="https://github.com/dezer-x.png?size=160" width="80" alt="Anthony S"><br><b>Anthony S</b></a></td>
-    <td align="center" width="140"><a href="https://github.com/NikitaMGrimm"><img src="https://github.com/NikitaMGrimm.png?size=160" width="80" alt="Nikita"><br><b>Nikita</b></a></td>
-    <td align="center" width="140"><a href="https://github.com/ludovic111"><img src="https://github.com/ludovic111.png?size=160" width="80" alt="Ludovic Marie"><br><b>Ludovic Marie</b></a><br><sub>Founder</sub></td>
-  </tr>
-</table>
+```bash
+# 依赖：Rust stable（1.8x+），libudev-dev pkg-config（Linux）
+git clone https://github.com/EqualAcorn28027/starling-but-in-26.4.git
+cd starling-but-in-26.4
+cargo build --release
+cargo test --workspace -j 2   # 全量测试
+```
 
-<p align="center">
-  <sub>and everyone who has contributed</sub><br><br>
-  <a href="https://github.com/horizon-rust/horizon/graphs/contributors">Everyone who has contributed to Horizon</a>
-</p>
+## 验收报告
 
-<p align="center">
-  <sub>Sponsored by</sub><br><br>
-  <a href="https://blacksmith.sh"><img src="docs/media/readme/blacksmith.png" alt="CI powered by Blacksmith" width="280" align="middle"></a>
-  &nbsp;&nbsp;&nbsp;&nbsp;
-  <a href="https://coderabbit.link/horizon">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="docs/media/readme/coderabbit-dark.png">
-      <source media="(prefers-color-scheme: light)" srcset="docs/media/readme/coderabbit-light.png">
-      <img src="docs/media/readme/coderabbit-light.png" alt="Code reviews by CodeRabbit" width="260" align="middle">
-    </picture>
-  </a>
-</p>
+完整的移植工程报告（逐项对照反编译源码的移植说明、JVM 真值向量交叉验证、官方管线对照、遗留项）见 **[`26.4-PORT-REPORT.md`](26.4-PORT-REPORT.md)**。
 
-<p align="center">
-  <a href="docs/native-client.md#run-from-a-checkout"><b>Build guide</b></a> ·
-  <a href="docs/README.md"><b>Developer docs</b></a> ·
-  <a href="CONTRIBUTING.md"><b>Contributing</b></a> ·
-  <a href="GOVERNANCE.md"><b>Governance</b></a> ·
-  <a href="https://opencollective.com/horizonrust"><b>Sponsor</b></a>
-</p>
+## 致谢
 
-<sub>Horizon is released under the [GNU LGPL, version 3 or later](LICENSE), for the project's original work. Code merged before the move from MIT stays available under the [MIT licence](LICENSES/MIT.txt). Dependencies keep their own licences, see the [notices](THIRD_PARTY_NOTICES.md). Founded by [Ludovic Marie](https://lu4ovic.com) and built by the Horizon Team and [its contributors](https://github.com/horizon-rust/horizon/graphs/contributors) (GitLab period: [credits](docs/gitlab-period-credits.md)). You can support it on [Open Collective](https://opencollective.com/horizonrust) (fiscally hosted by [Open Source Collective](https://opencollective.com/opensource)), where every income and expense is public.</sub>
-
-<sub>NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR MICROSOFT. Minecraft is a trademark of Mojang Synergies AB; its code and assets belong to Mojang and Microsoft under the [Minecraft EULA](https://www.minecraft.net/en-us/eula).</sub>
+- [horizon-rust/horizon](https://github.com/horizon-rust/horizon) — 上游项目与移植管线
+- [wenrongxx/starling-zh-cn](https://github.com/wenrongxx/starling-zh-cn) — 安卓汉化版（本仓库的最终交付目标）
+- Mojang 的 Minecraft——反编译源码是本项目唯一的规范
