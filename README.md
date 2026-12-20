@@ -1,5 +1,7 @@
 # starling-but-in-26.4
 
+**[English](README.en.md) | 简体中文**
+
 **Minecraft 26.4（协议 778，"至深寒意"）的 Rust 重写版移植。**
 
 本仓库基于 [horizon-rust/horizon](https://github.com/horizon-rust/horizon)（上游钉住 26.3），按照上游自己的版本移植管线（`tools/version_port.py`）把整个项目移植到 **Minecraft 26.4**。原版 README 见 [README-UPSTREAM.md](README-UPSTREAM.md)。
@@ -54,6 +56,24 @@ cargo test --workspace -j 2   # 全量测试
 ## 验收报告
 
 完整的移植工程报告（逐项对照反编译源码的移植说明、JVM 真值向量交叉验证、官方管线对照、遗留项）见 **[`26.4-PORT-REPORT.md`](26.4-PORT-REPORT.md)**。
+
+## Starling：这个代码基座的最终形态
+
+[Starling 简体中文汉化版](https://github.com/wenrongxx/starling-zh-cn)（wenrongxx/starling-zh-cn）是本仓库的最终交付目标——**Starling 是 Horizon 的安卓启动器 + Minecraft Java 版 Rust 实现**，汉化版在其之上做了完整的中文本地化与功能修复：
+
+**它是什么**
+- 一只 APK 装进安卓手机（Android 8+，arm64-v8a），**内置 Java 运行时**，不用另装任何东西
+- 启动器 + 游戏本体一体：账户、皮肤、模组、资源包、光影、诊断全部在侧边栏里
+- 非官方项目，与 Mojang / Microsoft 无关；APK 不分发游戏资源
+
+**汉化版的优点（相比原版 Horizon）**
+- **全量简中**：启动器全部页面、设置向导、游戏内菜单（选项/语言/资源包/控制/辅助功能）中文化，字体换 Noto Sans SC 合并字体，并修复了"切出去再回来整片缺字"的渲染 bug
+- **微软正版登录修复**：改用旧版 MSA 设备码流程，登录页自动带出代码，浏览器不再报 `invalid_request`
+- **内置联机（陶瓦联机，AGPL-3.0）**：游戏内「Starling 控制中心」创建/加入房间，房间号即开即玩；「对局域网开放」双栈监听（IPv4 + IPv6），有公网 IPv6 时无需中继直连
+- **自动更新**：标题画面检查官网 `version.json`，按 SHA-256 校验后安装，区分完整包/更新包
+- **合规随附**：APK 内含许可证全文、第三方声明；官网 [starling.wenrongxx.top](https://starling.wenrongxx.top/)
+
+**本仓库与 Starling 的关系**：Starling 0.9.0 基于上游 Horizon **26.3**；本仓库把代码基座升到 **26.4** 后，Starling 的安卓壳（wgpu/Vulkan 渲染、简中资源、APK 打包）即可合流产出 26.4 汉化版。
 
 ## 致谢
 
