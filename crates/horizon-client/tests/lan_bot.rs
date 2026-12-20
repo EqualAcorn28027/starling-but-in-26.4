@@ -926,7 +926,7 @@ fn a_signed_in_hosts_lan_authenticates_guests_but_not_its_own_player() {
     let lan = Lan::start_with(sync, net).unwrap();
     let guest = Connection::connect("127.0.0.1", lan.port, Duration::from_secs(5)).unwrap();
     match first_login_packet(guest, lan.port, "Guest") {
-        login::Clientbound::Hello(h) => assert!(h.should_authenticate),
+        login::Clientbound::Key(h) => assert!(h.should_authenticate),
         other => panic!("expected an encryption request, got {other:?}"),
     }
     let owner = Connection::local(lan.connect_local().unwrap());

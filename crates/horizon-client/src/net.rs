@@ -3930,6 +3930,7 @@ mod tests {
                             properties: vec![],
                         },
                         session: 1,
+                        options: 0,
                     })
                     .encode(),
                 )
@@ -5050,6 +5051,7 @@ mod tests {
         let transfer = play::Clientbound::Transfer(cfg::Transfer {
             host: "example.net".into(),
             port: 25566,
+            properties: Vec::new(),
         });
         server.send(&transfer.encode()).unwrap();
         assert!(thread.join().unwrap().is_ok());
@@ -5109,14 +5111,14 @@ mod tests {
                 let mut server = Connection::from_stream(stream).unwrap();
                 server.recv().unwrap(); // intention
                 server.recv().unwrap(); // profile
-                let key = horizon_protocol::rsa::RsaPrivateKey::generate(1024).unwrap();
-                let challenge = vec![1, 2, 3, 4];
+                // 26.4 offers an X25519 key; a client without an account refuses
+                // before answering it, so no key reply ever arrives.
                 server
                     .send(
-                        &login::Clientbound::Hello(login::Hello {
+                        &login::Clientbound::Key(login::Key {
+                            salt: 0,
                             server_id: String::new(),
-                            public_key: key.public_der(),
-                            challenge: challenge.clone(),
+                            public_key: horizon_protocol::crypto::session::encode_x25519_spki(&[0; 32]).to_vec(),
                             should_authenticate: true,
                         })
                         .encode(),
@@ -5125,13 +5127,10 @@ mod tests {
                 let Ok((id, body)) = server.recv() else {
                     return false;
                 };
-                let login::Serverbound::Key(reply) = login::Serverbound::decode(id, &body).unwrap()
+                let login::Serverbound::Key(_) = login::Serverbound::decode(id, &body).unwrap()
                 else {
-                    panic!("client did not send encryption reply")
+                    panic!("expected the encryption reply")
                 };
-                assert_eq!(key.decrypt(&reply.challenge).unwrap(), challenge);
-                let secret: [u8; 16] = key.decrypt(&reply.key).unwrap().try_into().unwrap();
-                server.enable_encryption(&secret);
                 server
                     .send(
                         &login::Clientbound::Disconnect(login::Disconnect {
@@ -5617,6 +5616,7 @@ mod tests {
         let transfer = play::Clientbound::Transfer(cfg::Transfer {
             host: "example.net".into(),
             port: 25566,
+            properties: Vec::new(),
         })
         .encode();
         server.send(&delimiter).unwrap();
@@ -5835,6 +5835,7 @@ mod tests {
                 &play::Clientbound::Transfer(cfg::Transfer {
                     host: "example.net".into(),
                     port: 25566,
+                    properties: Vec::new(),
                 })
                 .encode(),
             )
@@ -6114,6 +6115,7 @@ mod tests {
                                 properties: vec![],
                             },
                             session: 1,
+                            options: 0,
                         })
                         .encode(),
                     )

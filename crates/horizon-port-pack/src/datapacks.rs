@@ -38,12 +38,16 @@ pub fn load(work: &Path) -> BTreeMap<String, Installed> {
     pipeline::read_json(&work.join(REPORT)).unwrap_or_default()
 }
 
-/// How a pack of this Minecraft version becomes a 26.3 data pack, if one can.
+/// How a pack of this Minecraft version becomes a 26.4 data pack, if one can:
+/// 26.2 and 26.3 packs still carry the 121 pack format, so they upgrade;
+/// 26.4 is current.
 fn upgrades(minecraft: &str) -> Option<bool> {
     let series = |s: &str| minecraft == s || minecraft.starts_with(&format!("{s}."));
     if series("26.2") {
         Some(true)
     } else if series("26.3") {
+        Some(true)
+    } else if series("26.4") {
         Some(false)
     } else {
         None
@@ -290,7 +294,7 @@ mod tests {
     }
 
     #[test]
-    fn a_26_3_jar_is_already_in_the_game_s_form() {
+    fn a_26_4_jar_is_already_in_the_game_s_form() {
         let root = root("as-is");
         let work = root.join("work");
         let files = [
@@ -298,7 +302,7 @@ mod tests {
             ("data/m/worldgen/noise/ice.json", NOISE),
         ];
         let records = [record("void", jar(&root, "void", &files))];
-        assert_eq!(install(&work, &records, "26.3", &|_| {}), Ok(1));
+        assert_eq!(install(&work, &records, "26.4", &|_| {}), Ok(1));
         let pack = folder(&work).join("void");
         assert_eq!(
             fs::read_to_string(pack.join("data/m/worldgen/noise/ice.json")).unwrap(),

@@ -18,4 +18,4 @@ pub const JAVA_VERSION: u32 = 25;
 /// `WorldVersion.stable()`: false for snapshots and pre-releases.
 pub const STABLE: bool = true;
 /// `WorldVersion.buildTime()` as `Date.toString()` prints it in UTC (`/version`).
-pub const BUILD_TIME: &str = "Mon Dec 08 09:53:28 UTC 2026";
+pub const BUILD_TIME: &str = "Tue Dec 08 09:53:28 UTC 2026";
