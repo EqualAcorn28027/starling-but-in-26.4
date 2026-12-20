@@ -57,6 +57,7 @@ cargo test --workspace -j 2   # 全量测试
 
 ## 致谢
 
+- [EqualAcorn28027](https://github.com/EqualAcorn28027) 与 **GLM 5.3** 协作完成本次 26.4 移植——工程方向、验收标准与所有关键决策由人定，代码实现由双方共同完成
 - [horizon-rust/horizon](https://github.com/horizon-rust/horizon) — 上游项目与移植管线
 - [wenrongxx/starling-zh-cn](https://github.com/wenrongxx/starling-zh-cn) — 安卓汉化版（本仓库的最终交付目标）
 - Mojang 的 Minecraft——反编译源码是本项目唯一的规范
