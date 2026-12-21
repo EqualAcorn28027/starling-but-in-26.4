@@ -33,7 +33,7 @@ Prints one JSON object on stdout and exits 0. `horizon` is the build's version; 
   "content": {
     "datapack": {
       "format": [
-        121,
+        129,
         0
       ]
     },
@@ -54,8 +54,8 @@ Prints one JSON object on stdout and exits 0. `horizon` is the build's version; 
     },
     "resourcepack": {
       "format": [
-        97,
-        1
+        104,
+        0
       ]
     },
     "shader": {
