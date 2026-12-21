@@ -2759,7 +2759,7 @@ mod tests {
                 "overlays":{"entries":[
                     {"min_format":[94,0],"max_format":[200,0],"directory":"new"},
                     {"min_format":[95,0],"max_format":[100,0],"directory":"old"},
-                    {"min_format":121,"max_format":121,"directory":"newer"}]}}"#,
+                    {"min_format":129,"max_format":129,"directory":"newer"}]}}"#,
         );
         write("ov/data/ov/function/hello.mcfunction", "say base");
         write("ov/data/ov/function/kept.mcfunction", "say kept");
@@ -3420,13 +3420,13 @@ mod tests {
         write(
             "fns",
             "pack.mcmeta",
-            r#"{"pack":{"description":"fixture","min_format":121,"max_format":121}}"#,
+            r#"{"pack":{"description":"fixture","min_format":129,"max_format":129}}"#,
         );
         write("fns", "data/x/function/f.mcfunction", "say hi");
         write(
             "off",
             "pack.mcmeta",
-            r#"{"pack":{"description":"fixture","min_format":121,"max_format":121}}"#,
+            r#"{"pack":{"description":"fixture","min_format":129,"max_format":129}}"#,
         );
         std::fs::create_dir_all(&dir).unwrap();
         let mut zip = zip::ZipWriter::new(std::fs::File::create(dir.join("old.zip")).unwrap());
