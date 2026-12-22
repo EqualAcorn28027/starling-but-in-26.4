@@ -7,7 +7,9 @@ fn snbt(s: &str) -> Tag {
 
 #[test]
 fn current_data_is_left_alone() {
-    let mut tag = snbt("{DataVersion: 5023, Status: \"minecraft:full\"}");
+    let mut tag = snbt(&format!(
+        "{{DataVersion: {CURRENT}, Status: \"minecraft:full\"}}"
+    ));
     let before = tag.clone();
     update_chunk(&mut tag, "minecraft:overworld", Some("minecraft:noise"));
     assert_eq!(tag, before);
