@@ -199,7 +199,7 @@ impl Game<'_> {
             return false;
         }
         let mut primed = self.carts[index].clone();
-        self.prime_cart(&mut primed, None);
+        self.prime_cart(&mut primed);
         self.native_minecart_edit(cart, Some(CartKind::Tnt), |c| c.fuse = primed.fuse)
     }
 
@@ -270,7 +270,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn a_furnace_carts_push_is_read_and_set_through_its_handle() {
         with_game(|game| {
             game.options.dedicated = Some(Vec::new());
@@ -289,7 +289,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn a_carts_display_block_and_offset_round_trip_through_its_handle() {
         with_game(|game| {
             game.options.dedicated = Some(Vec::new());
@@ -333,7 +333,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn minecart_handles_narrow_read_and_write_by_kind() {
         with_game(|game| {
             game.options.dedicated = Some(Vec::new());

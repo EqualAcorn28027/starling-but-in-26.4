@@ -46,8 +46,7 @@ pub mod fonts {
 /// The glass look's icons: Hugeicons' free set (MIT, `icons/glass/LICENSE-hugeicons.txt`), the
 /// ones the mockup uses, 24 unit outlines stroked 1.6 in `currentColor`, by Hugeicons' name
 /// (`"folder-01"`, `"more-vertical"`…). `github` is GitHub's mark, drawn for Horizon (filled,
-/// its cat cut out by a mask), beside the links to GitHub Sponsors. `sparkles` (Home's What's
-/// new) is drawn for Horizon in the same 1.6 stroke.
+/// its cat cut out by a mask), beside the links to GitHub Sponsors.
 pub mod glass_icons {
     macro_rules! icons {
         ($($name:literal),* $(,)?) => {
@@ -95,7 +94,6 @@ pub mod glass_icons {
         "refresh",
         "search-01",
         "sliders-horizontal",
-        "sparkles",
         "stop",
         "tick-02",
         "upload-04",
@@ -330,6 +328,11 @@ pub const MOTION: [Motion; 3] = [QUICK, MOVE, ENTER];
 /// The delay between list rows arriving, and how far content rises as it arrives.
 pub const STAGGER: Duration = Duration::from_millis(40);
 pub const RISE: f32 = 8.;
+
+/// The launcher's opening: the wordmark holds, then the interface arrives.
+pub const OPENING_HOLD: Duration = Duration::from_millis(1400);
+pub const OPENING_MAX: Duration = Duration::from_millis(2500);
+pub const OPENING_REVEAL: Duration = Duration::from_millis(800);
 
 /// A CSS `cubic-bezier(x1, y1, x2, y2)` at `t`: solves x for the curve parameter, returns y.
 pub fn bezier([x1, y1, x2, y2]: [f32; 4], t: f32) -> f32 {

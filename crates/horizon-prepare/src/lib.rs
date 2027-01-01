@@ -13,7 +13,6 @@
 pub mod artifacts;
 mod check;
 pub mod exporters;
-pub mod facts;
 mod files;
 mod inventory;
 pub mod java;
@@ -60,7 +59,7 @@ pub const SCHEMA: i64 = 7;
 /// the preparer and fails when the output is not the one output-versions.txt gives this number
 /// (`python3 tools/prepare_output.py check`). The launcher reads this line from the version
 /// folder's sources: keep it on one line, as it is.
-pub const OUTPUT_VERSION: u32 = 5;
+pub const OUTPUT_VERSION: u32 = 4;
 
 /// Digest of this crate's sources (build.rs): the launcher prepares a version in-process when
 /// that version ships these same sources, and runs the version's own binary otherwise.
@@ -190,18 +189,59 @@ pub(crate) fn hold_lock(dir: &Path, log: Log) -> Result<PreparationLock, String>
         .write(true)
         .open(&path)
         .map_err(error)?;
-    match file.try_lock() {
+    match try_preparation_lock(&file) {
         Ok(()) => {}
         Err(fs::TryLockError::WouldBlock) => {
             log(&format!(
                 "Waiting for another horizon-prepare to finish with {}",
                 dir.display()
             ));
-            file.lock().map_err(error)?;
+            wait_preparation_lock(&file).map_err(error)?;
         }
         Err(fs::TryLockError::Error(e)) => return Err(error(e)),
     }
     Ok(PreparationLock(file))
+}
+
+#[cfg(not(target_os = "android"))]
+fn try_preparation_lock(file: &fs::File) -> Result<(), fs::TryLockError> {
+    file.try_lock()
+}
+
+#[cfg(not(target_os = "android"))]
+fn wait_preparation_lock(file: &fs::File) -> std::io::Result<()> {
+    file.lock()
+}
+
+// std's file locks are unsupported on Android in our minimum toolchain.
+// Use the kernel lock instead of silently preparing without mutual exclusion.
+#[cfg(target_os = "android")]
+fn try_preparation_lock(file: &fs::File) -> Result<(), fs::TryLockError> {
+    preparation_flock(file, rustix::fs::FlockOperation::NonBlockingLockExclusive).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::WouldBlock {
+            fs::TryLockError::WouldBlock
+        } else {
+            fs::TryLockError::Error(error)
+        }
+    })
+}
+
+#[cfg(target_os = "android")]
+fn wait_preparation_lock(file: &fs::File) -> std::io::Result<()> {
+    preparation_flock(file, rustix::fs::FlockOperation::LockExclusive)
+}
+
+#[cfg(target_os = "android")]
+fn preparation_flock(
+    file: &fs::File,
+    operation: rustix::fs::FlockOperation,
+) -> std::io::Result<()> {
+    loop {
+        match rustix::fs::flock(file, operation) {
+            Err(rustix::io::Errno::INTR) => continue,
+            result => return result.map_err(Into::into),
+        }
+    }
 }
 
 /// Whether two folders are one, through `..`, links and case; a missing folder is created first.
@@ -216,13 +256,6 @@ fn same_dir(a: &Path, b: &Path) -> Result<bool, String> {
 pub(crate) fn read_json(path: &Path) -> Result<Value, String> {
     let text = String::from_utf8(read(path)?).map_err(|e| format!("{}: {e}", path.display()))?;
     pyjson::loads(&text).map_err(|e| format!("{}: {e}", path.display()))
-}
-
-/// The earlier manifest, or an empty document when it is absent or was left
-/// half-written (the manifest is written last and in place, so an interrupted
-/// prepare would otherwise block every later one at the read).
-fn previous_manifest(path: &Path) -> Value {
-    read_json(path).unwrap_or_else(|_| Value::Object(Vec::new()))
 }
 
 /// Whether an exporter's earlier output is still one: a killed JVM can leave
@@ -697,7 +730,11 @@ fn prepare_impl(
             Value::Str(digest(&oracle, "sha256")?),
         ),
     ]);
-    let previous = previous_manifest(&manifest_path);
+    let previous = if manifest_path.exists() {
+        read_json(&manifest_path)?
+    } else {
+        Value::Object(Vec::new())
+    };
     log(&format!("Checked the game files{}", took(started)));
     // The steps run on lanes of their own; their progress lines and stages come back here,
     // to `log` and `progress`.
@@ -1508,29 +1545,13 @@ const BLOCK_BEHAVIOR_FILES: [&str; 6] = [
 /// The chunk generator's resource bundle in `<resources>/worldgen` (see GeneratorData::load), from
 /// the jars: structure templates and the worldgen registries.
 fn worldgen_bundles(run: &Run) -> Result<(), String> {
-    write_worldgen_bundles(
-        &run.server,
-        &run.client,
-        &run.resources.join("worldgen"),
-        run.log,
-    )
-}
-
-/// Writes the chunk generator's bundle in `out` from the `server` and `client` jars. Also
-/// `assemble`'s, which has the client jar alone and passes it for both: it holds both sides'
-/// data pack.
-pub(crate) fn write_worldgen_bundles(
-    server_jar: &Path,
-    client_jar: &Path,
-    out: &Path,
-    log: Log,
-) -> Result<(), String> {
-    (log)("Writing the world generator's bundle");
+    (run.log)("Writing the world generator's bundle");
     let started = Instant::now();
-    mkdir(out)?;
+    let out = run.resources.join("worldgen");
+    mkdir(&out)?;
     // Structure templates: gzip NBT files under structure/<namespace>/<path>.nbt.
     let prefix = "data/minecraft/structure/";
-    let (server, client) = (open_zip(server_jar)?, open_zip(client_jar)?);
+    let (server, client) = (open_zip(&run.server)?, open_zip(&run.client)?);
     // zip_names gives each name once.
     let templates: Vec<String> = zip_names(&server)?
         .into_iter()
@@ -1554,7 +1575,7 @@ pub(crate) fn write_worldgen_bundles(
             &pyjson::dumps(&resources, &pyjson::COMPACT),
         )
     })?;
-    (log)(&format!(
+    (run.log)(&format!(
         "Wrote the world generator's bundle{}",
         took(started)
     ));
@@ -1760,27 +1781,6 @@ mod tests {
         assert!(!reusable_export(&dir.join("cut.json")));
         write(&dir.join("whole.json"), br#"{"states": []}"#).unwrap();
         assert!(reusable_export(&dir.join("whole.json")));
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn a_half_written_manifest_resumes_as_an_empty_one() {
-        let dir =
-            std::env::temp_dir().join(format!("horizon-prepare-manifest-{}", std::process::id()));
-        mkdir(&dir).unwrap();
-        let path = dir.join("horizon-resources.json");
-        // Absent, empty, or cut: the next prepare starts every step again
-        // instead of failing at the read for good.
-        assert_eq!(previous_manifest(&path), Value::Object(Vec::new()));
-        write(&path, b"").unwrap();
-        assert_eq!(previous_manifest(&path), Value::Object(Vec::new()));
-        write(&path, br#"{"schema": "#).unwrap();
-        assert_eq!(previous_manifest(&path), Value::Object(Vec::new()));
-        write(&path, br#"{"schema": 2}"#).unwrap();
-        assert_eq!(
-            previous_manifest(&path),
-            Value::Object(vec![("schema".into(), Value::Int("2".into()))])
-        );
         fs::remove_dir_all(dir).unwrap();
     }
 

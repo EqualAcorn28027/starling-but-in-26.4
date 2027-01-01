@@ -1,7 +1,6 @@
 //! Server text displays: metadata, interpolation, billboard transforms and world text.
 use super::Game;
 use horizon_assets::item_model::DisplayContext;
-use horizon_client::gfx::native_entity::EntityKind;
 use horizon_client::{
     gfx::TEXT_POLYGON_OFFSET_OVERLAY,
     items::ItemStack,
@@ -54,12 +53,10 @@ pub(super) struct RemoteTextDisplay {
     /// `Entity.vehicle`: the mob it rides (`SetPassengers`), which places it
     /// every tick (`positionRider`), as NPC plugins hang a name over a head.
     pub(super) vehicle: Option<u32>,
-    /// `Entity.DATA_CUSTOM_NAME` synced by the server.
-    pub(super) custom_name: Option<horizon_client::text::Text>,
 }
 
 /// `Display.RENDER_STATE_IDS` and `TextDisplay.TEXT_RENDER_STATE_IDS`: the
-/// data that updates the interpolated render state. Culling and glow use live metadata.
+/// data a render state is built from (not the view range, size or glow).
 fn renders(id: u8) -> bool {
     matches!(id, 11..=16 | 18 | 19 | 23..=27)
 }
@@ -91,24 +88,6 @@ impl RemoteTextDisplay {
             last_progress: 0.0,
             lines: None,
             vehicle: None,
-            custom_name: None,
-        }
-    }
-    /// `Camera.alignWithEntity`'s view of a display, a server cutscene's
-    /// usual camera: its interpolated position and rotation (`Display`'s
-    /// `InterpolationHandler` moves both), with `EntityType.*_DISPLAY`'s
-    /// `sized(0.0F, 0.0F)` putting its eyes at its feet; it is not living.
-    pub(super) fn camera_view(&self) -> horizon_client::camera::CameraEntity {
-        horizon_client::camera::CameraEntity {
-            position: self.position.to_array(),
-            previous: self.previous.to_array(),
-            x_rot: self.rotation[1],
-            y_rot: self.rotation[0],
-            x_rot_o: self.old_rotation[1],
-            y_rot_o: self.old_rotation[0],
-            eye_height: 0.0,
-            living: None,
-            mount: None,
         }
     }
     /// Where a passenger of this display sits, this tick and the last
@@ -164,17 +143,6 @@ impl RemoteTextDisplay {
         }
     }
     pub fn metadata(&mut self, values: &[(u8, i32, Value)]) {
-        for (index, _, value) in values {
-            match (index, value) {
-                (2, Value::OptText(name)) => {
-                    self.custom_name = name.as_ref().map(horizon_client::entity_nbt::name_text);
-                }
-                (2, Value::Text(name)) => {
-                    self.custom_name = Some(horizon_client::entity_nbt::name_text(name));
-                }
-                _ => {}
-            }
-        }
         self.start_dirty |= values.iter().any(|v| v.0 == 8);
         self.duration_dirty |= values.iter().any(|v| v.0 == 9);
         self.dirty |= values.iter().any(|v| renders(v.0));
@@ -245,18 +213,14 @@ impl Game<'_> {
             display.tick();
         }
     }
-    /// The active camera's yaw and pitch as `DisplayRenderer` reads them
-    /// (`Camera.yRot` / `Camera.xRot`), covering a spectated entity's view,
-    /// third-person front mirroring, a bed's view, a mod's camera pose, and
-    /// Studio freecam rather than the local player's own look.
+    /// The camera's yaw and pitch as `DisplayRenderer` reads them (the
+    /// front view turns around).
     fn display_camera_angles(&self) -> [f32; 2] {
-        if self.studio.flying() {
-            return [self.studio.freecam.yaw, self.studio.freecam.pitch];
+        if self.camera_type == horizon_client::camera::CameraType::ThirdPersonFront {
+            [self.yaw + 180.0, -self.pitch]
+        } else {
+            [self.yaw, self.pitch]
         }
-        let (yaw, pitch) = self
-            .posed_rotation
-            .unwrap_or((self.view.y_rot, self.view.x_rot));
-        [yaw, pitch]
     }
     /// `DisplayRenderer.getBlockLightLevel` and `getSkyLightLevel`: the
     /// brightness override, else the light at the entity.
@@ -286,28 +250,12 @@ impl Game<'_> {
         data: &TextDisplayData,
         view_scale: f64,
     ) -> bool {
-        (self.display_sight(camera, origin, data, view_scale)).is_some_and(|s| s.camera)
-    }
-
-    /// `display_in_view`, and whether the ray scene's entity layer reaches the display
-    /// (`entity_sight`).
-    fn display_sight(
-        &self,
-        camera: glam::DVec3,
-        origin: glam::DVec3,
-        data: &TextDisplayData,
-        view_scale: f64,
-    ) -> Option<super::entity_culling::Sight> {
         let range = f64::from(data.view_range) * 64.0 * view_scale;
         if text_display::no_culling(data.width, data.height) {
-            let near = (origin - camera).length_squared() < range * range;
-            return near.then_some(super::entity_culling::Sight {
-                camera: true,
-                rays: false,
-            });
+            return (origin - camera).length_squared() < range * range;
         }
         let (lo, hi) = text_display::culling_box(origin, data.width, data.height);
-        self.entity_sight(camera, origin, range, lo, hi)
+        self.entity_in_view(camera, origin, range, lo, hi)
     }
 
     /// `DisplayRenderer.BlockDisplayRenderer` and `ItemDisplayRenderer`: the
@@ -333,11 +281,9 @@ impl Game<'_> {
                 display.last_progress = display.progress(partial as f32);
                 let d = display.shown.blend(&display.from, display.last_progress);
                 let position = display.previous.lerp(display.position, partial);
-                // An item display out of view has nothing of the ray scene's entity layer.
-                let sight = self.display_sight(camera, position, &display.data, scale);
-                let Some(seen) = sight.filter(|s| s.camera || display.block.is_some()) else {
+                if !self.display_in_view(camera, position, &d, scale) {
                     continue;
-                };
+                }
                 let rotation = std::array::from_fn(|i| {
                     display.old_rotation[i]
                         + angle(display.rotation[i] - display.old_rotation[i]) * partial as f32
@@ -348,7 +294,6 @@ impl Game<'_> {
                     continue;
                 }
                 let light = Self::display_light(&self.world, &d, position);
-                let start = out.len();
                 if let Some(state) = display.block {
                     // BlockModelResolver.update: model seed 42.
                     self.block_model_vertices(state, 42, matrix, light, true, out);
@@ -362,17 +307,9 @@ impl Game<'_> {
                         .strip_prefix("minecraft:")
                         .is_some_and(has_special_model)
                     {
-                        self.special_block_model(
-                            state,
-                            matrix,
-                            super::minecarts::special_light(light),
-                            out,
-                        );
-                    }
-                    if seen.camera {
-                        self.lit_entity(start..out.len());
-                    } else {
-                        self.ray_only(out, start);
+                        let packed =
+                            ((((light & 0xFF) / 16) << 4) | (((light >> 8) & 0xFF) / 16)) as u8;
+                        self.special_block_model(state, matrix, packed, out);
                     }
                 } else if let Some(stack) = &display.item {
                     let context = match display.item_display {
@@ -390,25 +327,13 @@ impl Game<'_> {
                     // updateForNonLiving: seeded by the entity id.
                     let state = self.resolve_item(stack, context, None, *id);
                     let pose = matrix * glam::Mat4::from_rotation_y(std::f32::consts::PI);
-                    let item_start = out.len();
-                    self.mark_material(item_start, &stack.item, EntityKind::Item);
                     self.submit_item_world(&state, pose, light, out);
-                    self.lit_item(item_start..out.len(), self.posed_vertices());
-                }
-                // The outline color comes from the latest metadata, outside the interpolated pose.
-                if seen.camera
-                    && start != out.len()
-                    && let Some(rgb) =
-                        self.display_outline(*id as u32, kind, display.data.glow_color)
-                {
-                    self.mark_outline(&out[start..], rgb);
                 }
             }
         }
         self.mark_entity(out.len(), "");
         self.text_displays = displays;
     }
-    /// `TextDisplayRenderer.submitInner` uses zero for the text outline color.
     pub(super) fn text_display_geometry(
         &mut self,
         camera: glam::DVec3,
@@ -426,7 +351,7 @@ impl Game<'_> {
             display.last_progress = display.progress(partial as f32);
             let d = display.shown.blend(&display.from, display.last_progress);
             let position = display.previous.lerp(display.position, partial);
-            if d.text.is_empty() || !self.display_in_view(camera, position, &display.data, scale) {
+            if d.text.is_empty() || !self.display_in_view(camera, position, &d, scale) {
                 // Out of view: its glyphs stay cached for when it comes back.
                 continue;
             }
@@ -455,7 +380,7 @@ impl Game<'_> {
             if !matrix.is_finite() {
                 continue;
             }
-            if text_display::no_culling(display.data.width, display.data.height) {
+            if text_display::no_culling(d.width, d.height) {
                 let (lo, hi) = cached.transformed_bounds(matrix);
                 if cached.batch.vertices.is_empty()
                     || self
@@ -480,7 +405,16 @@ impl Game<'_> {
                     let v = quad[i];
                     let point =
                         matrix.transform_point3(glam::Vec3::new(v.pos[0], v.pos[1], v.depth));
-                    out.push(v.world_text_vertex(point.to_array(), layer, light));
+                    out.push(Vertex {
+                        pos: point.to_array(),
+                        uv: v.uv,
+                        color: v.color,
+                        light,
+                        layer,
+                        normal: [0; 4],
+
+                        glint_uv: [0.0, 0.0],
+                    });
                 }
             }
             self.text_display_vertices += batch.vertices.len() / 6 * 4;
@@ -491,7 +425,7 @@ impl Game<'_> {
 
 /// Whether vanilla's built-in block models give this block a special model,
 /// drawn by its block-entity renderer.
-pub(super) fn has_special_model(block: &str) -> bool {
+fn has_special_model(block: &str) -> bool {
     matches!(
         block,
         "bell"
@@ -634,7 +568,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources"]
     fn handle_teleport_keeps_display_easing() {
         use crate::game::{commands::OtherEntity, native_entity_refs::tests::with_game};
         use horizon_core::geometry::Vec3;
@@ -689,175 +623,5 @@ mod tests {
         let next = glam::DVec3::new(1.0, 65.8, 0.0);
         d.ride(next);
         assert_eq!((d.previous, d.position), (seat, next));
-    }
-
-    /// `DisplayRenderer.extractRenderState` reads `entityRenderDispatcher.camera`'s
-    /// `yRot` and `xRot`, not the local player's own look: while spectating another
-    /// entity, turning the player with the mouse must not rotate billboarded
-    /// displays, and camera-pose / freecam overrides must orient them too.
-    #[test]
-    #[ignore = "daily"]
-    fn billboard_displays_follow_active_camera_not_player_look() {
-        use crate::game::{
-            native_entity_refs::tests::with_client_game, native_lifecycle::NativeLifecycle,
-        };
-        use horizon_client::{level_loading::Reason, motion::PlayerMotion};
-        use horizon_core::geometry::Vec3;
-        use horizon_protocol::{
-            connection::Pipe,
-            packets::play::{self, Clientbound as C, PositionPath, SpawnInfo},
-        };
-
-        with_client_game(|game| {
-            game.native_lifecycle = NativeLifecycle::default();
-            let (client, _server) = Pipe::pair();
-            game.connect_local(client, "DisplayCameraTest").unwrap();
-            let spawn = SpawnInfo {
-                dimension_type: 0,
-                dimension: "minecraft:overworld".into(),
-                seed: 0,
-                game_type: 3,
-                previous_game_type: None,
-                debug: false,
-                flat: true,
-                last_death: None,
-                portal_cooldown: 0,
-                sea_level: 63,
-            };
-            game.enter_remote_dimension(&spawn, false, Reason::Other);
-            let remote = game.remote.as_mut().unwrap();
-            remote.logged_in = true;
-            remote.entity_id = 7;
-            game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
-            game.yaw = 0.0;
-            game.pitch = 0.0;
-
-            let entity_types = game
-                .remote
-                .as_ref()
-                .unwrap()
-                .builtin
-                .get("minecraft:entity_type")
-                .unwrap();
-            let item_display = entity_types.id("minecraft:item_display").unwrap();
-            let text_display = entity_types.id("minecraft:text_display").unwrap();
-
-            // Camera entity at (0, 64, 0) facing yaw=90, pitch=-15.
-            game.handle_packet(C::AddEntity(play::AddEntity {
-                id: 21,
-                uuid: 21,
-                kind: item_display,
-                position: [0.0, 64.0, 0.0],
-                velocity: [0.0; 3],
-                pitch: 0,
-                yaw: 0,
-                head_yaw: 0,
-                data: 0,
-            }))
-            .unwrap();
-            game.handle_packet(C::EntityPositionSync(play::EntityPositionSync {
-                id: 21,
-                path: PositionPath::Linear([0.0, 64.0, 0.0]),
-                yaw: 90.0,
-                pitch: -15.0,
-                on_ground: false,
-            }))
-            .unwrap();
-
-            // Center-billboard text display riding the camera 4 blocks ahead in camera space.
-            game.handle_packet(C::AddEntity(play::AddEntity {
-                id: 22,
-                uuid: 22,
-                kind: text_display,
-                position: [0.0, 64.0, 0.0],
-                velocity: [0.0; 3],
-                pitch: 0,
-                yaw: 0,
-                head_yaw: 0,
-                data: 0,
-            }))
-            .unwrap();
-            game.handle_packet(C::SetPassengers(play::SetPassengers {
-                vehicle: 21,
-                passengers: vec![22],
-            }))
-            .unwrap();
-            game.handle_packet(C::SetEntityData(play::SetEntityData {
-                id: 22,
-                values: vec![
-                    (11, 26, Value::Floats(vec![0.0, 0.0, -4.0])),
-                    (15, 0, Value::Byte(3)), // BillboardConstraints::CENTER
-                    (
-                        23,
-                        5,
-                        Value::Text(horizon_core::nbt::Tag::String("Credits".into())),
-                    ),
-                    (27, 0, Value::Byte(2)), // SEE_THROUGH
-                ],
-            }))
-            .unwrap();
-            game.handle_packet(C::SetCamera(play::SetCamera { camera_id: 21 }))
-                .unwrap();
-
-            game.tick_text_displays();
-            game.position_riders();
-
-            let (camera, yaw, pitch) = game.camera_view(1.0).unwrap();
-            assert_eq!((yaw, pitch), (90.0, -15.0));
-            game.posed_rotation = Some((yaw, pitch));
-
-            let centroid = |game: &mut Game<'_>| -> glam::Vec3 {
-                let mut normal = Vec::new();
-                let mut see_through = Vec::new();
-                game.text_display_geometry(camera, 1.0, &mut normal, &mut see_through);
-                assert!(!see_through.is_empty(), "text display produced no geometry");
-                let sum = see_through.iter().fold(glam::Vec3::ZERO, |acc, v| {
-                    acc + glam::Vec3::from_array(v.pos)
-                });
-                sum / see_through.len() as f32
-            };
-
-            // Forward for (yaw=90, pitch=-15) is (-cos 15, +sin 15, 0).
-            let expected_forward = glam::Vec3::new(
-                -15.0_f32.to_radians().cos(),
-                15.0_f32.to_radians().sin(),
-                0.0,
-            );
-            let before_turn = centroid(game);
-            assert!(
-                (before_turn.dot(expected_forward) - 4.0).abs() < 0.25 && before_turn.z.abs() < 0.5,
-                "display should sit 4 blocks ahead of the spectated camera, got {before_turn:?}"
-            );
-
-            // Moving the mouse still turns the local player, but must not move the display.
-            game.turn_player(400.0, 120.0);
-            assert!(
-                game.yaw.abs() > 1.0 && game.pitch.abs() > 1.0,
-                "mouse look turns the local player while spectating"
-            );
-            let after_turn = centroid(game);
-            assert_eq!(
-                after_turn, before_turn,
-                "turning the player while spectating must not rotate billboarded displays"
-            );
-
-            // A mod camera_pose override also orients display billboards.
-            game.posed_rotation = Some((180.0, 0.0));
-            let posed = centroid(game);
-            assert!(
-                (posed.z + 4.0).abs() < 0.25 && posed.x.abs() < 0.5,
-                "display should sit 4 blocks along -Z for posed yaw 180, got {posed:?}"
-            );
-
-            // Studio freecam takes precedence over player and posed angles.
-            game.studio.freecam.active = true;
-            game.studio.freecam.yaw = -90.0;
-            game.studio.freecam.pitch = 0.0;
-            let freecam = centroid(game);
-            assert!(
-                (freecam.x - 4.0).abs() < 0.25 && freecam.z.abs() < 0.5,
-                "display should sit 4 blocks along +X for freecam yaw -90, got {freecam:?}"
-            );
-        });
     }
 }

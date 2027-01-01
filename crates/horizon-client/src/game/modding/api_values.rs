@@ -1,15 +1,9 @@
 // game-module-visibility: pub(crate)
 //! The game-owned conversion boundary between API records and engine values.
 //! Rust's orphan rule prevents foreign From/TryFrom implementations here.
-//! The traits and the conversions that need no `Game` live in `horizon_gameplay::api_values`; what stays
-//! here names `Game`, `GameLevel` or a client type.
-#[cfg(test)]
-use horizon_core::nbt::{JavaString, Tag};
-pub(crate) use horizon_gameplay::api_values::{
-    BlockEntitySnapshotError, StackReadError, TryIntoApi, TryIntoEngine,
-    TryIntoEnginePreservingCount, block_metadata_table, finish_block_entity_writeback, stack_value,
-    with_mod_held,
-};
+#[path = "api_values/ingredient.rs"]
+mod ingredient_values;
+use horizon_core::nbt::{Compound, JavaString, Tag};
 use horizon_items::items::{ItemStack as EngineStack, Items};
 use mod_api::item::item_stack::{ItemStack as ApiStack, StackWriteError};
 #[path = "api_values/aggregates.rs"]
@@ -94,10 +88,8 @@ pub(crate) fn behavior_block(
 pub(crate) use super::native_ground::alter_ground;
 pub(in crate::game) use super::native_worldgen::prepare as prepare_block_states;
 pub(in crate::game) use block_state::install as install_block_states;
-#[cfg(test)]
 #[path = "api_values/inside_write.rs"]
 mod inside_write;
-#[cfg(test)]
 #[path = "api_values/landing_write.rs"]
 mod landing_write;
 #[path = "api_values/recipe_inputs.rs"]
@@ -256,9 +248,42 @@ fn block_definition_import_preserves_defaults_and_is_immutable_after_load() {
     );
 }
 
+impl TryIntoApi for horizon_client::boss_overlay::ModBar {
+    type Api = mod_api::ClientBossBar;
+    type Error = mod_api::text::TextFormError;
+
+    fn try_into_api(&self) -> Result<Self::Api, Self::Error> {
+        Ok(mod_api::ClientBossBar {
+            uuid: self.uuid,
+            name: self.name.try_into_api()?,
+            progress: self.progress,
+            color: self.color,
+            overlay: self.overlay,
+            darken_screen: self.darken_screen,
+            play_boss_music: self.play_boss_music,
+            create_world_fog: self.create_world_fog,
+        })
+    }
+}
+
 #[path = "api_values/item_snapshot.rs"]
 mod item_snapshot;
 pub(in crate::game) use item_snapshot::ItemBoundary;
+
+impl TryIntoApi for horizon_world::chunk::BlockState {
+    type Api = mod_api::BlockState;
+    type Error = mod_api::BlockStateError;
+    fn try_into_api(&self) -> Result<Self::Api, Self::Error> {
+        let block = mod_api::__private::block_key(&self.name)
+            .ok_or(mod_api::BlockStateError::UnknownBlock)?;
+        let properties: Vec<_> = self
+            .properties
+            .iter()
+            .map(|(name, value)| mod_api::StateConstraint::new(name.clone(), value.clone()))
+            .collect();
+        mod_api::BlockState::of(block_metadata_table()?, block, &properties)
+    }
+}
 
 #[cfg(test)]
 #[test]
@@ -312,6 +337,10 @@ pub(in crate::game) fn mod_tint_values(
     Ok(Some(crate::mesher::ModTintValues { states, metadata }))
 }
 
+fn block_metadata_table()
+-> Result<&'static horizon_mod_runtime::block_definitions::Blocks, mod_api::BlockStateError> {
+    mod_api::__private::block_definitions().ok_or(mod_api::BlockStateError::Unavailable)
+}
 impl super::Game<'_> {
     pub(in crate::game) fn block_metadata_name(
         &self,
@@ -325,13 +354,6 @@ impl super::Game<'_> {
         name: &str,
     ) -> Result<Option<&str>, mod_api::BlockStateError> {
         mod_api::BlockMetadata::property(block_metadata_table()?, state, name)
-    }
-    pub(in crate::game) fn block_metadata_visit_properties(
-        &self,
-        state: mod_api::BlockStateRecord,
-        visit: &mut dyn FnMut(&str, &str),
-    ) -> Result<(), mod_api::BlockStateError> {
-        mod_api::BlockMetadata::visit_properties(block_metadata_table()?, state, visit)
     }
     pub(in crate::game) fn block_metadata_with(
         &self,
@@ -382,6 +404,13 @@ macro_rules! write_answers {
 }
 write_answers!(bool, u32, ());
 
+/// Convert an engine value into an owned API value after resolving registry identities.
+pub(crate) trait TryIntoApi {
+    type Api;
+    type Error;
+    fn try_into_api(&self) -> Result<Self::Api, Self::Error>;
+}
+
 /// Tests use the production snapshot conversion, never a second fixture codec.
 #[cfg(test)]
 pub(in crate::game) fn test_snapshot<T: TryIntoApi + ?Sized>(value: &T) -> T::Api
@@ -393,14 +422,37 @@ where
         .expect("fixture snapshot has resolved item keys and a nonempty count")
 }
 
-#[cfg(test)]
+/// Validate a mod value against the game's registry before admitting it to engine state.
 #[path = "api_values/content_declarations.rs"]
 mod content_declarations;
-pub(in crate::game) use horizon_gameplay::api_values::content_declarations::push_reaction;
+pub(in crate::game) use content_declarations::push_reaction;
 
-#[cfg(test)]
 #[path = "api_values/stack_count.rs"]
 mod stack_count;
+pub(crate) use stack_count::TryIntoEnginePreservingCount;
+
+pub(crate) trait TryIntoEngine<Context: ?Sized = Items> {
+    type Engine;
+    type Error;
+    fn try_into_engine(&self, context: &Context) -> Result<Self::Engine, Self::Error>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StackReadError {
+    UnknownItem,
+    Empty,
+    InvalidComponents(mod_api::StackError),
+}
+
+impl StackReadError {
+    pub(in crate::game) fn into_write_error(self) -> StackWriteError {
+        match self {
+            Self::UnknownItem => StackWriteError::UnknownItem,
+            Self::Empty => StackWriteError::EmptyEngineStack,
+            Self::InvalidComponents(reason) => StackWriteError::InvalidComponents { reason },
+        }
+    }
+}
 
 /// Execute a native write and preserve its answer, including unit and original errors.
 pub(in crate::game) fn call_write<W: IntoWriteResult>(
@@ -423,16 +475,162 @@ where
         .map_err(|error| error.into_write_error().into())
 }
 
-/// Convert a successful block-state write answer through its original error channel.
-pub(in crate::game) fn call_state_write<W>(
-    call: impl FnOnce() -> W,
-) -> Result<<W::Value as TryIntoApi>::Api, W::Error>
-where
-    W: IntoWriteResult,
-    W::Value: TryIntoApi<Error = mod_api::BlockStateError>,
-    W::Error: From<mod_api::BlockStateError>,
-{
-    call_write(call)?.try_into_api().map_err(Into::into)
+macro_rules! scalar_values {
+    ($($ty:ty),* $(,)?) => { $(
+        impl TryIntoApi for $ty {
+            type Api = Self;
+            type Error = StackReadError;
+            fn try_into_api(&self) -> Result<Self, Self::Error> { Ok(*self) }
+        }
+        impl TryIntoEngine for $ty {
+            type Engine = Self;
+            type Error = StackWriteError;
+            fn try_into_engine(&self, _: &Items) -> Result<Self, Self::Error> { Ok(*self) }
+        }
+    )* };
+}
+scalar_values!(u32, i32, bool, ());
+
+impl TryIntoApi for String {
+    type Api = Self;
+    type Error = StackReadError;
+    fn try_into_api(&self) -> Result<Self, Self::Error> {
+        Ok(self.clone())
+    }
+}
+
+impl<T: TryIntoApi + ?Sized> TryIntoApi for &T {
+    type Api = T::Api;
+    type Error = T::Error;
+    fn try_into_api(&self) -> Result<Self::Api, Self::Error> {
+        (*self).try_into_api()
+    }
+}
+impl<C: ?Sized, T: TryIntoEngine<C> + ?Sized> TryIntoEngine<C> for &T {
+    type Engine = T::Engine;
+    type Error = T::Error;
+    fn try_into_engine(&self, context: &C) -> Result<Self::Engine, Self::Error> {
+        (*self).try_into_engine(context)
+    }
+}
+
+impl<T: TryIntoApi> TryIntoApi for Option<T> {
+    type Api = Option<T::Api>;
+    type Error = T::Error;
+    fn try_into_api(&self) -> Result<Self::Api, Self::Error> {
+        self.as_ref().map(TryIntoApi::try_into_api).transpose()
+    }
+}
+impl<C: ?Sized, T: TryIntoEngine<C>> TryIntoEngine<C> for Option<T> {
+    type Engine = Option<T::Engine>;
+    type Error = T::Error;
+    fn try_into_engine(&self, context: &C) -> Result<Self::Engine, Self::Error> {
+        self.as_ref()
+            .map(|value| value.try_into_engine(context))
+            .transpose()
+    }
+}
+impl<T: TryIntoApi, E: Clone> TryIntoApi for Result<T, E> {
+    type Api = Result<T::Api, E>;
+    type Error = T::Error;
+    fn try_into_api(&self) -> Result<Self::Api, Self::Error> {
+        match self {
+            Ok(value) => value.try_into_api().map(Ok),
+            Err(error) => Ok(Err(error.clone())),
+        }
+    }
+}
+
+impl<T: TryIntoApi, const N: usize> TryIntoApi for [T; N] {
+    type Api = [T::Api; N];
+    type Error = T::Error;
+    fn try_into_api(&self) -> Result<Self::Api, Self::Error> {
+        let mut output: [Option<T::Api>; N] = std::array::from_fn(|_| None);
+        for (target, source) in output.iter_mut().zip(self) {
+            *target = Some(source.try_into_api()?);
+        }
+        Ok(output.map(|value| value.expect("every array element converted")))
+    }
+}
+impl<C: ?Sized, T: TryIntoEngine<C>, const N: usize> TryIntoEngine<C> for [T; N] {
+    type Engine = [T::Engine; N];
+    type Error = T::Error;
+    fn try_into_engine(&self, context: &C) -> Result<Self::Engine, Self::Error> {
+        let mut output: [Option<T::Engine>; N] = std::array::from_fn(|_| None);
+        for (target, source) in output.iter_mut().zip(self) {
+            *target = Some(source.try_into_engine(context)?);
+        }
+        Ok(output.map(|value| value.expect("every array element converted")))
+    }
+}
+impl<T: TryIntoApi> TryIntoApi for [T] {
+    type Api = Vec<T::Api>;
+    type Error = T::Error;
+    fn try_into_api(&self) -> Result<Self::Api, Self::Error> {
+        self.iter().map(TryIntoApi::try_into_api).collect()
+    }
+}
+impl<T: TryIntoApi> TryIntoApi for std::sync::Arc<[T]> {
+    type Api = std::sync::Arc<[T::Api]>;
+    type Error = T::Error;
+    fn try_into_api(&self) -> Result<Self::Api, Self::Error> {
+        Ok(self.as_ref().try_into_api()?.into())
+    }
+}
+impl<T: TryIntoApi> TryIntoApi for Vec<T> {
+    type Api = Vec<T::Api>;
+    type Error = T::Error;
+    fn try_into_api(&self) -> Result<Self::Api, Self::Error> {
+        self.iter().map(TryIntoApi::try_into_api).collect()
+    }
+}
+impl<C: ?Sized, T: TryIntoEngine<C>> TryIntoEngine<C> for Vec<T> {
+    type Engine = Vec<T::Engine>;
+    type Error = T::Error;
+    fn try_into_engine(&self, context: &C) -> Result<Self::Engine, Self::Error> {
+        self.as_slice().try_into_engine(context)
+    }
+}
+impl<C: ?Sized, T: TryIntoEngine<C>> TryIntoEngine<C> for [T] {
+    type Engine = Vec<T::Engine>;
+    type Error = T::Error;
+    fn try_into_engine(&self, context: &C) -> Result<Self::Engine, Self::Error> {
+        self.iter()
+            .map(|value| value.try_into_engine(context))
+            .collect()
+    }
+}
+impl TryIntoApi for (horizon_client::text::Text, u32) {
+    type Api = (mod_api::Text, u32);
+    type Error = mod_api::text::TextFormError;
+    fn try_into_api(&self) -> Result<Self::Api, Self::Error> {
+        Ok((self.0.try_into_api()?, self.1))
+    }
+}
+impl<C: ?Sized> TryIntoEngine<C> for (mod_api::Text, u32) {
+    type Engine = (horizon_client::text::Text, u32);
+    type Error = mod_api::text::TextFormError;
+    fn try_into_engine(&self, context: &C) -> Result<Self::Engine, Self::Error> {
+        Ok((self.0.try_into_engine(context)?, self.1))
+    }
+}
+
+impl<A: TryIntoApi, B: TryIntoApi<Error = A::Error>> TryIntoApi for (A, B) {
+    type Api = (A::Api, B::Api);
+    type Error = A::Error;
+    fn try_into_api(&self) -> Result<Self::Api, Self::Error> {
+        Ok((self.0.try_into_api()?, self.1.try_into_api()?))
+    }
+}
+impl<C: ?Sized> TryIntoEngine<C> for (mod_api::Text, mod_api::Text) {
+    type Engine = (horizon_client::text::Text, horizon_client::text::Text);
+    type Error = mod_api::text::TextFormError;
+    fn try_into_engine(&self, context: &C) -> Result<Self::Engine, Self::Error> {
+        Ok((
+            self.0.try_into_engine(context)?,
+            self.1.try_into_engine(context)?,
+        ))
+    }
 }
 
 impl TryIntoApi for super::spill::BlockItemDrop {
@@ -447,21 +645,387 @@ impl TryIntoApi for super::spill::BlockItemDrop {
         )))
     }
 }
+impl TryIntoEngine for mod_api::ItemDrop {
+    type Engine = super::spill::BlockItemDrop;
+    type Error = StackWriteError;
+    fn try_into_engine(&self, items: &Items) -> Result<Self::Engine, Self::Error> {
+        let stack = self.stack.try_into_engine(items)?;
+        Ok(Self::Engine::from_api(self, stack))
+    }
+}
 
-/// Edited drops back as engine drops, as `Vec<ItemDrop>::try_into_engine` would. The engine type is
-/// the game's own, so this cannot be a `TryIntoEngine` impl on `ItemDrop`: the trait and the type
-/// both live in other crates.
-pub(in crate::game) fn item_drops_into_engine(
-    drops: &[mod_api::ItemDrop],
-    items: &Items,
-) -> Result<Vec<super::spill::BlockItemDrop>, StackWriteError> {
-    drops
-        .iter()
-        .map(|drop| {
-            let stack = drop.stack.try_into_engine(items)?;
-            Ok(super::spill::BlockItemDrop::from_api(drop, stack))
+impl TryIntoEngine for mod_api::ItemDisplayContext {
+    type Engine = horizon_assets::item_model::DisplayContext;
+    type Error = ();
+    fn try_into_engine(&self, _: &Items) -> Result<Self::Engine, Self::Error> {
+        use horizon_assets::item_model::DisplayContext as Engine;
+        use mod_api::ItemDisplayContext as Api;
+        Ok(match self {
+            Api::None => Engine::None,
+            Api::ThirdPersonLeftHand => Engine::ThirdPersonLeftHand,
+            Api::ThirdPersonRightHand => Engine::ThirdPersonRightHand,
+            Api::FirstPersonLeftHand => Engine::FirstPersonLeftHand,
+            Api::FirstPersonRightHand => Engine::FirstPersonRightHand,
+            Api::Head => Engine::Head,
+            Api::Gui => Engine::Gui,
+            Api::Ground => Engine::Ground,
+            Api::Fixed => Engine::Fixed,
+            Api::OnShelf => Engine::OnShelf,
+            _ => return Err(()),
         })
-        .collect()
+    }
+}
+
+impl TryIntoApi for horizon_client::merchant::ItemCost {
+    type Api = mod_api::ItemCost;
+    type Error = StackReadError;
+    fn try_into_api(&self) -> Result<Self::Api, Self::Error> {
+        Ok(mod_api::ItemCost::new(self.stack.try_into_api()?))
+    }
+}
+impl TryIntoEngine for mod_api::ItemCost {
+    type Engine = horizon_client::merchant::ItemCost;
+    type Error = StackWriteError;
+    fn try_into_engine(&self, items: &Items) -> Result<Self::Engine, Self::Error> {
+        Ok(Self::Engine {
+            stack: self.stack.try_into_engine(items)?,
+        })
+    }
+}
+impl TryIntoApi for horizon_client::merchant::MerchantOffer {
+    type Api = mod_api::MerchantOffer;
+    type Error = StackReadError;
+    fn try_into_api(&self) -> Result<Self::Api, Self::Error> {
+        let mut offer = mod_api::MerchantOffer::new(
+            self.base_cost_a.try_into_api()?,
+            self.cost_b.try_into_api()?,
+            self.result.try_into_api()?,
+            self.max_uses,
+            self.xp,
+            self.price_multiplier,
+        );
+        offer.uses = self.uses;
+        offer.reward_exp = self.reward_exp;
+        offer.special_price_diff = self.special_price_diff;
+        offer.demand = self.demand;
+        Ok(offer)
+    }
+}
+impl TryIntoEngine for mod_api::MerchantOffer {
+    type Engine = horizon_client::merchant::MerchantOffer;
+    type Error = StackWriteError;
+    fn try_into_engine(&self, items: &Items) -> Result<Self::Engine, Self::Error> {
+        Ok(Self::Engine {
+            base_cost_a: self.base_cost_a.try_into_engine(items)?,
+            cost_b: self.cost_b.try_into_engine(items)?,
+            result: self.result.try_into_engine(items)?,
+            uses: self.uses,
+            max_uses: self.max_uses,
+            reward_exp: self.reward_exp,
+            special_price_diff: self.special_price_diff,
+            demand: self.demand,
+            price_multiplier: self.price_multiplier,
+            xp: self.xp,
+        })
+    }
+}
+
+impl TryIntoApi for EngineStack {
+    type Api = ApiStack;
+    type Error = StackReadError;
+
+    fn try_into_api(&self) -> Result<ApiStack, Self::Error> {
+        let key = mod_api::__private::item_key(&self.item).ok_or(StackReadError::UnknownItem)?;
+        let mut result = ApiStack::new(key, self.count).ok_or(StackReadError::Empty)?;
+        if self.carries_component(None, "minecraft:damage") {
+            result.set_damage(self.damage);
+        }
+        if let Some(Tag::Compound(patch)) = horizon_items::item_data::encode_extra_components(self)
+        {
+            result
+                .set_components(patch)
+                .map_err(StackReadError::InvalidComponents)?;
+        }
+        Ok(result)
+    }
+}
+
+impl TryIntoApi for horizon_assets::item_model::StackView {
+    type Api = ApiStack;
+    type Error = StackReadError;
+
+    fn try_into_api(&self) -> Result<ApiStack, StackReadError> {
+        let count = u32::try_from(self.count)
+            .ok()
+            .filter(|&count| count > 0)
+            .ok_or(StackReadError::Empty)?;
+        let components = Tag::compound(self.patch.iter().map(|(name, value)| match value {
+            Some(value) => (
+                horizon_core::nbt::JavaString::from(name.as_str()),
+                horizon_client_core::scoreboard::json_to_tag(value),
+            ),
+            None => (
+                horizon_core::nbt::JavaString::from(format!("!{name}").as_str()),
+                Tag::Compound(Compound::new()),
+            ),
+        }));
+        let key = mod_api::__private::item_key(&self.item).ok_or(StackReadError::UnknownItem)?;
+        let mut stack = ApiStack::new(key, count).ok_or(StackReadError::Empty)?;
+        let Tag::Compound(patch) = components else {
+            unreachable!("model patch is constructed as a compound")
+        };
+        stack
+            .set_components(patch)
+            .map_err(StackReadError::InvalidComponents)?;
+        Ok(stack)
+    }
+}
+
+impl TryIntoEngine for mod_api::ItemResource {
+    type Engine = EngineStack;
+    type Error = StackWriteError;
+    fn try_into_engine(&self, items: &Items) -> Result<Self::Engine, Self::Error> {
+        self.as_stack().try_into_engine(items)
+    }
+}
+
+/// Encode an API value for a read-only predicate or drawing, without imposing resident maxima.
+/// Unknown keys and unrepresentable/invalid effect payloads still refuse conversion.
+/// The write conversion below adds authoritative registry-dependent validation.
+pub(in crate::game) fn stack_value(value: &ApiStack) -> Result<EngineStack, StackWriteError> {
+    let id = mod_api::__private::item_key_id(value.item()).ok_or(StackWriteError::UnknownItem)?;
+    encode_stack(value, id.into())
+}
+
+fn encode_stack(
+    value: &ApiStack,
+    item: std::sync::Arc<str>,
+) -> Result<EngineStack, StackWriteError> {
+    let mut patch = value.components().map(|patch| patch.as_nbt().clone());
+    // Let the existing component codec preserve explicit zero versus prototype inheritance.
+    if value.damage_component() == Some(0) {
+        patch
+            .get_or_insert_with(Default::default)
+            .insert(JavaString::from("minecraft:damage"), Tag::Int(0));
+    }
+    let patch = patch.map(Tag::Compound);
+    let (_, extra) = horizon_items::item_data::decode_components(patch.as_ref());
+    let stack = EngineStack {
+        item,
+        count: value.count(),
+        damage: value.damage(),
+        extra,
+    stack_id: horizon_core::provenance::StackId::NONE,
+    };
+    content_declarations::validate_decoded_effects(patch.as_ref(), &stack)?;
+    Ok(stack)
+}
+
+impl TryIntoApi for crate::crafting::RecipeRule {
+    type Api = mod_api::RecipeRule;
+    type Error = StackReadError;
+    fn try_into_api(&self) -> Result<Self::Api, Self::Error> {
+        Ok(match self {
+            Self::Stonecutting { input, result } => mod_api::RecipeRule::Stonecutting {
+                input: input.try_into_api()?,
+                result: result.try_into_api()?,
+            },
+            Self::SmithingTransform {
+                template,
+                base,
+                addition,
+                result,
+            } => mod_api::RecipeRule::SmithingTransform {
+                template: template.try_into_api()?,
+                base: base.try_into_api()?,
+                addition: addition.try_into_api()?,
+                result: result.try_into_api()?,
+            },
+            Self::SmithingTrim {
+                template,
+                base,
+                addition,
+                pattern,
+            } => mod_api::RecipeRule::SmithingTrim {
+                template: template.try_into_api()?,
+                base: base.try_into_api()?,
+                addition: addition.try_into_api()?,
+                pattern: pattern.try_into_api()?,
+            },
+            Self::BannerDuplicate { banner, result } => mod_api::RecipeRule::BannerDuplicate {
+                banner: banner.try_into_api()?,
+                result: result.try_into_api()?,
+            },
+            Self::ShieldDecoration {
+                banner,
+                target,
+                result,
+            } => mod_api::RecipeRule::ShieldDecoration {
+                banner: banner.try_into_api()?,
+                target: target.try_into_api()?,
+                result: result.try_into_api()?,
+            },
+            Self::Transmute {
+                input,
+                material,
+                min,
+                max,
+                add_count,
+                result,
+            } => mod_api::RecipeRule::Transmute {
+                input: input.try_into_api()?,
+                material: material.try_into_api()?,
+                min: *min,
+                max: *max,
+                add_count: *add_count,
+                result: result.try_into_api()?,
+            },
+            Self::Dye {
+                target,
+                dye,
+                result,
+            } => mod_api::RecipeRule::Dye {
+                target: target.try_into_api()?,
+                dye: dye.try_into_api()?,
+                result: result.try_into_api()?,
+            },
+            Self::Imbue {
+                source,
+                material,
+                result,
+            } => mod_api::RecipeRule::Imbue {
+                source: source.try_into_api()?,
+                material: material.try_into_api()?,
+                result: result.try_into_api()?,
+            },
+            Self::BookCloning {
+                source,
+                material,
+                min,
+                max,
+                result,
+            } => mod_api::RecipeRule::BookCloning {
+                source: source.try_into_api()?,
+                material: material.try_into_api()?,
+                min: *min,
+                max: *max,
+                result: result.try_into_api()?,
+            },
+            Self::FireworkRocket {
+                shell,
+                fuel,
+                star,
+                result,
+            } => mod_api::RecipeRule::FireworkRocket {
+                shell: shell.try_into_api()?,
+                fuel: fuel.try_into_api()?,
+                star: star.try_into_api()?,
+                result: result.try_into_api()?,
+            },
+            Self::FireworkStar {
+                dye,
+                fuel,
+                trail,
+                twinkle,
+                shapes,
+                result,
+            } => mod_api::RecipeRule::FireworkStar {
+                dye: dye.try_into_api()?,
+                fuel: fuel.try_into_api()?,
+                trail: trail.try_into_api()?,
+                twinkle: twinkle.try_into_api()?,
+                shapes: shapes.try_into_api()?,
+                result: result.try_into_api()?,
+            },
+            Self::FireworkStarFade {
+                dye,
+                target,
+                result,
+            } => mod_api::RecipeRule::FireworkStarFade {
+                dye: dye.try_into_api()?,
+                target: target.try_into_api()?,
+                result: result.try_into_api()?,
+            },
+            Self::MapExtending {
+                map,
+                material,
+                result,
+            } => mod_api::RecipeRule::MapExtending {
+                map: map.try_into_api()?,
+                material: material.try_into_api()?,
+                result: result.try_into_api()?,
+            },
+            Self::DecoratedPot {
+                back,
+                left,
+                right,
+                front,
+                result,
+            } => mod_api::RecipeRule::DecoratedPot {
+                back: back.try_into_api()?,
+                left: left.try_into_api()?,
+                right: right.try_into_api()?,
+                front: front.try_into_api()?,
+                result: result.try_into_api()?,
+            },
+            Self::RepairItem => mod_api::RecipeRule::RepairItem,
+        })
+    }
+}
+
+impl TryIntoApi for crate::crafting::RecipeTemplate {
+    type Api = mod_api::RecipeTemplate;
+    type Error = StackReadError;
+    fn try_into_api(&self) -> Result<Self::Api, Self::Error> {
+        Ok(mod_api::RecipeTemplate::new(
+            self.item.clone(),
+            self.count,
+            self.components.clone(),
+        ))
+    }
+}
+impl TryIntoApi for crate::crafting::RecipeTrimPattern {
+    type Api = mod_api::RecipeTrimPattern;
+    type Error = StackReadError;
+    fn try_into_api(&self) -> Result<Self::Api, Self::Error> {
+        Ok(match self {
+            Self::Reference(id) => mod_api::RecipeTrimPattern::Reference(id.clone()),
+            Self::Inline {
+                asset_id,
+                description,
+                decal,
+            } => mod_api::RecipeTrimPattern::Inline {
+                asset_id: asset_id.clone(),
+                description: description.clone(),
+                decal: *decal,
+            },
+        })
+    }
+}
+impl TryIntoApi for crate::crafting::FireworkShapeIngredient {
+    type Api = mod_api::FireworkShapeIngredient;
+    type Error = StackReadError;
+    fn try_into_api(&self) -> Result<Self::Api, Self::Error> {
+        Ok(mod_api::FireworkShapeIngredient::new(
+            self.shape.try_into_api().unwrap(),
+            self.ingredient.try_into_api()?,
+        ))
+    }
+}
+impl TryIntoApi for crate::crafting::RecipeSnapshot {
+    type Api = mod_api::Recipe;
+    type Error = StackReadError;
+    fn try_into_api(&self) -> Result<Self::Api, Self::Error> {
+        let mut result =
+            mod_api::Recipe::new(self.id.clone(), self.kind.clone(), self.json.clone());
+        result.group = self.group.clone();
+        result.ingredients = self.ingredients.try_into_api()?;
+        result.results = self.results.try_into_api()?;
+        result.cooking_time = self.cooking_time;
+        result.experience = self.experience;
+        result.rule = self.rule.try_into_api()?;
+        Ok(result)
+    }
 }
 
 /// Install the engine-facing callbacks; snapshots never enter engine storage.
@@ -498,13 +1062,9 @@ pub(crate) fn install_stack_hooks() {
 
 struct ApiSlot<'a> {
     engine: &'a mut dyn crate::menu::SlotView,
-    direction: mod_api::StackedOnOtherDirection,
     invalid: bool,
 }
 impl mod_api::item::menu::SlotView for ApiSlot<'_> {
-    fn stacking_direction(&self) -> mod_api::StackedOnOtherDirection {
-        self.direction
-    }
     fn item(&self) -> Option<ApiStack> {
         self.engine.item().and_then(|s| s.try_into_api().ok())
     }
@@ -516,20 +1076,6 @@ impl mod_api::item::menu::SlotView for ApiSlot<'_> {
     }
     fn allow_modification(&self) -> bool {
         self.engine.allow_modification()
-    }
-    fn set(&mut self, stack: Option<ApiStack>) {
-        let value = match stack
-            .as_ref()
-            .map(|s| s.try_into_engine(self.engine.items()))
-            .transpose()
-        {
-            Ok(s) => s,
-            Err(_) => {
-                self.invalid = true;
-                return;
-            }
-        };
-        self.engine.set(value);
     }
     fn safe_insert(&mut self, stack: Option<ApiStack>, count: u32) -> Option<ApiStack> {
         let value = match stack
@@ -575,52 +1121,15 @@ pub(crate) fn menu_still_valid(
     let context = reader.context();
     mod_api::dispatch_menu_still_valid(&context, player, menu, pos, eye, valid);
 }
-/// Adapt a player's blockless mod menu `stillValid` check; the game asks only for a menu
-/// whose type has a part answering it (`blockless_menu_still_valid_listens`, when it opened).
-pub(crate) fn blockless_menu_still_valid(
-    context: &horizon_world::native_load_context::LoopContext,
-    player: u128,
-    menu: &str,
-    pos: Option<[i32; 3]>,
-    eye: [f64; 3],
-    valid: &mut bool,
-) {
-    let reader = horizon_client_render::api_context::LoopReader(context);
-    let context = reader.context();
-    mod_api::dispatch_blockless_menu_still_valid(&context, player, menu, pos, eye, valid);
-}
 
 pub(crate) fn stacked_on_other(
     context: &horizon_world::native_load_context::LoopContext,
     event: &mut crate::menu::StackedOnOther<'_>,
     canceled: &mut bool,
 ) {
-    let target_item: Option<std::sync::Arc<str>> = match event.direction {
-        mod_api::StackedOnOtherDirection::Event => {
-            if !mod_api::__private::listened(mod_api::HookId::ItemStackedOnOther) {
-                return;
-            }
-            None
-        }
-        mod_api::StackedOnOtherDirection::CarriedOnOther => {
-            if !mod_api::__private::has_part_hook(mod_api::HookId::ItemStackedOnOther) {
-                return;
-            }
-            let Some(item) = event.carried.0.as_ref().map(|s| s.item.clone()) else {
-                return;
-            };
-            Some(item)
-        }
-        mod_api::StackedOnOtherDirection::OtherStackedOnMe => {
-            if !mod_api::__private::has_part_hook(mod_api::HookId::ItemStackedOnOther) {
-                return;
-            }
-            let Some(item) = event.clicked.item().map(|s| s.item) else {
-                return;
-            };
-            Some(item)
-        }
-    };
+    if !mod_api::__private::listened(mod_api::HookId::ItemStackedOnOther) {
+        return;
+    }
     let Ok(mut carried) = event.carried.0.try_into_api() else {
         return;
     };
@@ -630,7 +1139,6 @@ pub(crate) fn stacked_on_other(
     let mut run = |clicked: &mut dyn crate::menu::SlotView| {
         let mut slot = ApiSlot {
             engine: clicked,
-            direction: event.direction,
             invalid: false,
         };
         let mut api = mod_api::item::menu::StackedOnOther {
@@ -644,21 +1152,11 @@ pub(crate) fn stacked_on_other(
             clicked: &mut slot,
             cancellation_result,
         };
-        let reader = horizon_client_render::api_context::LoopReader(context);
-        let loop_ctx = reader.context();
-        match target_item.as_deref() {
-            None => mod_api::dispatch_item_stacked_on_other(
-                &loop_ctx,
-                &mut api,
-                &mut candidate_canceled,
-            ),
-            Some(item) => mod_api::dispatch_item_stacked_on_other_part(
-                item,
-                &loop_ctx,
-                &mut api,
-                &mut candidate_canceled,
-            ),
-        }
+        mod_api::dispatch_item_stacked_on_other(
+            &horizon_client_render::api_context::LoopReader(context).context(),
+            &mut api,
+            &mut candidate_canceled,
+        );
         cancellation_result = api.cancellation_result;
         if slot.invalid {
             return false;
@@ -689,6 +1187,147 @@ pub(crate) fn stacked_on_other(
     }
 }
 
+impl TryIntoApi for crate::stations::AnvilResult {
+    type Api = mod_api::item::stations::AnvilResult;
+    type Error = StackReadError;
+    fn try_into_api(&self) -> Result<Self::Api, Self::Error> {
+        Ok(mod_api::item::stations::AnvilResult {
+            result: self.result.try_into_api()?,
+            cost: self.cost,
+            repair_item_count_cost: self.repair_item_count_cost,
+            only_renaming: self.only_renaming,
+        })
+    }
+}
+impl TryIntoEngine for mod_api::item::stations::AnvilResult {
+    type Engine = crate::stations::AnvilResult;
+    type Error = StackWriteError;
+    fn try_into_engine(&self, items: &Items) -> Result<Self::Engine, Self::Error> {
+        Ok(crate::stations::AnvilResult {
+            result: self.result.try_into_engine(items)?,
+            cost: self.cost,
+            repair_item_count_cost: self.repair_item_count_cost,
+            only_renaming: self.only_renaming,
+        })
+    }
+}
+impl TryIntoApi for crate::menu::AnvilCraft {
+    type Api = mod_api::item::menu::AnvilCraft;
+    type Error = StackReadError;
+    fn try_into_api(&self) -> Result<Self::Api, Self::Error> {
+        Ok(mod_api::item::menu::AnvilCraft {
+            left: self.left.try_into_api()?,
+            right: self.right.try_into_api()?,
+            output: self.output.try_into_api()?,
+        })
+    }
+}
+impl TryIntoEngine for mod_api::item::menu::AnvilCraft {
+    type Engine = crate::menu::AnvilCraft;
+    type Error = StackWriteError;
+    fn try_into_engine(&self, items: &Items) -> Result<Self::Engine, Self::Error> {
+        Ok(crate::menu::AnvilCraft {
+            left: self.left.try_into_engine(items)?,
+            right: self.right.try_into_engine(items)?,
+            output: self.output.try_into_engine(items)?,
+        })
+    }
+}
+impl TryIntoApi for crate::menu::GrindstonePlace {
+    type Api = mod_api::item::menu::GrindstonePlace;
+    type Error = StackReadError;
+    fn try_into_api(&self) -> Result<Self::Api, Self::Error> {
+        Ok(mod_api::item::menu::GrindstonePlace {
+            top: self.top.try_into_api()?,
+            bottom: self.bottom.try_into_api()?,
+            vanilla_output: self.vanilla_output.try_into_api()?,
+            output: self.output.try_into_api()?,
+            xp: self.xp,
+        })
+    }
+}
+impl TryIntoEngine for mod_api::item::menu::GrindstonePlace {
+    type Engine = crate::menu::GrindstonePlace;
+    type Error = StackWriteError;
+    fn try_into_engine(&self, items: &Items) -> Result<Self::Engine, Self::Error> {
+        Ok(crate::menu::GrindstonePlace {
+            top: self.top.try_into_engine(items)?,
+            bottom: self.bottom.try_into_engine(items)?,
+            vanilla_output: self.vanilla_output.try_into_engine(items)?,
+            output: self.output.try_into_engine(items)?,
+            xp: self.xp,
+        })
+    }
+}
+impl TryIntoApi for crate::menu::GrindstoneTake {
+    type Api = mod_api::item::menu::GrindstoneTake;
+    type Error = StackReadError;
+    fn try_into_api(&self) -> Result<Self::Api, Self::Error> {
+        Ok(mod_api::item::menu::GrindstoneTake {
+            top: self.top.try_into_api()?,
+            bottom: self.bottom.try_into_api()?,
+            xp: self.xp,
+            new_top: self.new_top.try_into_api()?,
+            new_bottom: self.new_bottom.try_into_api()?,
+        })
+    }
+}
+impl TryIntoEngine for mod_api::item::menu::GrindstoneTake {
+    type Engine = crate::menu::GrindstoneTake;
+    type Error = StackWriteError;
+    fn try_into_engine(&self, items: &Items) -> Result<Self::Engine, Self::Error> {
+        Ok(crate::menu::GrindstoneTake {
+            top: self.top.try_into_engine(items)?,
+            bottom: self.bottom.try_into_engine(items)?,
+            xp: self.xp,
+            new_top: self.new_top.try_into_engine(items)?,
+            new_bottom: self.new_bottom.try_into_engine(items)?,
+        })
+    }
+}
+
+impl TryIntoApi for crate::menu::AnvilUpdate {
+    type Api = mod_api::item::menu::AnvilUpdate;
+    type Error = StackReadError;
+    fn try_into_api(&self) -> Result<Self::Api, Self::Error> {
+        let vanilla = mod_api::item::stations::AnvilResult {
+            result: self.vanilla.output.try_into_api()?,
+            cost: self.vanilla.xp_cost,
+            repair_item_count_cost: self.vanilla.material_cost.max(0) as u32,
+            only_renaming: false,
+        };
+        let mut result = mod_api::item::menu::AnvilUpdate::new(
+            self.left.try_into_api()?,
+            self.right.try_into_api()?,
+            self.name.clone(),
+            &vanilla,
+        );
+        result.output = self.output.try_into_api()?;
+        result.xp_cost = self.xp_cost;
+        result.material_cost = self.material_cost;
+        Ok(result)
+    }
+}
+
+impl TryIntoEngine for mod_api::item::menu::AnvilUpdate {
+    type Engine = crate::menu::AnvilUpdate;
+    type Error = StackWriteError;
+    fn try_into_engine(&self, items: &Items) -> Result<Self::Engine, Self::Error> {
+        Ok(crate::menu::AnvilUpdate {
+            left: self.left.try_into_engine(items)?,
+            right: self.right.try_into_engine(items)?,
+            name: self.name.clone(),
+            vanilla: crate::menu::AnvilVanilla {
+                output: self.vanilla.output.try_into_engine(items)?,
+                xp_cost: self.vanilla.xp_cost,
+                material_cost: self.vanilla.material_cost,
+            },
+            output: self.output.try_into_engine(items)?,
+            xp_cost: self.xp_cost,
+            material_cost: self.material_cost,
+        })
+    }
+}
 impl super::Game<'_> {
     pub(in crate::game) fn api_anvil_update(
         &mut self,
@@ -955,7 +1594,6 @@ mod attribute_boundary_tests {
                 "minecraft:armor_stand",
                 &equipment,
                 &items,
-                &horizon_items::enchant::Enchantments::default(),
                 Vec::new,
             )
             .unwrap();
@@ -1034,7 +1672,7 @@ mod enchantment_boundary_tests {
 }
 
 #[cfg(test)]
-pub(in crate::game) fn prepare_stack_boundary_tests() {
+fn prepare_stack_boundary_tests() {
     install_stack_hooks();
     install_parts(&[]).unwrap();
     mod_api::__private::resolve_items([
@@ -1044,9 +1682,6 @@ pub(in crate::game) fn prepare_stack_boundary_tests() {
         "minecraft:netherite_chestplate",
         "minecraft:diamond_chestplate",
         "minecraft:potion",
-        "minecraft:bundle",
-        "minecraft:stone",
-        "minecraft:dirt",
     ])
     .unwrap();
 }
@@ -1101,73 +1736,48 @@ mod brewed_boundary_tests {
     }
 }
 
-#[cfg(test)]
-mod anvil_craft_boundary_tests {
-    use super::*;
-    struct NoHost;
-    impl mod_api::Host for NoHost {}
-    mod_api::impl_host_areas!(NoHost);
-    impl mod_api::ServerHost for NoHost {}
-    mod_api::impl_server_host_areas!(NoHost);
-    struct Watch(std::sync::Arc<std::sync::Mutex<Vec<(&'static str, i32)>>>);
-    #[mod_api::__subscriptions]
-    impl mod_api::Hooks for Watch {
-        fn anvil_craft_pre(
-            &self,
-            _: &mut dyn mod_api::ServerHost,
-            event: &mut mod_api::AnvilCraftPreEvent<'_>,
-        ) -> mod_api::Flow {
-            self.0.lock().unwrap().push(("pre", event.craft.xp_cost));
-            mod_api::Flow::Continue
-        }
-        fn anvil_craft_post(
-            &self,
-            _: &mut dyn mod_api::ServerHost,
-            event: &mut mod_api::AnvilCraftPostEvent<'_>,
-        ) {
-            self.0.lock().unwrap().push(("post", event.craft.xp_cost));
-        }
-    }
-    #[test]
-    fn anvil_craft_pre_and_post_receive_the_converted_xp_cost() {
-        prepare_stack_boundary_tests();
-        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        mod_platform::testing::with_mods(
-            vec![mod_api::ModEntry::new(
-                "watch",
-                Box::new(Watch(seen.clone())),
-            )]
-            .into(),
-            || {
-                let craft = crate::menu::AnvilCraft {
-                    left: Some(EngineStack::new("minecraft:iron_sword", 1)),
-                    right: Some(EngineStack::new("minecraft:stick", 1)),
-                    output: EngineStack::new("minecraft:iron_sword", 1),
-                    xp_cost: 7,
-                }
-                .try_into_api()
-                .unwrap();
-                let mut cancel = false;
-                mod_api::dispatch_anvil_craft_pre(
-                    &mut NoHost,
-                    9,
-                    "Steve",
-                    [1, 64, 2],
-                    &craft,
-                    &mut cancel,
-                );
-                assert!(!cancel);
-                mod_api::dispatch_anvil_craft_post(&mut NoHost, 9, "Steve", [1, 64, 2], &craft);
-            },
-        );
-        assert_eq!(*seen.lock().unwrap(), [("pre", 7), ("post", 7)]);
+impl TryIntoApi for crate::containers::ModBlockEntityFields {
+    type Api = mod_api::item::containers::ModBlockEntityFields;
+    type Error = StackReadError;
+    fn try_into_api(&self) -> Result<Self::Api, Self::Error> {
+        Ok(mod_api::item::containers::ModBlockEntityFields {
+            nbt: self.nbt.clone(),
+            items: self.items.try_into_api()?,
+            data: self.data.clone(),
+        })
     }
 }
+impl TryIntoEngine for mod_api::item::containers::ModBlockEntityFields {
+    type Engine = crate::containers::ModBlockEntityFields;
+    type Error = StackWriteError;
+    fn try_into_engine(&self, items: &Items) -> Result<Self::Engine, Self::Error> {
+        Ok(crate::containers::ModBlockEntityFields {
+            nbt: self.nbt.clone(),
+            items: self.items.try_into_engine(items)?,
+            data: self.data.clone(),
+        })
+    }
+}
+impl TryIntoApi for crate::containers::ModBlockEntity {
+    type Api = mod_api::ModBlockEntity;
+    type Error = StackReadError;
+    fn try_into_api(&self) -> Result<Self::Api, Self::Error> {
+        Ok(mod_api::ModBlockEntity::from_snapshot(
+            self.id().to_owned(),
+            (**self).try_into_api()?,
+            mod_api::item::containers::ModRevision::from_snapshot(
+                self.revision().identity(),
+                self.revision().changes(),
+            ),
+        ))
+    }
+}
+
+include!("api_values/block_entity_writeback.rs");
 
 impl super::Game<'_> {
     pub(in crate::game) fn api_block_entity_update_tag(
         pos: [i32; 3],
-        level: mod_api::LevelRef,
         entity: &crate::containers::ModBlockEntity,
         tag: &mut Option<horizon_core::nbt::Compound>,
     ) {
@@ -1175,7 +1785,7 @@ impl super::Game<'_> {
             return;
         }
         if let Ok(api) = entity.try_into_api() {
-            Self::native_block_entity_update_tag(pos, level, &api, tag);
+            Self::native_block_entity_update_tag(pos, &api, tag);
         }
     }
     pub(in crate::game) fn api_block_entity_submit(
@@ -1234,51 +1844,19 @@ impl super::Game<'_> {
 
     pub(in crate::game) fn api_menu_button(
         &mut self,
-        menu: &str,
-        context: &mod_api::item::menu::MenuButtonClickContext,
-        entity: Option<&mut crate::containers::ModBlockEntity>,
+        context: &mod_api::item::menu::MenuButtonContext,
+        entity: &mut crate::containers::ModBlockEntity,
         carried: &mut Option<EngineStack>,
-        legacy: Option<&mod_api::item::menu::MenuButtonContext>,
-        valid: impl FnOnce(&Self) -> bool,
     ) {
-        if !mod_api::__private::has_part_hook(mod_api::HookId::MenuButtonClick)
-            && (legacy.is_none()
-                || (!mod_api::__private::has_part_hook(mod_api::HookId::MenuButton)
-                    && !mod_api::__private::has_part_hook(mod_api::HookId::MenuButtonValid)))
-        {
+        if !mod_api::__private::has_part_hook(mod_api::HookId::MenuButton) {
             return;
         }
-        let Ok(mut cursor) = carried.try_into_api() else {
+        let (Ok(mut api), Ok(mut cursor)) = (entity.try_into_api(), carried.try_into_api()) else {
             return;
         };
-        let mut api_entity = match entity {
-            Some(entity) => {
-                let Ok(api) = entity.try_into_api() else {
-                    return;
-                };
-                let revision = api.revision();
-                Some((entity, api, revision))
-            }
-            None => None,
-        };
+        let revision = api.revision();
         let original = cursor.clone();
-        if let (Some(context), Some((_, api, _))) = (legacy, api_entity.as_mut()) {
-            let mut cancel = false;
-            self.native_menu_button_valid(context, api, &mut cancel);
-            if cancel {
-                return;
-            }
-            self.native_menu_button(context, api, &mut cursor);
-        }
-        self.native_menu_button_click(
-            menu,
-            context,
-            api_entity.as_mut().map(|(_, api, _)| api),
-            &mut cursor,
-        );
-        if !valid(self) {
-            return;
-        }
+        self.native_menu_button(context, &mut api, &mut cursor);
         let cursor = if cursor == original {
             Ok(None)
         } else {
@@ -1287,26 +1865,15 @@ impl super::Game<'_> {
                 .map(Some)
                 .map_err(|_| BlockEntitySnapshotError::InvalidStack)
         };
-        match api_entity {
-            Some((entity, api, revision)) => {
-                if let Ok(Some(cursor)) = finish_block_entity_writeback(
-                    entity,
-                    &api,
-                    revision,
-                    self.items(),
-                    "menu_button",
-                    cursor,
-                ) {
-                    *carried = cursor;
-                }
-            }
-            None => match cursor {
-                Ok(Some(cursor)) => *carried = cursor,
-                Ok(None) => {}
-                Err(error) => {
-                    log::warn!("mod menu_button cursor write refused: {error:?}");
-                }
-            },
+        if let Ok(Some(cursor)) = finish_block_entity_writeback(
+            entity,
+            &api,
+            revision,
+            self.items(),
+            "menu_button",
+            cursor,
+        ) {
+            *carried = cursor;
         }
     }
     pub(in crate::game) fn api_menu_quick_move(
@@ -1384,7 +1951,6 @@ mod stacked_slot_tests;
 #[cfg(test)]
 mod block_entity_snapshot_tests {
     use super::*;
-    use horizon_gameplay::api_values::block_entity_writeback::apply_block_entity_snapshot;
     #[test]
     fn rejected_writebacks_invalidate_tick() {
         assert_rejected_writeback("block_entity_tick");
@@ -1654,7 +2220,8 @@ mod stack_limit_tests {
         removed.set_damage(0);
         assert!(removed.try_into_engine(&items).is_ok());
 
-        std::sync::Arc::make_mut(&mut items.items)
+        items
+            .items
             .get_mut("minecraft:diamond_sword")
             .unwrap()
             .max_damage = u32::MAX;
@@ -1952,6 +2519,28 @@ mod item_model_snapshot_tests {
     }
 }
 
+impl TryIntoApi for horizon_client_core::suggestion::Suggestion {
+    type Api = mod_api::Suggestion;
+    type Error = std::convert::Infallible;
+    fn try_into_api(&self) -> Result<Self::Api, Self::Error> {
+        let mut value = mod_api::Suggestion::new(self.range, self.text.clone());
+        value.tooltip.clone_from(&self.tooltip);
+        value.int_value = self.int_value;
+        Ok(value)
+    }
+}
+impl TryIntoEngine for mod_api::Suggestion {
+    type Engine = horizon_client_core::suggestion::Suggestion;
+    type Error = StackWriteError;
+    fn try_into_engine(&self, _: &Items) -> Result<Self::Engine, Self::Error> {
+        Ok(Self::Engine {
+            range: self.range,
+            text: self.text.clone(),
+            tooltip: self.tooltip.clone(),
+            int_value: self.int_value,
+        })
+    }
+}
 #[cfg(test)]
 mod completion_snapshot_tests {
     use super::*;
@@ -1977,12 +2566,37 @@ mod completion_snapshot_tests {
     }
 }
 
+// Registration declarations do not need a live item registry.
+impl TryIntoEngine<()> for mod_api::BlockEntityTypeDecl {
+    type Engine = horizon_mod_package::content::BlockEntityType;
+    type Error = std::convert::Infallible;
+    fn try_into_engine(&self, _: &()) -> Result<Self::Engine, Self::Error> {
+        Ok(Self::Engine {
+            id: self.id.clone(),
+            blocks: self.blocks.clone(),
+        })
+    }
+}
 pub(in crate::game) fn block_entity_declarations()
 -> Vec<horizon_mod_package::content::BlockEntityType> {
     mod_api::__private::block_entity_types()
         .iter()
         .map(|decl| decl.try_into_engine(&()).unwrap())
         .collect()
+}
+
+impl TryIntoEngine<()> for mod_api::GameRuleDecl {
+    type Engine = horizon_client_core::gamerules::Rule;
+    type Error = std::convert::Infallible;
+    fn try_into_engine(&self, _: &()) -> Result<Self::Engine, Self::Error> {
+        Ok(Self::Engine {
+            name: self.name.clone(),
+            category: self.category.clone(),
+            default: horizon_client_core::gamerules::Value::Bool(self.default),
+            min: 0,
+            max: 0,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -2022,6 +2636,134 @@ mod declaration_snapshot_tests {
     }
 }
 
+macro_rules! gui_draw_value {
+    ($draw:expr, $from:ident, $to:ident, $convert:ident($($args:expr),*)) => {
+        match $draw {
+            $from::Sprite {
+                sprite,
+                x,
+                y,
+                w,
+                h,
+                region,
+                color,
+                blend,
+            } => $to::Sprite {
+                sprite: sprite.clone(),
+                x: *x,
+                y: *y,
+                w: *w,
+                h: *h,
+                region: *region,
+                color: *color,
+                blend: *blend,
+            },
+            $from::AtlasSprite {
+                sprite,
+                x,
+                y,
+                w,
+                h,
+                color,
+            } => $to::AtlasSprite {
+                sprite: sprite.clone(),
+                x: *x,
+                y: *y,
+                w: *w,
+                h: *h,
+                color: *color,
+            },
+            $from::Blit {
+                texture,
+                blend,
+                x,
+                y,
+                w,
+                h,
+                uv,
+                src,
+                tex,
+                color,
+            } => $to::Blit {
+                texture: texture.clone(),
+                blend: *blend,
+                x: *x,
+                y: *y,
+                w: *w,
+                h: *h,
+                uv: *uv,
+                src: *src,
+                tex: *tex,
+                color: *color,
+            },
+            $from::Fill {
+                x0,
+                y0,
+                x1,
+                y1,
+                color,
+            } => $to::Fill {
+                x0: *x0,
+                y0: *y0,
+                x1: *x1,
+                y1: *y1,
+                color: *color,
+            },
+            $from::Text {
+                text,
+                x,
+                y,
+                color,
+                shadow,
+            } => $to::Text {
+                text: text.$convert($($args),*)?,
+                x: *x,
+                y: *y,
+                color: *color,
+                shadow: *shadow,
+            },
+            $from::Item {
+                slot,
+                x,
+                y,
+                seed,
+                scale,
+                pivot,
+            } => $to::Item {
+                slot: *slot,
+                x: *x,
+                y: *y,
+                seed: *seed,
+                scale: *scale,
+                pivot: *pivot,
+            },
+            $from::Push(ops) => $to::Push(ops.clone()),
+            $from::Pop => $to::Pop,
+        }
+    };
+}
+
+impl TryIntoApi for horizon_client::hud_layout::GuiDraw {
+    type Api = mod_api::client::hud_layout::GuiDraw;
+    type Error = mod_api::text::TextFormError;
+    fn try_into_api(&self) -> Result<Self::Api, Self::Error> {
+        use horizon_client::hud_layout::GuiDraw as Engine;
+        use mod_api::client::hud_layout::GuiDraw as Api;
+        Ok(gui_draw_value!(self, Engine, Api, try_into_api()))
+    }
+}
+impl<C: ?Sized> TryIntoEngine<C> for mod_api::client::hud_layout::GuiDraw {
+    type Engine = horizon_client::hud_layout::GuiDraw;
+    type Error = mod_api::text::TextFormError;
+    fn try_into_engine(&self, _: &C) -> Result<Self::Engine, Self::Error> {
+        use horizon_client::hud_layout::GuiDraw as Engine;
+        use mod_api::client::hud_layout::GuiDraw as Api;
+        Ok(gui_draw_value!(self, Api, Engine, try_into_engine(&())))
+    }
+}
+
+#[path = "api_values/text_boundary.rs"]
+mod text_boundary;
 #[cfg(test)]
 mod gui_draw_boundary_tests {
     use super::{TryIntoApi, TryIntoEngine};
@@ -2074,14 +2816,6 @@ mod gui_draw_boundary_tests {
                 y1: 34,
                 color: 35,
             },
-            D::FillGradient {
-                x0: 36,
-                y0: -37,
-                x1: 38,
-                y1: 39,
-                top: 0x8000_0040,
-                bottom: 0xFF00_0041,
-            },
             D::Text {
                 text: text.clone(),
                 x: 41,
@@ -2099,46 +2833,12 @@ mod gui_draw_boundary_tests {
             },
             D::Push(vec![PoseOp::Translate(61., 62.), PoseOp::Scale(0.5, 1.5)]),
             D::Pop,
-            D::Texture {
-                id: mod_api::Identifier::parse("test:textures/gui/panel.png").unwrap(),
-                x: 71,
-                y: -72,
-                w: 73,
-                h: 74,
-                uv: [1.5, 2.5],
-                src: [75, -76],
-                tex: [128, 64],
-                color: 0xAABBCCDD,
-            },
-            D::PlayerFace {
-                uuid: 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210,
-                x: 71,
-                y: -72,
-                size: 16,
-                hat: true,
-                flip: true,
-                color: 0x80FF_CCAA,
-            },
-            D::Triangles(vec![[
-                horizon_client::hud_layout::GuiVertex {
-                    pos: [1.0, 2.0],
-                    argb: 0xFFFF_0000,
-                },
-                horizon_client::hud_layout::GuiVertex {
-                    pos: [3.0, 4.0],
-                    argb: 0x8000_FF00,
-                },
-                horizon_client::hud_layout::GuiVertex {
-                    pos: [5.0, 6.0],
-                    argb: 0x4000_00FF,
-                },
-            ]]),
         ];
         let api = commands.try_into_api().unwrap();
         let actual: Result<Vec<D>, mod_api::text::TextFormError> = api.try_into_engine(&());
         let actual = actual.unwrap();
         assert_eq!(actual, commands);
-        let D::Text { text: actual, .. } = &actual[5] else {
+        let D::Text { text: actual, .. } = &actual[4] else {
             panic!("text command")
         };
         assert_eq!(actual.component(), text.component());
@@ -2174,6 +2874,34 @@ mod gui_draw_boundary_tests {
     }
 }
 
+impl TryIntoApi for horizon_world::level::PlacementContext {
+    type Api = mod_api::PlacementContext;
+    type Error = StackReadError;
+    fn try_into_api(&self) -> Result<Self::Api, Self::Error> {
+        let item = if self.item.is_empty() {
+            None
+        } else {
+            Some(mod_api::__private::item_key(&self.item).ok_or(StackReadError::UnknownItem)?)
+        };
+        let mut snapshot = mod_api::PlacementContext::new(self.pos, self.face, item);
+        snapshot.hit_pos = self.hit_pos;
+        snapshot.hit = [self.hit.x, self.hit.y, self.hit.z];
+        snapshot.inside = self.inside;
+        if let horizon_world::level::PlacementSource::Player {
+            yaw,
+            pitch,
+            sneaking,
+        } = self.source
+        {
+            snapshot.yaw = yaw;
+            snapshot.pitch = pitch;
+            snapshot.sneaking = sneaking;
+        }
+        snapshot.replace_clicked = self.replace_clicked;
+        Ok(snapshot)
+    }
+}
+
 #[cfg(test)]
 mod placement_snapshot_tests {
     use super::*;
@@ -2187,11 +2915,9 @@ mod placement_snapshot_tests {
             face: horizon_core::geometry::Direction::Up,
             hit: horizon_core::geometry::Vec3::new(4.25, 5.5, 6.75),
             inside: true,
-            source: horizon_world::level::PlacementSource::Player {
-                yaw: -45.0,
-                pitch: 90.0,
-                sneaking: true,
-            },
+            yaw: -45.0,
+            pitch: 90.0,
+            sneaking: true,
             item: "minecraft:stone".into(),
             replace_clicked: true,
         };
@@ -2204,35 +2930,43 @@ mod placement_snapshot_tests {
         assert_eq!(snapshot.face, horizon_core::geometry::Direction::Up);
         assert_eq!(snapshot.hit, [4.25, 5.5, 6.75]);
         assert!(snapshot.inside);
-        assert_eq!(
-            snapshot.source,
-            mod_api::PlacementSource::Player {
-                yaw: -45.0,
-                pitch: 90.0,
-                sneaking: true,
-            }
-        );
-        assert!(snapshot.replace_clicked);
+        assert_eq!(snapshot.yaw, -45.0);
+        assert_eq!(snapshot.pitch, 90.0);
+        assert!(snapshot.sneaking && snapshot.replace_clicked);
         assert_eq!(
             snapshot.item,
             mod_api::__private::item_key("minecraft:stone")
         );
-        engine.source = horizon_world::level::PlacementSource::Directional {
-            direction: horizon_core::geometry::Direction::South,
-        };
-        let directional = engine.try_into_api().unwrap();
-        assert_eq!(
-            directional.source,
-            mod_api::PlacementSource::Directional {
-                direction: horizon_core::geometry::Direction::South,
-            }
-        );
         engine.item.clear();
-        let mut empty = directional;
+        let mut empty = snapshot;
         empty.item = None;
         assert_eq!(engine.try_into_api(), Ok(empty));
         engine.item = "missing:item".into();
         assert_eq!(engine.try_into_api(), Err(StackReadError::UnknownItem));
+    }
+}
+
+impl TryIntoApi for horizon_client_core::gamerules::Value {
+    type Api = mod_api::GameRuleValue;
+    type Error = StackReadError;
+    fn try_into_api(&self) -> Result<Self::Api, Self::Error> {
+        Ok(match *self {
+            Self::Bool(value) => mod_api::GameRuleValue::Bool(value),
+            Self::Int(value) => mod_api::GameRuleValue::Int(value),
+        })
+    }
+}
+
+impl TryIntoEngine for mod_api::GameRuleValue {
+    type Engine = horizon_client_core::gamerules::Value;
+    type Error = ();
+    fn try_into_engine(&self, _: &Items) -> Result<Self::Engine, Self::Error> {
+        match *self {
+            Self::Bool(value) => Ok(Self::Engine::Bool(value)),
+            Self::Int(value) => Ok(Self::Engine::Int(value)),
+            // A kind this game has no rule of.
+            _ => Err(()),
+        }
     }
 }
 
@@ -2271,10 +3005,6 @@ pub(in crate::game) fn install_test_platform() {
             profiler_stop: mod_platform::__private::profiler::stop,
             profiler_summary: mod_platform::__private::profiler::summary,
             profiler_firefox_profile: mod_platform::__private::profiler::firefox_profile,
-            profiler_rotate: mod_platform::__private::profiler::rotate,
-            profiler_trace_set: mod_platform::__private::profiler::trace_set,
-            profiler_trace_take: mod_platform::__private::profiler::trace_take,
-            profiler_set_turn: mod_platform::__private::profiler::set_turn,
         });
         assert!(
             result.is_ok()
@@ -2335,17 +3065,19 @@ pub(in crate::game) fn game_rule_registry() -> horizon_client_core::gamerules::R
     .expect("validated at registration")
 }
 
-#[cfg(test)]
-pub(in crate::game) mod damage {
-    pub(in crate::game) use horizon_gameplay::api_values::damage::CONVERSIONS;
-}
+#[path = "api_values/damage.rs"]
+pub(in crate::game) mod damage;
+#[path = "api_values/item_properties.rs"]
+mod item_properties;
 #[path = "api_values/loot_values.rs"]
 pub(crate) mod loot_values;
-#[cfg(test)]
 #[path = "api_values/particle_values.rs"]
 mod particle_values;
-pub(in crate::game) use horizon_gameplay::api_values::package_snapshot::install_packages;
 pub(crate) use loot_values::{dispatch_loot_condition, dispatch_loot_function};
-#[cfg(test)]
+#[path = "api_values/package_snapshot.rs"]
+mod package_snapshot;
+pub(in crate::game) use package_snapshot::install_packages;
+#[path = "api_values/phase_values.rs"]
+mod phase_values;
 #[path = "api_values/small_values.rs"]
 mod small_values;

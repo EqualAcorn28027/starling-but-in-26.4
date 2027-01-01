@@ -1,48 +1,20 @@
 //! `CampfireBlock.useItemOn`: an item in `#minecraft:douses_campfires` (the
 //! shovels) put on a lit campfire puts it out.
-use super::{Game, Hit, item_abilities::ability};
+use super::{Game, Hit};
 use horizon_client::{Result, animate_tick::make_campfire_smoke, items::ItemStack};
 use horizon_core::position::BlockPos;
 use horizon_world::chunk::BlockState;
 
 impl Game<'_> {
-    /// `CampfireBlock.douse` on this client: the twenty smoke puffs of
-    /// `makeParticles(level, pos, signalFire, smoking = true)`.
-    pub(super) fn campfire_douse_puffs(&mut self, pos: [i32; 3], signal: bool) {
-        for _ in 0..20 {
-            make_campfire_smoke(&mut self.particles, pos, signal, true);
-        }
-    }
-
-    /// The signal-fire flag of the lit, not-yet-waterlogged campfire at
-    /// `pos`, where pouring water into it would put it out
-    /// (`CampfireBlock.placeLiquid`: `!waterlogged && isLit`): None
-    /// elsewhere (a lit waterlogged campfire, set by hand, stays lit and
-    /// draws no douse).
-    pub(super) fn lit_campfire_signal(&self, pos: [i32; 3]) -> Option<bool> {
-        let state = self
-            .pack
-            .assets
-            .registry
-            .state(self.world.block(pos[0], pos[1], pos[2]))?;
-        let campfire = matches!(&*state.name, "minecraft:campfire" | "minecraft:soul_campfire");
-        let lit = state.properties.get("lit").map(String::as_str) == Some("true");
-        let dry = state.properties.get("waterlogged").map(String::as_str) != Some("true");
-        (campfire && lit && dry)
-            .then(|| state.properties.get("signal_fire").map(String::as_str) == Some("true"))
-    }
-
-    /// The lit campfire at `pos` that `held` puts out, when `held` performs
-    /// `shovel_douse` (vanilla: `#minecraft:douses_campfires`, `CampfireBlock.useItemOn`).
+    /// The lit campfire at `pos` that `held` puts out, when the item is in
+    /// `#minecraft:douses_campfires` (`CampfireBlock.useItemOn`).
     fn campfire_to_douse(&self, pos: [i32; 3], held: Option<&ItemStack>) -> Option<BlockState> {
         held.filter(|s| {
-            let vanilla = self
-                .res
+            self.res
                 .items()
                 .item_tags
                 .get("minecraft:douses_campfires")
-                .is_some_and(|members| members.contains(&*s.item));
-            self.stack_can_perform(s, ability::SHOVEL_DOUSE, vanilla)
+                .is_some_and(|members| members.contains(&*s.item))
         })?;
         self.pack
             .assets
@@ -72,100 +44,46 @@ impl Game<'_> {
         let Ok(unlit) = self.pack.assets.registry.resolve(&state) else {
             return false;
         };
-        let player = self.player.is_some().then(|| self.own_entity_id() as u32);
-        let Some(unlit) = self.hit_tool_modification(
-            hit.pos,
-            hit.face,
-            hit.point,
-            player,
-            self.hand,
-            held,
-            mod_api::ToolAbility::ShovelDouse,
-            Some(unlit),
-        ) else {
+        let Some(unlit) = self.modified_campfire(hit, held, unlit) else {
             return false;
         };
         let signal = state.properties.get("signal_fire").map(String::as_str) == Some("true");
-        self.campfire_douse_puffs(pos, signal);
+        for _ in 0..20 {
+            make_campfire_smoke(&mut self.particles, pos, signal, true);
+        }
         let at = BlockPos::new(pos[0], pos[1], pos[2]);
         self.predict_blocks(&vec![(at, unlit)], seq);
         true
     }
 
-    /// Shared `BlockState.getToolModifiedState` plumbing (`ToolModifiedState` block part and
-    /// `block_tool_modification` hook) for `ability` on `pos` with `stack`.
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::game) fn hit_tool_modification(
+    fn modified_campfire(
         &self,
-        pos: [i32; 3],
-        face: [i32; 3],
-        click: [f64; 3],
-        player: Option<u32>,
-        hand: horizon_client::first_person::Hand,
+        hit: &Hit,
         stack: &ItemStack,
-        ability: mod_api::ToolAbility,
-        vanilla: Option<horizon_world::registry::BlockStateId>,
+        unlit: horizon_world::registry::BlockStateId,
     ) -> Option<horizon_world::registry::BlockStateId> {
-        let block = self.world.block(pos[0], pos[1], pos[2]);
+        let block = self.world.block(hit.pos[0], hit.pos[1], hit.pos[2]);
         if !mod_api::__private::listened(mod_api::HookId::BlockToolModification)
             && !crate::game::api_values::block_state::block_listens(
                 mod_api::HookId::ToolModifiedState,
                 block,
             )
         {
-            return vanilla;
+            return Some(unlit);
         }
         let tool = mod_api::ToolUse::from(mod_api::__private::built::ToolUse {
-            player,
-            hand,
-            pos,
-            face,
-            click,
-            ability,
+            player: self.player.is_some().then(|| self.own_entity_id() as u32),
+            hand: self.hand,
+            pos: hit.pos,
+            face: hit.face,
+            click: hit.point,
+            ability: mod_api::ToolAbility::ShovelDouse,
             simulated: false,
         });
-        let mut state = vanilla;
+        let mut state = Some(unlit);
         let mut cancel = false;
         self.mod_tool_modification(stack, block, &tool, &mut state, &mut cancel);
         if cancel { None } else { state }
-    }
-
-    /// NeoForge's `IBlockExtension.getToolModifiedState(FIRESTARTER_LIGHT)`: no lit state unless
-    /// `stack` answers `firestarter_light`, then vanilla's `can_light` (`lit=true` on an unlit
-    /// campfire, candle, or candle cake), followed by the block's parts and `block_tool_modification`.
-    pub(in crate::game) fn fire_starter_lit(
-        &self,
-        pos: [i32; 3],
-        face: [i32; 3],
-        click: [f64; 3],
-        player: Option<u32>,
-        hand: horizon_client::first_person::Hand,
-        stack: &ItemStack,
-    ) -> Option<horizon_world::registry::BlockStateId> {
-        if !self.stack_fire_starter(stack) {
-            return None;
-        }
-        let clicked = self.world.block(pos[0], pos[1], pos[2]);
-        let name = self.res.facts().get(clicked).name.clone();
-        let vanilla = self
-            .can_light(clicked, &name)
-            .then(|| {
-                let registry = self.pack.assets.registry;
-                let mut state = registry.state(clicked)?.clone();
-                state.properties.insert("lit".into(), "true".into());
-                registry.resolve(&state).ok()
-            })
-            .flatten();
-        self.hit_tool_modification(
-            pos,
-            face,
-            click,
-            player,
-            hand,
-            stack,
-            mod_api::ToolAbility::FirestarterLight,
-            vanilla,
-        )
     }
 
     /// `CampfireBlock.useItemOn` with `held` in the hand that acts, the block
@@ -184,17 +102,7 @@ impl Game<'_> {
         let Ok(unlit) = self.pack.assets.registry.resolve(&state) else {
             return Ok(false);
         };
-        let player = self.player.is_some().then(|| self.own_entity_id() as u32);
-        let Some(unlit) = self.hit_tool_modification(
-            hit.pos,
-            hit.face,
-            hit.point,
-            player,
-            self.hand,
-            &used,
-            mod_api::ToolAbility::ShovelDouse,
-            Some(unlit),
-        ) else {
+        let Some(unlit) = self.modified_campfire(hit, &used, unlit) else {
             return Ok(false);
         };
         // Level event 1009 (SOUND_EXTINGUISH_FIRE) goes to every player.
@@ -203,7 +111,9 @@ impl Game<'_> {
         // then the block change game event from the player.
         if self.lan_acting.is_none() {
             let signal = state.properties.get("signal_fire").map(String::as_str) == Some("true");
-            self.campfire_douse_puffs(pos, signal);
+            for _ in 0..20 {
+                make_campfire_smoke(&mut self.particles, pos, signal, true);
+            }
         }
         self.post_block_game_event("minecraft:block_change", pos, self.sculk_actor(), None);
         self.level_set(pos, unlit)?;

@@ -26,11 +26,6 @@ pub(super) struct EntityInitialization {
     players: HashMap<u128, u32>,
     /// The holder being told now: its attachments are reachable before it is in the level.
     pub(super) active: Option<Holder>,
-    /// The network id and packet type of the client entity whose AddEntity
-    /// dispatch is running: construction callbacks resolve that handle to
-    /// the packet type before the entity is tracked (or over the stale
-    /// occupant an id reuse replaces). Cleared when the dispatch ends.
-    pub(super) constructing_kind: Option<(u32, String)>,
 }
 
 impl Game<'_> {
@@ -47,15 +42,8 @@ impl Game<'_> {
             return;
         }
         let previous = self.entity_initialization.active.replace(holder);
-        // A listener that panics unwinds through here: the holder it was told about stops
-        // being the active one either way, so later attachment access is not misrouted.
-        let told = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.native_entity_constructing(holder, kind);
-        }));
+        self.native_entity_constructing(holder, kind);
         self.entity_initialization.active = previous;
-        if let Err(panic) = told {
-            std::panic::resume_unwind(panic);
-        }
         // Listener stores skip binding while their holder is being constructed.
         // A resident part has no separate join callback, so finish its binding
         // here even when construction was triggered by an inspection.
@@ -161,23 +149,11 @@ impl Game<'_> {
 pub(super) struct TransferredEntityState {
     attachments: Option<horizon_mod_runtime::attachments::Attachments>,
     initialized: bool,
-    /// Kept out of the saves by `entity_set_saved`: the arrival is too.
-    unsaved: bool,
     accepted_hit: Option<std::sync::Arc<horizon_client::health::AcceptedHit>>,
     died: bool,
-    /// The source id whose attachment map a transaction open at the take kept: the
-    /// arrival moves that keeping to the new id.
-    journaled: Option<u32>,
-    /// Filled by an abort that comes before the arrival: the contents the arrival puts back.
-    rollback: Option<super::transactions::ArrivalRollback>,
 }
 
 impl TransferredEntityState {
-    /// Whether `entity_set_saved(_, false)` kept this entity out of world saves.
-    pub(in crate::game) fn is_unsaved(&self) -> bool {
-        self.unsaved
-    }
-
     /// Move the single accepted-hit owner onto a reconstructed living body.
     pub(in crate::game) fn restore_mob(&mut self, mob: &mut horizon_client::mobs::Mob) {
         if mob.health > 0.0 {
@@ -193,33 +169,19 @@ impl TransferredEntityState {
 impl Game<'_> {
     /// Consume the source object's state before forgetting its persistence metadata.
     /// Retiring the publisher immediately makes retained query write tokens stale.
-    /// Inside a transaction the take is journaled: the map's writes in the action roll back
-    /// wherever the map is, and the source level's index keeps its rows until the root closes
-    /// (`defer_departure`). Travel itself is not undone, so the map stays with the entity.
     pub(super) fn take_transferred_entity_state(&mut self, id: u32) -> TransferredEntityState {
-        let journaled = (!self.transactions.is_empty()).then(|| {
-            self.journal_attachments(Holder::Entity(id));
-            id
-        });
-        let rollback = journaled.map(|id| self.journal_in_flight(id));
         let mut attachments = self.entity_attachments.remove(&id);
-        if journaled.is_some() {
-            self.defer_departure(id, attachments.as_mut());
-        } else if let Some(map) = &mut attachments {
+        if let Some(map) = &mut attachments {
             map.unbind_index();
         }
         let accepted_hit = self
             .mob_object_mut(id)
             .and_then(|mob| mob.accepted_hit.take());
         let died = self.died.remove(&id);
-        let unsaved = self.persist.unsaved.remove(&id);
         TransferredEntityState {
             attachments,
-            unsaved,
             accepted_hit,
             died,
-            journaled,
-            rollback,
             initialized: self
                 .entity_initialization
                 .initialized
@@ -235,27 +197,12 @@ impl Game<'_> {
         state: TransferredEntityState,
     ) {
         self.journal_arrival(id);
-        if let Some(source) = state.journaled {
-            self.journal_travel(source, id);
-        }
         if state.died {
             self.died.insert(id);
         }
-        if state.unsaved {
-            self.persist.unsaved.insert(id);
-        }
         // Even an empty map marks this as runtime state for `remember_uuid`.
-        let mut map = state.attachments.unwrap_or_default();
-        // 🤖 Agent: an action that took this entity and was rolled back before it arrived left
-        // the contents it first found here: the arrival carries those, not the action's writes.
-        if let Some(kept) = state.rollback.and_then(|slot| {
-            slot.lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .take()
-        }) {
-            map.replace_contents(kept);
-        }
-        self.entity_attachments.insert(id, map);
+        self.entity_attachments
+            .insert(id, state.attachments.unwrap_or_default());
         if state.initialized {
             self.entity_initialization
                 .initialized
@@ -265,24 +212,7 @@ impl Game<'_> {
 }
 
 impl Game<'_> {
-    /// The packet type of the client entity whose AddEntity dispatch is
-    /// running for `entity`, if any: construction listeners resolve the
-    /// handle they were just told about before it is tracked.
-    pub(super) fn constructing_kind(&self, entity: mod_api::EntityRef) -> Option<&str> {
-        let (id, kind) = self.entity_initialization.constructing_kind.as_ref()?;
-        (self.native_lifecycle.epoch() == Some(entity.epoch()) && *id == entity.id())
-            .then_some(kind.as_str())
-    }
-
     pub(super) fn forget_remote_entity_construction(&mut self, id: i32) {
-        if self
-            .entity_initialization
-            .constructing_kind
-            .as_ref()
-            .is_some_and(|(pending, _)| *pending == id as u32)
-        {
-            self.entity_initialization.constructing_kind = None;
-        }
         self.forget_entity_initialization(Holder::Entity(id as u32));
         if let Some(uuid) = self
             .remote

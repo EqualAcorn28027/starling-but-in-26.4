@@ -1,19 +1,7 @@
 //! World-local generated class membership, shared by attachment and typed reads.
 use horizon_client::blocks::BlockFacts;
-use horizon_client::crafting::ResolvedSources;
-use horizon_gameplay::class_tags::{add_memberships, refers_to_class};
+use horizon_world::level::classes::Class;
 use std::collections::{HashMap, HashSet};
-
-const PREFIX: &str = "horizon:class/";
-
-/// A recipe can read generated membership through a block-tag ingredient.
-/// Keep any such recipe on the world build path, including nested ingredients.
-pub(super) fn used_by_recipes(sources: &ResolvedSources) -> bool {
-    sources
-        .recipes
-        .iter()
-        .any(|recipe| refers_to_class(&recipe.resolved, PREFIX))
-}
 
 pub(super) fn prepare(
     datapack: &HashMap<String, HashSet<String>>,
@@ -36,14 +24,27 @@ pub(super) fn merge<'a>(
 ) -> HashMap<String, HashSet<String>> {
     let mut tags = datapack.clone();
     tags.retain(|tag, _| {
-        if tag.starts_with(PREFIX) {
+        if tag.starts_with("horizon:class/") {
             log::warn!("Ignoring reserved generated block tag {tag}");
             false
         } else {
             true
         }
     });
-    add_memberships(&mut tags, states);
+    for class in Class::ALL {
+        tags.insert(class.tag().to_owned(), HashSet::new());
+    }
+    let mut seen = HashSet::new();
+    for (block, chain) in states {
+        if !seen.insert(block) {
+            continue;
+        }
+        for name in chain {
+            if let Some(class) = Class::from_java(name) {
+                tags.get_mut(class.tag()).unwrap().insert(block.to_owned());
+            }
+        }
+    }
     tags
 }
 
@@ -52,9 +53,9 @@ pub(super) fn install(items: &mut horizon_items::items::Items, facts: &BlockFact
     let generated = prepare(&items.block_tags, facts);
     items
         .block_tag_order
-        .retain(|tag, _| !tag.starts_with(PREFIX));
+        .retain(|tag, _| !tag.starts_with("horizon:class/"));
     for (tag, members) in &generated {
-        if tag.starts_with(PREFIX) {
+        if tag.starts_with("horizon:class/") {
             let mut members: Vec<_> = members.iter().cloned().collect();
             members.sort_unstable();
             items.block_tag_order.insert(tag.clone(), members);

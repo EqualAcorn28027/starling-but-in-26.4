@@ -70,7 +70,7 @@ fn existing_fieldless_enum_layouts_match_baseline() {
     );
     assert_eq!(
         <crate::block::types::BlockShapeKind as Wire>::layout(&mut vec![]),
-        0x26b35dc13795f0c0,
+        0x14430ed2bc77c8d0,
         "BlockShapeKind"
     );
     assert_eq!(
@@ -115,13 +115,18 @@ fn existing_fieldless_enum_layouts_match_baseline() {
     );
     assert_eq!(
         <crate::world::types::ClipBlock as Wire>::layout(&mut vec![]),
-        0xccf9fdc4c2ef70b5,
+        0x7debbb35f44e1e9a,
         "ClipBlock"
     );
     assert_eq!(
         <crate::world::types::ClipFluid as Wire>::layout(&mut vec![]),
-        0x3f02fc9a2b449b62,
+        0x93b5dfaf810e335a,
         "ClipFluid"
+    );
+    assert_eq!(
+        <crate::command::command_argument::CommandArgumentKind as Wire>::layout(&mut vec![]),
+        0xa5907557541253ff,
+        "CommandArgumentKind"
     );
     assert_eq!(
         <crate::content::config_files::ConfigEntryKind as Wire>::layout(&mut vec![]),
@@ -150,7 +155,7 @@ fn existing_fieldless_enum_layouts_match_baseline() {
     );
     assert_eq!(
         <crate::world::data_maps::DataMapError as Wire>::layout(&mut vec![]),
-        0x3c338ccd2a00316e,
+        0x38e6144ff0918aa9,
         "DataMapError"
     );
     assert_eq!(
@@ -277,7 +282,7 @@ fn existing_fieldless_enum_layouts_match_baseline() {
     );
     assert_eq!(
         <crate::world::types::GameRuleError as Wire>::layout(&mut vec![]),
-        0xb0678faa207c25fa,
+        0xe76f57d2c9f945cb,
         "GameRuleError"
     );
     assert_eq!(
@@ -457,7 +462,7 @@ fn existing_fieldless_enum_layouts_match_baseline() {
     );
     assert_eq!(
         <crate::particle_groups::ParticleBlend as Wire>::layout(&mut vec![]),
-        0x6560ddf9fe1ce5c4,
+        0x47bb6488ff677f03,
         "ParticleBlend"
     );
     assert_eq!(
@@ -569,6 +574,11 @@ fn existing_fieldless_enum_layouts_match_baseline() {
         <crate::world::scheduler::ScheduleError as Wire>::layout(&mut vec![]),
         0xbd7d79b5cdfd02ab,
         "ScheduleError"
+    );
+    assert_eq!(
+        <crate::client::types::ScreenOpening as Wire>::layout(&mut vec![]),
+        0x9ed3c4e52a797d6c,
+        "ScreenOpening"
     );
     assert_eq!(
         <crate::entity::types::Sentiment as Wire>::layout(&mut vec![]),
@@ -697,12 +707,12 @@ fn existing_fieldless_enum_layouts_match_baseline() {
     );
     assert_eq!(
         <crate::client::types::ToastKind as Wire>::layout(&mut vec![]),
-        0x62483c89c21c543d,
+        0xb2ef0bed43ad3826,
         "ToastKind"
     );
     assert_eq!(
         <crate::item::types::ToolAbility as Wire>::layout(&mut vec![]),
-        0x31c9cb79de49863a,
+        0x827369a6d277c284,
         "ToolAbility"
     );
     assert_eq!(

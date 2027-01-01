@@ -69,7 +69,7 @@ impl Hooks for Probe {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "requires prepared HORIZON_TEST_RESOURCES"]
 fn native_process_environment_in_registration_and_game_hosts() {
     run(false);
 }
@@ -229,7 +229,8 @@ fn run(wasm: bool) {
     let mut loaded = wasm.then(|| {
         use horizon_mod_package::manifest::Package;
         let path = std::path::PathBuf::from(std::env::var_os("HORIZON_WASM_FIXTURE").unwrap());
-        let manifest = Package::read(&path).unwrap().manifest;
+        let mut manifest = Package::read(&path).unwrap().manifest;
+        manifest.inject.clear();
         inventory.push(PackageInfo::new(
             manifest.id.clone(),
             manifest.version.clone(),
@@ -301,12 +302,11 @@ fn run(wasm: bool) {
         assert_eq!(
             observed.messages,
             [mod_api::Text::literal(format!(
-                "runtime_environment|{:?}|{}|{}|{}|{}",
+                "runtime_environment|{:?}|{}|{}|{}",
                 expected.dist(),
                 expected.game_version(),
                 expected.horizon_version(),
                 expected.game_tests_enabled(),
-                horizon_core::version::DATA_VERSION,
             ))],
             "compiled guest must finish registration and later Host reads without a trap"
         );

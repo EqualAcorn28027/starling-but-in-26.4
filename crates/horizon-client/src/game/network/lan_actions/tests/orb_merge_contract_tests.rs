@@ -1,4 +1,4 @@
-//! The issue arismoko/horizon#3977 merge contract through a real `Game`: `3 x 2` and `5 x 1` become
+//! The issue #3977 merge contract through a real `Game`: `3 x 2` and `5 x 1` become
 //! `11 x 1`, which saves unchanged and pays 11 once on pickup.
 use crate::game::native_entity_refs::tests::with_game;
 use crate::game::native_item_places::tests::{guest, open_to_lan};
@@ -14,7 +14,6 @@ fn orb(id: u32, x: f64, value: i32, count: u32) -> ExperienceOrb {
         fall_distance: 0.0,
         rotation: [0.0, 0.0],
         join: Default::default(),
-        section_order: 0,
         id,
         position: at,
         previous: at,
@@ -22,16 +21,12 @@ fn orb(id: u32, x: f64, value: i32, count: u32) -> ExperienceOrb {
         value,
         age: 0,
         on_ground: true,
-        support: Default::default(),
         count,
-        fire_ticks: 0,
         ticks: 0,
         health: 5,
         air: 300,
         no_gravity: true,
         following: None,
-        first_tick: false,
-        size_answer: None,
     }
 }
 

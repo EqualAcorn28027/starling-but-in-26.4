@@ -1,1 +1,1 @@
-pub use item::capability::{BlockSide, Capability, CapabilityKey, CapabilityOffer, ITEMS};
+pub use item::capability::{BlockSide, Capability, CapabilityKey, ITEMS};

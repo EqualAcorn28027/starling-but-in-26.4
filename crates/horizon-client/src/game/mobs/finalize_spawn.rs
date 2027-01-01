@@ -27,11 +27,15 @@ pub(super) fn biome_or_plains(name: Option<String>) -> String {
 }
 
 impl FinalizeGame<'_, '_> {
-    /// The biome `LevelReader.getBiome` reads at a block (its zoom can pick a
-    /// neighbouring quart cell), when that cell's chunk is loaded.
+    /// The biome id at a block, when its chunk is loaded.
     fn biome_name(&self, pos: [i32; 3]) -> Option<String> {
-        let id = self.game.zoomed_biome_id(pos)?;
-        Some(world_biomes!(self.game).get(id).name.clone())
+        let chunk = self.game.world.chunks.get(&(pos[0] >> 4, pos[2] >> 4))?;
+        Some(
+            world_biomes!(self.game)
+                .get(chunk.biome(pos[0], pos[1], pos[2]))
+                .name
+                .clone(),
+        )
     }
 }
 
@@ -44,14 +48,8 @@ impl finalize::FinalizeLevel for FinalizeGame<'_, '_> {
         biome_or_plains(self.biome_name(pos))
     }
     fn biome_tag(&self, tag: &str, pos: [i32; 3]) -> bool {
-        self.biome_name(pos).is_some_and(|b| {
-            // The world's tags with its packs' over the game's own; the
-            // resource-level table is the fall-back for a tag they don't define.
-            self.game
-                .spawn_registries()
-                .biome_has(tag, &b)
-                .unwrap_or_else(|| self.game.res.mob_data().biome_has(tag, &b))
-        })
+        self.biome_name(pos)
+            .is_some_and(|b| self.game.res.mob_data().biome_has(tag, &b))
     }
     fn structures_with_piece_at(&self, pos: [i32; 3]) -> Vec<String> {
         self.game.structures_at(pos)
@@ -97,12 +95,12 @@ impl finalize::FinalizeLevel for FinalizeGame<'_, '_> {
         self.game.finalize_spawn_event_result(mob, reason)
     }
     fn create(&mut self, kind: &str, _: Reason) -> Option<Mob> {
-        let t = self.game.res.mob_types().get(kind)?.clone();
         if self.game.world.health_rules.difficulty == Difficulty::Peaceful
-            && !t.allowed_in_peaceful()
+            && !finalize::allowed_in_peaceful(kind)
         {
             return None;
         }
+        let t = self.game.res.mob_types().get(kind)?.clone();
         self.game.next_entity += 1;
         Some(Mob::new(self.game.next_entity, t, Vec3::ZERO, 0.0))
     }
@@ -111,20 +109,10 @@ impl finalize::FinalizeLevel for FinalizeGame<'_, '_> {
     }
 }
 
-impl super::natural_spawning::SpawnHost<'_> {
-    pub(super) fn allowed_in_peaceful(&self, entity: &str, s: Species) -> bool {
-        self.mob_types.get(entity).map_or_else(
-            || horizon_client::mobs::spawn_rules::allowed_in_peaceful(s),
-            |t| t.allowed_in_peaceful(),
-        )
-    }
-}
-
 impl Game<'_> {
-    /// `EnvironmentAttributes.MOON_PHASE` at the level's day time: the full moon
-    /// where the level's dimension has no `minecraft:moon` timeline.
+    /// `DimensionType.moonPhase` at the level's day time.
     pub(super) fn finalize_moon_phase(&self) -> usize {
-        self.dimension_type().moon_phase(self.world.day_time)
+        (self.world.day_time.div_euclid(24000).rem_euclid(8)) as usize
     }
     /// The level's game time (`Level.getDayTime`).
     pub(super) fn finalize_game_time(&self) -> i64 {
@@ -148,23 +136,13 @@ impl Game<'_> {
     pub(super) fn finalize_halloween(&self) -> bool {
         finalize::is_halloween()
     }
-    /// The world's variant registries (its packs' over the game's own), or the
-    /// game's when no world tables are loaded.
-    pub(in crate::game) fn spawn_registries(
-        &self,
-    ) -> &horizon_client::mobs::finalize::SpawnRegistries {
-        match &self.world_tables {
-            Some(tables) => &tables.spawn_registries,
-            None => self.res.spawn_registries(),
-        }
-    }
     /// The tables a finalizeSpawn `Ctx` borrows: the variant registries, the
     /// enchantments and items its gear rolls need, and `EntityTypes.CAMEL_HUSK`'s
     /// dimensions if the table has the type.
     pub(super) fn finalize_spawn_data(&self) -> finalize::SpawnData<'_> {
         let game = self;
         finalize::SpawnData {
-            registries: game.spawn_registries(),
+            registries: game.res.spawn_registries(),
             enchantments: &world_stations!(game).enchantments,
             items: world_items!(game),
             camel_husk_size: game
@@ -293,7 +271,7 @@ mod tests {
     /// every observable outcome, and the level random advances by exactly
     /// the draws the finalization made.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn finalize_plain_draws_the_level_random_in_vanilla_order() {
         crate::game::native_guest_turn_tests::with_guests(|game| {
             let mut mob = zombie(game);
@@ -324,7 +302,7 @@ mod tests {
     /// changes nothing: `finalize_with` finalizes exactly as `finalize_plain`
     /// does, on the same level stream.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn finalize_with_without_listeners_finalizes_like_finalize_plain() {
         crate::game::native_guest_turn_tests::with_guests(|game| {
             let mut with = zombie(game);
@@ -352,11 +330,11 @@ mod tests {
         });
     }
 
-    /// arismoko/horizon#2783: `/summon`, eggs, spawners and natural spawns run
+    /// #2783: `/summon`, eggs, spawners and natural spawns run
     /// `WitherSkeleton.finalizeSpawn`: attack damage base 4.0, not the
     /// default 2.0.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn runtime_wither_skeletons_hit_for_four() {
         crate::game::native_guest_turn_tests::with_guests(|game| {
             let mut w = mob_of(game, 1, "minecraft:wither_skeleton");
@@ -367,10 +345,10 @@ mod tests {
         });
     }
 
-    /// arismoko/horizon#2783: runtime spawns run `Mob.finalizeSpawn`: the follow range
+    /// #2783: runtime spawns run `Mob.finalizeSpawn`: the follow range
     /// bonus and 5 percent left-handed mobs, drawn from the level random.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn runtime_spawns_run_the_mob_finalize_spawn() {
         crate::game::native_guest_turn_tests::with_guests(|game| {
             let difficulty = game.local_difficulty([8.0, 65.0, 8.0]);
@@ -416,7 +394,7 @@ mod tests {
     /// `Zombie` / `AbstractSkeleton` halloween garb: 25% of empty heads, never
     /// on other mobs, and not when it is not Halloween.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn halloween_pumpkins_only_undead_on_halloween() {
         crate::game::native_guest_turn_tests::with_guests(|game| {
             let mut pumpkins = 0;
@@ -462,7 +440,7 @@ mod tests {
     /// (`ServerLevel.isSpawningMonsters`: the difficulty and the `spawn_mobs`
     /// and `spawn_monsters` gamerules), not the difficulty alone.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn the_striders_piglin_rider_needs_spawning_monsters() {
         use horizon_client::gamerules::Value as RuleValue;
         crate::game::native_guest_turn_tests::with_guests(|game| {

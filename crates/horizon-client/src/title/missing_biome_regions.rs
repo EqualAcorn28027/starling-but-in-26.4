@@ -1,5 +1,5 @@
 //! The question before a world opens whose saved biome regions name mods that are not
-//! installed (arismoko/horizon#2554): open it with vanilla's biomes where those regions were, recorded in the
+//! installed (#2554): open it with vanilla's biomes where those regions were, recorded in the
 //! world, or do not open it.
 use super::*;
 
@@ -8,7 +8,7 @@ use super::*;
 pub(super) mod tests;
 
 /// The prompt's text: what the choice does, then each region and its mod.
-pub(super) fn message(missing: &[(String, String)]) -> String {
+fn message(missing: &[(String, String)]) -> String {
     let mut message = lang::get("horizon.biome_regions.missing.description");
     for (owner, region) in missing {
         message.push('\n');

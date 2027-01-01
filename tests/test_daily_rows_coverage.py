@@ -1,8 +1,6 @@
 """Every test moved to the daily run is run by some leg of the daily matrix (tools/ci/check_ignored_test_rows.py)."""
 import importlib.util
 import json
-import os
-import shutil
 import subprocess
 import sys
 import unittest
@@ -16,7 +14,7 @@ spec = importlib.util.spec_from_file_location("check_ignored_test_rows", ROOT / 
 check = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(check)
 
-FULL = [*ignored_shards.expand(ignored_shards.SHARDS), *(leg for workspace in ignored_shards.WORKSPACES for leg in ignored_shards.daily_rows_leg_names(workspace))]
+FULL = [*ignored_shards.expand(ignored_shards.SHARDS), *ignored_shards.DAILY_ROWS_LEGS.values()]
 
 
 def row(package, test, target="lib"):
@@ -36,10 +34,7 @@ class DailyRowsCoverage(unittest.TestCase):
         printed = subprocess.run([sys.executable, str(ROOT / "tools/ci/ignored_shards.py"), "--matrix", "--all"],
                                  capture_output=True, text=True, check=True).stdout
         legs = json.loads(printed.removeprefix("matrix="))["shard"]
-        for leg in ignored_shards.daily_rows_leg_names("."):
-            self.assertIn(leg, legs)
-        if len(ignored_shards.daily_rows_leg_names(".")) > 1:
-            self.assertNotIn(ignored_shards.DAILY_ROWS, legs)
+        self.assertIn(ignored_shards.DAILY_ROWS, legs)
         self.assertIn("daily-rows-launcher", legs)
 
     def test_a_row_no_leg_runs_fails(self):
@@ -49,22 +44,9 @@ class DailyRowsCoverage(unittest.TestCase):
         problems = check.daily_problems(rows, self.TARGETS, ignored_shards.expand(ignored_shards.SHARDS))
         self.assertEqual(len(problems), 1)
         self.assertIn("horizon-relay b: no leg runs it", problems[0])
-        problems = check.daily_problems(rows, self.TARGETS, ignored_shards.daily_rows_leg_names("."))
+        problems = check.daily_problems(rows, self.TARGETS, [ignored_shards.DAILY_ROWS])
         self.assertEqual(len(problems), 1)
         self.assertIn("no leg runs horizon-world's shard", problems[0])
-
-    def test_a_split_daily_rows_leg_runs_rows_by_either_leg_name(self):
-        rows = [row("horizon-relay", "b", "test:tunnel")]
-        with unittest.mock.patch.dict(ignored_shards.DAILY_ROWS_COUNTS, {".": 2}):
-            split = [*ignored_shards.expand(ignored_shards.SHARDS),
-                     *ignored_shards.daily_rows_leg_names("."), "daily-rows-launcher"]
-            self.assertIn("daily-rows#1of2", split)
-            self.assertEqual(check.daily_problems(rows, self.TARGETS, split), [])
-            # The plain leg name no longer runs anything once split.
-            plain = [*ignored_shards.expand(ignored_shards.SHARDS), "daily-rows", "daily-rows-launcher"]
-            problems = check.daily_problems(rows, self.TARGETS, plain)
-            self.assertEqual(len(problems), 1)
-            self.assertIn("no leg runs it", problems[0])
 
     def test_a_row_must_name_a_package_and_one_of_its_targets(self):
         problems = check.daily_problems([row("horizon-nothing", "a"), row("horizon-relay", "b", "test:missing")],
@@ -81,8 +63,6 @@ class DailyRowsCoverage(unittest.TestCase):
             in_leg = entry.test in groups.get((entry.package, entry.reference), ())
             self.assertNotEqual(in_shard, in_leg, entry)
 
-    @unittest.skipUnless(shutil.which("cargo") or os.environ.get("HORIZON_GAME_DISCOVERY"),
-                         "needs cargo, or HORIZON_GAME_DISCOVERY set to a built horizon-game-discovery")
     def test_the_command_passes_on_the_committed_rows(self):
         result = subprocess.run([sys.executable, str(ROOT / "tools/ci/check_ignored_test_rows.py")],
                                 capture_output=True, text=True)
@@ -168,7 +148,7 @@ class RowlessIgnores(unittest.TestCase):
 
     def test_only_tests_no_shard_runs_need_a_row(self):
         functions = [self.ignored("crates/horizon-world/src/a.rs", {"horizon-world"}, "lib"),
-                     self.ignored("crates/horizon-client/src/game/b.rs", {"horizon-client"}, "lib"),
+                     self.ignored("crates/horizon-client/src/game/b.rs", {"horizon-client", "horizon-client-lib"}, "bin"),
                      self.ignored("crates/horizon-world/tests/c.rs", {"horizon-world"}, "test"),
                      self.ignored("crates/horizon-core/src/d.rs", {"horizon-core"}, "lib"),
                      self.ignored("launcher/src/e.rs", {"horizon-launcher"}, "lib")]
@@ -182,18 +162,6 @@ class RowlessIgnores(unittest.TestCase):
                 row("horizon-launcher", "e::tests::slow")]
         self.assertEqual(check.rowless_problems(rows, functions), [])
 
-    def test_integration_package_examples_and_benches_need_a_row(self):
-        uncovered = [self.ignored("crates/horizon-client/examples/a.rs", {"horizon-client"}, "example"),
-                     self.ignored("crates/horizon-client/benches/b.rs", {"horizon-client"}, "bench")]
-        problems = check.rowless_problems([], uncovered)
-        self.assertEqual([problem.split(":", 1)[0] for problem in problems],
-                         ["crates/horizon-client/examples/a.rs", "crates/horizon-client/benches/b.rs"])
-
-        covered = [self.ignored("crates/horizon-client/src/lib.rs", {"horizon-client"}, "lib"),
-                   self.ignored("crates/horizon-client/src/bin/a.rs", {"horizon-client"}, "bin"),
-                   self.ignored("crates/horizon-client/tests/b.rs", {"horizon-client"}, "test")]
-        self.assertEqual(check.rowless_problems([], covered), [])
-
     def test_where_a_source_file_builds(self):
         self.assertEqual([check.target_kind("crates/x", path) for path in (
             "crates/x/src/lib.rs", "crates/x/src/main.rs", "crates/x/src/bin/tool.rs", "crates/x/tests/it.rs",
@@ -201,8 +169,8 @@ class RowlessIgnores(unittest.TestCase):
 
 
 
-class DailyTargetSelection(unittest.TestCase):
-    def test_daily_selection_is_exact_sorted_and_excludes_manual_rows(self):
+class WindowsDailyTests(unittest.TestCase):
+    def test_the_windows_daily_job_runs_exactly_the_packages_daily_rows(self):
         rows = [row("horizon-mod-package", "b::slow"), row("horizon-mod-package", "a::slow"),
                 row("horizon-mod-package", "it::slow", "test:it"), row("horizon-world", "c::slow")]
         with unittest.mock.patch.object(ignored_tests, "daily_rows", return_value=rows):

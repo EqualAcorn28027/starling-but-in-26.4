@@ -2,7 +2,6 @@
 // catalog-order: 0042
 
 pub trait Hooks {
-    /// `tnt_owner` identifies the player who primed the TNT, if known. Other blasts pass None.
     /// An explosion at `center` in `dimension` (`minecraft:overworld`) is
     /// about to break `blocks` and reach `entities`: `ServerExplosion.explode`
     /// with its `toBlow`, before any block or entity is hit. Take out the
@@ -23,7 +22,7 @@ pub trait Hooks {
         side = "server",
         contract = "collect",
         out = "blocks",
-        version = 3,
+        version = 2,
         neoforge = "ExplosionEvent.Detonate"
     )]
     fn explosion_detonate();

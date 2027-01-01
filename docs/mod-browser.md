@@ -71,11 +71,8 @@ start); the hedge places and its recipe crafts 4.
 
 ## Checks on every download
 
-- The file must come, over HTTPS, from Modrinth's or CurseForge's file servers (`cdn.modrinth.com`,
-  `edge.forgecdn.net`, `mediafilez.forgecdn.net`) or, for Horizon's registry, from its release assets
-  (`horizon_mods::index::FILE_HOST`; the same files at the address they had before the move to the horizon-rust
-  organisation; and the release assets of the repository a registry entry names:
-  `browser::download::github_release_asset`).
+- The file must come from Modrinth's or CurseForge's file servers (`cdn.modrinth.com`, `edge.forgecdn.net`,
+  `mediafilez.forgecdn.net`), over HTTPS.
 - Its name must be one plain file name (no folders, `..`, hidden names or reserved characters).
 - It is written as `.<name>.part`, hashed as it arrives, and renamed into place only when its size and checksum match
   what the source lists: SHA-512 on Modrinth, SHA-1 on CurseForge (the strongest hash CurseForge publishes). Anything
@@ -104,7 +101,7 @@ file and the checksum they were checked against, with **Update to …** when a n
 (asked twice). **Update all (N)** above the list updates every pack a newer version was found for, of every kind,
 one after the other; one that fails is named and doesn't stop the others.
 
-**Automatic updates** run at launcher start and before Play for eligible content packages from Horizon's registry, when enabled in Settings. Play waits for them only when the folder is due one — no batch is running and the last run through it was over ten minutes ago: an instance with no registry package installed fetches no index, one updated in the last ten minutes isn't updated again, and the launcher start's updates still running are stopped between two packages and run again once the game exits (so a session can start a few minutes behind the registry). The index comes from the verified registry list: its pinned copy is read before any fetch, as at every browse, install and start (see [Sources](#sources)). They never update a modpack's pinned files or native and wasm code packages. Updates that remove content used by worlds wait for an explicit update on the Mods page. Native and wasm updates are explicit too: Play never rebuilds code mods or repins their game revision. The replaced file is retained for recovery if an update is interrupted; recovery runs before checking the automatic-update setting or fetching the registry, even when updates are disabled or the registry is offline. Failed recovery keeps the backup for retry.
+**Automatic updates** run at launcher start and before Play for eligible content packages from Horizon's registry, when enabled in Settings. They never update a modpack's pinned files or native and wasm code packages. Updates that remove content used by worlds wait for an explicit update on the Mods page. Native and wasm updates are explicit too: Play never rebuilds code mods or repins their game revision. The replaced file is retained for recovery if an update is interrupted; recovery runs before checking the automatic-update setting or fetching the registry, even when updates are disabled or the registry is offline. Failed recovery keeps the backup for retry.
 
 ### Project pages, filters and icons
 
@@ -126,9 +123,8 @@ newest file for 1.21 or later, as **Show everything** does. Changing tabs clears
 is coming soon; its source already maps the order and the game version.
 
 **Icons and gallery images** are the projects' own, fetched at run time from the source's image server
-(`browser::images`): HTTPS from the hosts listed there only (`cdn.modrinth.com`, CurseForge's `media.forgecdn.net` and
-`edge.forgecdn.net`, Fabric's and Forge's own icons, and the registry's GitHub Pages), at most 8 MB each, decoded
-(PNG, JPEG, WebP, GIF, at most 8192 pixels a side), scaled (icons 128 px, list rows 80 px,
+(`browser::images`): HTTPS from `cdn.modrinth.com` (or CurseForge's `media.forgecdn.net` / `edge.forgecdn.net`) only,
+at most 8 MB each, decoded (PNG, JPEG, WebP, GIF, at most 8192 pixels a side), scaled (icons 128 px, list rows 80 px,
 gallery 960 px) and kept as PNGs in `mod-browser/images/` under the launcher's data folder, which is kept under 128 MB
 by dropping the oldest files. After a week an image is asked for again with its server's `ETag` and `Last-Modified`:
 an unchanged one costs a 304 and is kept; offline, the cached one stays. A plate with the project's initial stands in
@@ -187,13 +183,9 @@ horizon-launcher mods remove faithful-32x
 
 **Horizon's registry.** Content mods (`.hmod`), native mods (`.hmod`), modpacks (`.hpack`), resource packs and shader packs (`.hshader`) made for Horizon, reviewed as pull requests in
 [horizon-rust/horizon-mods](https://github.com/horizon-rust/horizon-mods) ([modding/src/reference/registry-index.md](modding/src/reference/registry-index.md)). The
-launcher reads its `index.json` as Horizon's signed registry list (`dist/registry.json`) pins it by SHA-256 and
-size: the list is refreshed from the network at most every ten minutes and read from the verified local copy at
-every browse, install and start. The index is fetched as `objects/<sha256>` from the list's bases and kept in
-`mod-browser/v2/index-<sha256>.json`, which `mod-browser/v2/record.json` names for the game (`browser/horizon/list.rs`).
-With no verified list it lists nothing. It still writes `mod-browser/horizon-index.json` for older games and never
-reads it. `HORIZON_MOD_INDEX=<file or https address>` reads a test registry instead, whose files may then be on
-disk. Before a result is installed it shows whether its files are signed and, for a mod,
+launcher reads its `index.json` (`browser/horizon.rs`; `HORIZON_MOD_INDEX=<file or https address>` reads a test
+registry instead, whose files may then be on disk) at most every ten minutes, and keeps the last copy in
+`mod-browser/horizon-index.json`. Before a result is installed it shows whether its files are signed and, for a mod,
 what it may do, in the words of the game's Options > Mods. A download goes to `mod-browser/downloads/` and is moved
 into place only after `horizon_mod_package::index::check_file` passes (size, SHA-256, the author's signature when the project
 has a key, the file's own manifest against the index). A content mod becomes `horizon-mods/<id>.hmod`, turned on; a native mod becomes
@@ -226,7 +218,7 @@ Modrinth asks.
 
 CurseForge support is coming soon. Its API (`api.curseforge.com/v1`) needs a paid key, so for now the launcher
 doesn't use it: the Mods page shows **CurseForge (coming soon)** beside the Modrinth switch, disabled, and no search
-or install goes to CurseForge (`browser::sources()` holds Modrinth and Horizon's registry; `horizon-launcher mods ... --source curseforge`
+or install goes to CurseForge (`browser::sources()` is Modrinth only; `horizon-launcher mods ... --source curseforge`
 says it is coming soon). The CurseForge source (`browser/curseforge.rs`) is kept for when it comes.
 
 A CurseForge modpack zip or instance the player already has still imports, since that needs no key: its jars come

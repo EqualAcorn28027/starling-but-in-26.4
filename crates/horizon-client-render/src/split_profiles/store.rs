@@ -32,7 +32,7 @@ fn valid(name: &str) -> io::Result<()> {
     } else {
         Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            crate::lang::tr("horizon.splitscreen.invalid_profile", &[]),
+            "Invalid offline profile name",
         ))
     }
 }
@@ -53,7 +53,7 @@ pub fn restore(root: &Path, name: &str) -> io::Result<()> {
         if entry.file_type()?.is_dir() && old != name && old.eq_ignore_ascii_case(name) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
-                crate::lang::tr("horizon.splitscreen.existing_spelling", &[&old]),
+                format!("Use the existing spelling: {old}"),
             ));
         }
     }

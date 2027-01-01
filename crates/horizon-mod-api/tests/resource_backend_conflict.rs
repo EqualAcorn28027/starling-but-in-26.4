@@ -1,5 +1,4 @@
 //! A separate process owns this deliberately conflicting once-only installation.
-
 use mod_api::wire::{ResourceAccess, WireError};
 
 #[test]

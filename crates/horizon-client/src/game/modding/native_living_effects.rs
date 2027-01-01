@@ -111,7 +111,7 @@ impl Game<'_> {
         instance.show_icon = effect.show_icon;
         match self.native_living_target(living) {
             Some(t @ (Target::Player | Target::Guest(_))) => self
-                .for_player(t, |g| g.add_player_effect_by(instance, "plugin"))
+                .for_player(t, |g| g.add_player_effect(instance))
                 .unwrap_or(false),
             Some(Target::Mob(id)) => {
                 let Some(m) = self.mobs.iter().find(|m| m.id == id && !m.removed) else {
@@ -130,13 +130,11 @@ impl Game<'_> {
                 if !self.can_be_affected_resolved(Some(id as i32), &kind, name, Some(effect.id)) {
                     return false;
                 }
-                let Some(m) = self.mobs.iter_mut().find(|m| m.id == id && !m.removed) else {
+                let Some(m) = self.mobs.iter_mut().find(|m| m.id == id) else {
                     return false;
                 };
-                let ticks = instance.duration;
                 let changed = m.add_effect_instance(name, instance);
                 self.mod_effect_added_resolved(effect.id, Some(id as i32), amplifier, new);
-                self.effect_added_detail(name, Some(id as i32), amplifier, ticks, new, "plugin");
                 changed
             }
             _ => false,
@@ -297,7 +295,7 @@ impl Game<'_> {
                 }
                 self.mobs
                     .iter_mut()
-                    .find(|m| m.id == id && !m.removed)
+                    .find(|m| m.id == id)
                     .is_some_and(|m| m.retain_effects(|e| e.registry_index != Some(def.index)))
             }
             _ => false,
@@ -340,14 +338,11 @@ impl Game<'_> {
                     .map(|(name, _)| *name)
                     .collect();
                 // The refused removals keep their effects; the rest go.
-                self.mobs
-                    .iter_mut()
-                    .find(|m| m.id == id && !m.removed)
-                    .is_some_and(|m| {
-                        m.retain_effects(|e| {
-                            e.registry_index.is_some_and(|index| keep.contains(&index))
-                        })
+                self.mobs.iter_mut().find(|m| m.id == id).is_some_and(|m| {
+                    m.retain_effects(|e| {
+                        e.registry_index.is_some_and(|index| keep.contains(&index))
                     })
+                })
             }
             _ => false,
         }
@@ -373,7 +368,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn active_effect_ids_are_load_owned_slots() {
         with_game(|game| {
             let kind = game
@@ -406,7 +401,7 @@ mod tests {
     /// `MobEffectInstance.showIcon` crosses `add_effect` and the reads both ways, for a player and
     /// a mob, apart from the particle flag; adding it again with the other value changes it.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn an_effects_icon_flag_is_written_and_read_for_players_and_mobs() {
         use horizon_client::motion::PlayerMotion;
         with_game(|game| {
@@ -430,7 +425,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn resolved_keys_keep_the_mobs_hidden_effect_identity() {
         with_game(|game| {
             let kind = game.res.mob_types().get("minecraft:cow").unwrap().clone();
@@ -448,7 +443,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn indexed_consumable_effects_apply_to_a_mob() {
         use horizon_client::items::ItemStack;
         use horizon_core::random::RandomSource;
@@ -524,7 +519,7 @@ mod tests {
     /// interpolates during its first tick, a missing one reads 0, and no other
     /// entity reads.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn a_client_reads_the_local_players_effect_blend_factors() {
         use super::super::execution_role::ExecutionRole;
         use horizon_client::{effects::EffectInstance, motion::PlayerMotion};
@@ -668,7 +663,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn a_mob_takes_effects_by_the_games_own_paths() {
         with_game(|game| {
             for (id, kind) in [

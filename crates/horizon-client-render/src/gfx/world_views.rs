@@ -5,9 +5,7 @@
 //! view's clip plane is its projection's near plane; a mirrored view's projection flips x, and
 //! it draws through pipelines that cull the front faces instead (`Flipped`).
 
-use super::{
-    EntityPipelineOptions, Frame, Globals, Renderer, SolidPipeline, native_render, prepared_model,
-};
+use super::{EntityPipelineOptions, Frame, Globals, Renderer, SolidPipeline, native_render};
 use glam::{DVec3, Mat4, Vec3, Vec4};
 use std::collections::HashMap;
 
@@ -98,7 +96,7 @@ fn near_plane_on(view_proj: Mat4, plane: Vec4, k: f32) -> Mat4 {
 /// the front faces, since its flipped picture turns every winding round, so the faces it drops
 /// are the ones the view unmirrored drops (gfx.rs builds the per-section ones, `flat::Flat` the
 /// flat ones).
-pub(crate) struct Flipped {
+pub(super) struct Flipped {
     pub solid: SolidPipeline,
     pub translucent: wgpu::RenderPipeline,
 }
@@ -116,8 +114,6 @@ pub(super) struct Target {
 /// views draw with (`ENTITY_MARGIN`), and this frame's views and their sections.
 pub(super) struct Kept {
     targets: HashMap<u64, Target>,
-    /// The panorama face's target, kept while a capture runs (its id may be a mod's too).
-    capture_target: Option<Target>,
     flipped: Flipped,
     clipped_entities: wgpu::RenderPipeline,
     pub sections: super::view_sections::Sections,
@@ -145,7 +141,6 @@ impl Kept {
         });
         Self {
             targets: HashMap::new(),
-            capture_target: None,
             flipped: Flipped { solid, translucent },
             clipped_entities,
             sections: Default::default(),
@@ -178,16 +173,8 @@ impl Renderer {
     ) {
         let views = self.world_views.sections.take_views();
         let [r, g, b, _] = globals.fog_color.map(f64::from);
-        let view_globals = Globals {
-            sunrise: if frame.celestial_visibility.hide_sunrise {
-                [0.0; 4]
-            } else {
-                globals.sunrise
-            },
-            ..globals
-        };
         let lists = &Lists {
-            globals: view_globals,
+            globals,
             // as the world pass clears, but for a shader pack's own sky
             clear: if frame.end_sky && !frame.underwater && super::sky_open(frame) {
                 wgpu::Color::BLACK
@@ -201,34 +188,18 @@ impl Renderer {
         };
         let format = self.output.frame.format;
         let mut targets = std::mem::take(&mut self.world_views.targets);
-        targets.retain(|id, _| {
-            (0..views.views().len()).any(|k| !views.is_capture(k) && views.views()[k].id == *id)
-        });
-        let mut capture_target = self
-            .world_views
-            .capture_target
-            .take()
-            .filter(|_| views.has_capture());
+        targets.retain(|id, _| views.views().iter().any(|v| v.id == *id));
         // children first (`WorldViews::order`): the encoder's order makes each one's picture
         // this frame's in its parent's `world_view_drawn`
         for (k, view) in views.views().iter().enumerate() {
-            let capture = views.is_capture(k);
-            let fits = |t: &Target| t.size == view.size && t.format == format;
-            let target = if capture {
-                if !capture_target.as_ref().is_some_and(fits) {
-                    capture_target = Some(Target::new(&self.device, view.size, format));
-                }
-                capture_target.as_mut().expect("set above")
-            } else {
-                targets
-                    .entry(view.id)
-                    .and_modify(|t| {
-                        if !fits(t) {
-                            *t = Target::new(&self.device, view.size, format);
-                        }
-                    })
-                    .or_insert_with(|| Target::new(&self.device, view.size, format))
-            };
+            let target = targets
+                .entry(view.id)
+                .and_modify(|t| {
+                    if t.size != view.size || t.format != format {
+                        *t = Target::new(&self.device, view.size, format);
+                    }
+                })
+                .or_insert_with(|| Target::new(&self.device, view.size, format));
             let camera = ViewCamera::new(view, frame.camera, frame.depth_far);
             let globals = Globals {
                 view_proj: camera.view_proj.to_cols_array_2d(),
@@ -242,18 +213,11 @@ impl Renderer {
                 outline_params: super::outline_params(view.size[0], view.size[1]),
                 view_origin: [camera.offset.x, camera.offset.y, camera.offset.z, 0.0],
                 world_view: camera.world_view,
-                // The warp is the screen camera's: a mod's own camera sees the world flat.
-                world_warp: [[0.0; 4]; 2],
                 ..lists.globals
             };
             self.uploads
                 .buffer(encoder, &self.globals, 0, bytemuck::bytes_of(&globals));
             self.draw_world_view(encoder, target, frame, lists, k, view);
-            if capture {
-                // a panorama's face: copied for its readback, shown to no mod
-                self.cube_drawn(encoder, target);
-                continue;
-            }
             native_render::world_view_drawn(&mut native_render::WorldViewDrawn {
                 id: view.id,
                 parent: view.parent,
@@ -271,11 +235,14 @@ impl Renderer {
             });
         }
         if !views.views().is_empty() {
-            self.uploads
-                .buffer(encoder, &self.globals, 0, bytemuck::bytes_of(&globals));
+            self.uploads.buffer(
+                encoder,
+                &self.globals,
+                0,
+                bytemuck::bytes_of(&lists.globals),
+            );
         }
         self.world_views.targets = targets;
-        self.world_views.capture_target = capture_target;
         self.world_views.sections.put_back(views);
     }
 
@@ -366,34 +333,14 @@ impl Renderer {
             }
         }
         pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
-        if lists.entity_quads > 0 || !self.prepared_draws.is_empty() {
-            let pipeline = match view.clip_plane {
+        if lists.entity_quads > 0 {
+            pass.set_pipeline(match view.clip_plane {
                 Some(_) => &self.world_views.clipped_entities,
                 None => &self.entity_pipeline,
-            };
-            pass.set_pipeline(pipeline);
+            });
             pass.set_bind_group(0, &self.entity_group, &[]);
             pass.set_vertex_buffer(0, self.entity_buffer.slice(..));
-            if self.prepared_draws.is_empty() {
-                pass.draw_indexed(0..lists.entity_quads * 6, 0, 0..1);
-            } else {
-                // the prepared block-entity models the world pass draws, in the same stream order
-                prepared_model::draw_ordered(
-                    &mut pass,
-                    &prepared_model::EntityRangePass {
-                        pipeline,
-                        group: &self.entity_group,
-                        // as before core models (#20330): a view draws the entity stream as it is
-                        core_models: None,
-                        vertices: &self.entity_buffer,
-                        indices: &self.indices,
-                    },
-                    self.prepared_models.as_ref(),
-                    &self.prepared_instance_buffer,
-                    &self.prepared_draws,
-                    &self.prepared_ranges,
-                );
-            }
+            pass.draw_indexed(0..lists.entity_quads * 6, 0, 0..1);
         }
         pass.set_bind_group(0, &self.group, &[]);
         match flat {
@@ -404,23 +351,13 @@ impl Renderer {
             None => {
                 pass.set_pipeline(flipped.map_or(&self.translucent, |f| &f.translucent));
                 pass.set_vertex_buffer(1, self.instances.slice(..));
-                let (first, count) = (translucent, end - translucent);
-                // `flipped`'s translucent pipeline takes the vertex buffer.
-                let pulled = flipped.is_none() && self.translucent_pulled();
-                self.draw_sections_from(&mut pass, &self.indirect, 0, first, count, pulled);
+                self.draw_sections(&mut pass, &self.indirect, 0, translucent, end - translucent);
             }
         }
     }
 }
 
 impl Target {
-    /// The color texture and its format, for a capture's copy (`cube_capture`).
-    pub(super) fn color(&self) -> &wgpu::Texture {
-        &self.color
-    }
-    pub(super) fn format(&self) -> wgpu::TextureFormat {
-        self.format
-    }
     fn new(device: &wgpu::Device, [width, height]: [u32; 2], format: wgpu::TextureFormat) -> Self {
         let texture = |label, format, usage| {
             device.create_texture(&wgpu::TextureDescriptor {
@@ -436,7 +373,6 @@ impl Target {
                 format,
                 usage,
                 view_formats: &[],
-                texture_binding_view_dimension: None,
             })
         };
         let sampled = wgpu::TextureUsages::RENDER_ATTACHMENT

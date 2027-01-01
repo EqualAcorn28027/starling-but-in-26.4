@@ -3,7 +3,10 @@
 use alloc::{string::String, sync::Arc, vec, vec::Vec};
 use core::{ptr, sync::atomic::Ordering, time::Duration};
 
-use wgpu_sync::atomic::AtomicU64;
+#[cfg(supports_64bit_atomics)]
+use core::sync::atomic::AtomicU64;
+#[cfg(not(supports_64bit_atomics))]
+use portable_atomic::AtomicU64;
 
 use crate::TlasInstance;
 
@@ -69,11 +72,7 @@ impl crate::DynBindGroup for Resource {}
 impl crate::DynBindGroupLayout for Resource {}
 impl crate::DynBuffer for Buffer {}
 impl crate::DynCommandBuffer for CommandBuffer {}
-impl crate::ComputePipeline for Resource {
-    fn get_subgroup_size(&self) -> Option<u32> {
-        None
-    }
-}
+impl crate::DynComputePipeline for Resource {}
 impl crate::DynFence for Fence {}
 impl crate::DynPipelineCache for Resource {}
 impl crate::DynPipelineLayout for Resource {}
@@ -192,7 +191,6 @@ pub const CAPABILITIES: crate::Capabilities = {
             shader_model: wgt::ShaderModel::Sm5,
         },
         cooperative_matrix_properties: Vec::new(),
-        ray_tracing_invocation_reorder_mode: wgt::RayTracingInvocationReorderMode::None,
     }
 };
 
@@ -259,8 +257,7 @@ impl crate::Adapter for Context {
     fn get_ordered_texture_usages(&self) -> wgt::TextureUses {
         wgt::TextureUses::INCLUSIVE
             | wgt::TextureUses::COLOR_TARGET
-            | wgt::TextureUses::DEPTH_WRITE
-            | wgt::TextureUses::STENCIL_WRITE
+            | wgt::TextureUses::DEPTH_STENCIL_WRITE
     }
 }
 
@@ -288,7 +285,6 @@ impl crate::Queue for Context {
         &self,
         surface: &Context,
         texture: Resource,
-        _damage_rects: &[wgt::Rect<u32>],
     ) -> Result<(), crate::SurfaceError> {
         Ok(())
     }
@@ -305,10 +301,7 @@ impl crate::Queue for Context {
 impl crate::Device for Context {
     type A = Api;
 
-    unsafe fn create_buffer(
-        &self,
-        desc: &crate::BufferDescriptor,
-    ) -> DeviceResult<(Buffer, wgt::BufferAddress)> {
+    unsafe fn create_buffer(&self, desc: &crate::BufferDescriptor) -> DeviceResult<Buffer> {
         Buffer::new(desc)
     }
 
@@ -480,7 +473,9 @@ impl crate::Device for Context {
     }
     unsafe fn destroy_acceleration_structure(&self, _acceleration_structure: Resource) {}
 
-    fn tlas_instance_to_bytes(&self, instance: TlasInstance, to_extend: &mut Vec<u8>) {}
+    fn tlas_instance_to_bytes(&self, instance: TlasInstance) -> Vec<u8> {
+        vec![]
+    }
 
     fn get_internal_counters(&self) -> wgt::HalCounters {
         Default::default()

@@ -1,6 +1,6 @@
 # Native mods
 
-Native mod docs live in the modding book: [native mods](modding/src/how-to/native-mods.md), [trait mods, Parts and attachments](modding/src/concepts/parts.md) and the [hook notes](https://github.com/horizon-rust/horizon/tree/main/crates/horizon-mod-vocab/src/hooks).
+Native mod docs live in the modding book: [native mods](modding/src/how-to/native-mods.md), [trait mods, Parts and attachments](modding/src/concepts/parts.md), [injections](modding/src/concepts/injections.md) and the [hook notes](https://arismoko.github.io/horizon/reference/hook-notes.html).
 
 ## Living death version 2
 
@@ -48,8 +48,8 @@ Build the matching real guest and standard module, then run both selectors:
 ```sh
 cargo build -p cargo-horizon-mod
 # From crates/horizon-mod-wasm/tests/fixture, with ROOT set to the repository:
-"$ROOT/target/debug/cargo-horizon-mod" horizon-mod build --wasm
-"$ROOT/target/debug/cargo-horizon-mod" horizon-mod wasm-std "$ROOT/target/horizon-wasm-std.wasm"
+"$ROOT/target/debug/cargo-horizon-mod" horizon-mod build --wasm --catalog points.json
+"$ROOT/target/debug/cargo-horizon-mod" horizon-mod wasm-std "$ROOT/target/horizon-wasm-std.wasm" --catalog points.json
 # From the repository root:
 cargo test -p horizon-mod-wasm --features listener-fixture --test native_listener collect_positions_copy_in_and_out_natively_as_in_the_real_guest -- --exact
 HORIZON_WASM_FIXTURE="$PWD/crates/horizon-mod-wasm/tests/fixture/target/horizon-mod/wasm_fixture.hmod" HORIZON_WASM_STD="$PWD/target/horizon-wasm-std.wasm" cargo test -p horizon-mod-wasm --features listener-fixture --test real_member real_member -- --ignored --exact
@@ -86,7 +86,7 @@ plus the pinned game's `LivingEntity.die`, `LivingEntity.tickDeath` and
 
 ## Prebuilt SDK layout
 
-The prebuilt archive separates target artifacts (`deps/`) from host proc-macro
+The v4 prebuilt archive separates target artifacts (`deps/`) from host proc-macro
 libraries (`host/`). Cargo builds with an explicit `--target <rustc host triple>`,
 so host build dependencies cannot introduce a second metadata variant into the
 target SDK. Only host proc-macro dynamic libraries are shipped, not their host
@@ -98,17 +98,6 @@ Target compilation retains `-C prefer-dynamic` (and `-C rpath` on macOS), while
 Cargo's explicit target keeps those flags off host proc-macros. Multiple versions
 of a target dependency are legitimate: uniqueness is required only when selecting
 a named extern or publishing an internals facade, never across the whole SDK.
-
-On Windows, the prebuilt SDK links the native rendering bridge and its graphics
-dependencies into `horizon_mod_wasm.dll` with the `sdk-render` feature. This keeps
-`horizon_mod_host.dll` below the Windows export limit without adding a runtime
-library. The host still installs the bridge. Wasm guests gain no rendering API.
-
-The client host and its function-replacement patch must use the same copy of
-`mod_vocab`. It owns the section-geometry, block-tint and biome-color resolver
-registries: a patched registration writes the same table the host's mesh workers
-read. `tools/test_native_render_registry.py` builds a real native mod against a
-signed client SDK and exercises those three callbacks in a loaded world.
 
 To rebuild and prove the archive with the launcher's pinned Rust toolchain active:
 
@@ -128,7 +117,7 @@ same compiler as `launcher/src/rust_toolchain.rs`.
 The upstream additions below describe behavior to preserve in the typed `Host` and
 handle API, not additional `native_*` entry points or a bundle API counter. Use the
 book and generated API reference for the available signatures; pending hook fragments
-must be converted to the hook catalog before being advertised as available.
+must be converted to the fork's hook catalog before being advertised as available.
 
 - Tamed-mob death messages are offered after construction and only when an online
   owner would receive them with `show_death_messages` enabled. Listeners may replace
@@ -152,18 +141,6 @@ must be converted to the hook catalog before being advertised as available.
   levels and unavailable server levels must not report visibility. The typed
   `living_has_line_of_sight` and `level_line_of_sight` reads replace raw-ID helper
   proposals; the point-to-point form has no entity collision context.
-- Camera submersion (main's `native_camera_submersion(camera, fog_type)`, API 646): a client
-  listener runs when the camera's fluid submersion type is evaluated
-  (`Camera.getFluidInCamera`), before fog and underwater screen overlays are prepared.
-  Setting `fog_type` to `FogType::Atmospheric` clears underwater, lava and powder-snow fog
-  and overlays (Freecam uses it). Hook entry: `camera_submersion` v1, client, `listen`.
-- Client entity update (main's `native_client_entity_update(viewer, id, nbt) -> bool`,
-  `host.client_entity_update`): like `native_client_entity_set` for a few fields. It reads
-  `nbt` as `set` does but sends only the data of the keys `nbt` has (`transformation` sends
-  its four parts); a key at its default value is sent, so a field can go back to it. A
-  display's `start_interpolation` goes with it, so a changed transformation eases over
-  `interpolation_duration`. `set` still sends every field. False when `id` isn't this
-  viewer's client-side entity, when the viewer isn't on, and outside a player's hook.
 
 These are contract notes, not runtime verification of the converted services.
 

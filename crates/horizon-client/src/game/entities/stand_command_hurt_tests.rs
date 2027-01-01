@@ -77,7 +77,7 @@ fn summon(game: &mut Game<'_>, extra: &str) {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_blast_from_damage_breaks_the_stand_though_the_command_fails() {
     let _language =
         horizon_client::lang::isolate_publication(horizon_client::lang::Language::of("en_us", []));
@@ -103,7 +103,7 @@ fn a_blast_from_damage_breaks_the_stand_though_the_command_fails() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn fire_from_damage_lights_or_burns_the_stand_though_the_command_fails() {
     let _language =
         horizon_client::lang::isolate_publication(horizon_client::lang::Language::of("en_us", []));
@@ -123,7 +123,7 @@ fn fire_from_damage_lights_or_burns_the_stand_though_the_command_fails() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn igniting_a_frozen_stand_clears_its_freeze_while_burning_keeps_it() {
     let _language =
         horizon_client::lang::isolate_publication(horizon_client::lang::Language::of("en_us", []));
@@ -146,7 +146,7 @@ fn igniting_a_frozen_stand_clears_its_freeze_while_burning_keeps_it() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn damage_immunity_on_worn_boots_refuses_campfire_but_not_in_fire_or_wrong_slot() {
     let _language =
         horizon_client::lang::isolate_publication(horizon_client::lang::Language::of("en_us", []));
@@ -186,7 +186,7 @@ fn take_events() -> Vec<(&'static str, [f64; 3], Option<horizon_client::mobs::Wh
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn cause_damage_and_explosion_post_attributed_game_events() {
     let _language =
         horizon_client::lang::isolate_publication(horizon_client::lang::Language::of("en_us", []));
@@ -251,7 +251,7 @@ fn items(game: &mut Game<'_>) -> String {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn control_an_absent_or_removed_stand_is_not_broken_again() {
     let _language =
         horizon_client::lang::isolate_publication(horizon_client::lang::Language::of("en_us", []));
@@ -269,7 +269,7 @@ fn control_an_absent_or_removed_stand_is_not_broken_again() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn control_invulnerable_and_marker_stands_refuse_the_blast() {
     let _language =
         horizon_client::lang::isolate_publication(horizon_client::lang::Language::of("en_us", []));
@@ -293,7 +293,7 @@ fn control_invulnerable_and_marker_stands_refuse_the_blast() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn control_repeated_burning_breaks_the_stand_once() {
     let _language =
         horizon_client::lang::isolate_publication(horizon_client::lang::Language::of("en_us", []));
@@ -335,7 +335,7 @@ fn with_player(game: &mut Game<'_>) {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_player_attack_from_damage_wobbles_then_breaks_the_stand() {
     let _language =
         horizon_client::lang::isolate_publication(horizon_client::lang::Language::of("en_us", []));
@@ -346,9 +346,6 @@ fn a_player_attack_from_damage_wobbles_then_breaks_the_stand() {
         r#",equipment:{head:{id:"minecraft:diamond_helmet",count:1}}"#,
     );
     assert!(game.run_command("summon pig 14.5 100 2.5 {NoAI:1b}"));
-    let id = game.armor_stands[0].id as i32;
-    game.lan_entity_events.clear();
-    game.audio.capture = Some(Vec::new());
     // First hit: hurtServer sets lastHit and returns true; the stand stays.
     let (ok, said) = say(
         &mut game,
@@ -359,17 +356,6 @@ fn a_player_attack_from_damage_wobbles_then_breaks_the_stand() {
     assert!(game.run_command(&format!("execute if entity {STAND}")));
     assert_eq!(items(&mut game), "Test failed");
     assert_eq!(game.armor_stands[0].last_hit, game.world.game_time);
-    // `broadcastEntityEvent(this, 32)`: the clients wobble the stand and play
-    // its hit sound; the server plays none itself (#20907).
-    assert_eq!(game.lan_entity_events, [(id, 32)]);
-    let sounds = game.audio.capture.take().unwrap();
-    assert!(
-        !sounds
-            .iter()
-            .any(|s| s.event == "minecraft:entity.armor_stand.hit"),
-        "{:?}",
-        sounds.iter().map(|s| &s.event).collect::<Vec<_>>()
-    );
     // A second hit within five ticks breaks it (brokenByPlayer): the stand
     // item and its helmet drop.
     assert!(game.run_command(&format!(
@@ -388,25 +374,21 @@ fn a_player_attack_from_damage_wobbles_then_breaks_the_stand() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn an_always_killing_source_breaks_the_stand_on_the_first_hit() {
     let _language =
         horizon_client::lang::isolate_publication(horizon_client::lang::Language::of("en_us", []));
     let mut game_resources = None;
     let mut game = game(&mut game_resources);
-    summon(&mut game, r#",CustomName:"Bob""#);
+    summon(&mut game, "");
     // minecraft:arrow is in #always_kills_armor_stands.
     assert!(game.run_command(&format!("damage {STAND} 1 minecraft:arrow")));
     assert!(!game.run_command(&format!("execute if entity {STAND}")));
     assert_eq!(items(&mut game), "Test passed. Count: 1");
-    // brokenByPlayer: the stand item carries the stand's name.
-    assert!(game.run_command(
-        r#"execute if entity @e[type=item,nbt={Item:{id:"minecraft:armor_stand",components:{"minecraft:custom_name":"Bob"}}}]"#
-    ));
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_creative_player_breaks_the_stand_at_once_without_drops() {
     let _language =
         horizon_client::lang::isolate_publication(horizon_client::lang::Language::of("en_us", []));
@@ -424,7 +406,7 @@ fn a_creative_player_breaks_the_stand_at_once_without_drops() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_player_who_may_not_build_cannot_hurt_the_stand() {
     let _language =
         horizon_client::lang::isolate_publication(horizon_client::lang::Language::of("en_us", []));
@@ -448,41 +430,8 @@ fn a_player_who_may_not_build_cannot_hurt_the_stand() {
     }
 }
 
-/// `ArmorStand.hurtServer` for a punch (#20782): an adventure player's
-/// `player_attack` is refused by `mayBuild`, so two punches neither wobble nor
-/// break the stand; a survival player's first punch wobbles it.
 #[test]
-#[ignore = "daily"]
-fn an_adventure_player_cannot_punch_the_stand_to_pieces() {
-    let _language =
-        horizon_client::lang::isolate_publication(horizon_client::lang::Language::of("en_us", []));
-    for (mode, hurts) in [("adventure", false), ("survival", true)] {
-        let mut game_resources = None;
-        let mut game = game(&mut game_resources);
-        with_player(&mut game);
-        summon(
-            &mut game,
-            r#",equipment:{head:{id:"minecraft:diamond_helmet",count:1}}"#,
-        );
-        assert!(game.run_command(&format!("gamemode {mode} @p")));
-        let last_hit = game.armor_stands[0].last_hit;
-        assert_eq!(game.punch_armor_stand(0), hurts, "{mode}");
-        if hurts {
-            assert_eq!(
-                game.armor_stands[0].last_hit, game.world.game_time,
-                "{mode}"
-            );
-            continue;
-        }
-        assert!(!game.punch_armor_stand(0), "{mode}");
-        assert!(game.run_command(&format!("execute if entity {STAND}")));
-        assert_eq!(game.armor_stands[0].last_hit, last_hit);
-        assert_eq!(items(&mut game), "Test failed");
-    }
-}
-
-#[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn control_a_source_in_neither_tag_still_fails_without_a_hurt() {
     let _language =
         horizon_client::lang::isolate_publication(horizon_client::lang::Language::of("en_us", []));
@@ -509,7 +458,7 @@ fn events(game: &mut Game<'_>, f: impl FnOnce(&mut Game<'_>)) -> Vec<(&'static s
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_hit_from_damage_posts_entity_damage_then_entity_die_for_its_causing_entity() {
     let _language =
         horizon_client::lang::isolate_publication(horizon_client::lang::Language::of("en_us", []));
@@ -533,7 +482,7 @@ fn a_hit_from_damage_posts_entity_damage_then_entity_die_for_its_causing_entity(
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn an_always_killing_source_posts_only_entity_die_for_a_stand_without_a_cause() {
     let _language =
         horizon_client::lang::isolate_publication(horizon_client::lang::Language::of("en_us", []));

@@ -65,14 +65,6 @@ impl GameCpuResources {
         resources: &horizon_assets::resource_source::ResourceRoot,
         document: Option<&horizon_client::mobs::EntityModelDocument>,
     ) -> Result<Self> {
-        Self::load_for_side(resources, document, false)
-    }
-
-    pub(super) fn load_for_side(
-        resources: &horizon_assets::resource_source::ResourceRoot,
-        document: Option<&horizon_client::mobs::EntityModelDocument>,
-        server: bool,
-    ) -> Result<Self> {
         let root = resources.prepared();
         let owned_document;
         let document = match document {
@@ -114,19 +106,10 @@ impl GameCpuResources {
                 minecarts::CartModels::load(document)
             });
             let creative_screen = named_scope(scope, "game_cpu.creative", move || {
-                let mut creative = match Creative::load(root) {
-                    Ok(creative) => creative,
-                    Err(error) if server => {
-                        log::warn!("Horizon: creative catalog unavailable: {error}");
-                        Creative::unavailable()
-                    }
-                    Err(error) => return Err(error.to_string()),
-                };
-                if !server {
-                    let modifiers =
-                        horizon_client::polytone_creative_tabs::TabModifier::read_all(root);
-                    creative.set_pack_modifiers(modifiers);
-                }
+                let mut creative = Creative::load(root).map_err(|error| error.to_string())?;
+                let tab_modifiers =
+                    horizon_client::polytone_creative_tabs::TabModifier::read_all(root);
+                creative.set_pack_modifiers(tab_modifiers);
                 Ok::<_, String>(creative)
             });
             (
@@ -205,7 +188,7 @@ pub(super) struct Loaded {
 /// What the background loader publishes: the menu bundle as soon as it is
 /// ready, then the core bundle with a handle to the rest worker.
 pub(super) enum LoaderMsg {
-    Ui(UiResources, PathBuf, horizon_assets::resource_source::ResourceSource),
+    Ui(UiResources, PathBuf),
     Done(std::result::Result<Loaded, String>),
 }
 
@@ -216,28 +199,16 @@ pub(super) enum PendingWorldEntry {
         seed: Option<i64>,
         creative: bool,
         create: Option<Box<horizon_client::title::WorldOptions>>,
-        /// The save must still exist when the entry opens (a title's Play or a request's Yes): nothing is
-        /// created for a folder that has gone.
-        existing_only: bool,
     },
     Server {
         address: String,
-        /// The joined saved row's name, for the resource-pack answer's entry.
-        server_name: Option<String>,
         name: String,
         lan: bool,
         realm: bool,
         /// A transfer's carried-over server cookies (`TransferState`).
         cookies: Option<horizon_client::net::Cookies>,
-        /// Quick play's join (`--quickPlayMultiplayer`, `--server`).
-        quick_play: bool,
     },
     StudioReplay(std::path::PathBuf),
-    /// A mod's replay, already read (`replay_open`): it is carried, never reopened by name.
-    PreparedReplay {
-        driver: Box<horizon_client::studio::ReplayDriver>,
-        origin: super::native_replay::ReplayOrigin,
-    },
 }
 
 pub(super) struct WorldRestLoader {
@@ -286,22 +257,40 @@ pub(super) fn run_loading(
     pack_error: Option<String>,
     started: Instant,
 ) -> Result<()> {
+    #[cfg(target_os = "android")]
+    let setup = if options.offscreen || options.world.is_some() {
+        setup::Setup::default()
+    } else {
+        setup::Setup::for_launch(&vanilla_root)
+    };
+    #[cfg(not(target_os = "android"))]
+    let setup = setup::Setup::default();
     let progress = Progress::new();
-    // The loading screen's renderer opens beside the loader: its block textures are planned
-    // for that GPU's sprite arrays.
-    horizon_client::gfx::expect_adapter();
-    let (receiver, loader) = startup_menu::spawn_loader(
-        &options,
-        &settings,
-        mods::LoadRole::startup(options.execution_role),
-        &vanilla_root,
-        started,
-        &progress,
-    )?;
+    let waiting_for_choice = setup.onboarding_visible();
+    let (receiver, loader) = if waiting_for_choice {
+        // Setup finished on a previous run. Game starts its loader when chosen.
+        (std::sync::mpsc::channel().1, None)
+    } else {
+        let (receiver, loader) =
+            startup_menu::spawn_loader(&options, &settings, &vanilla_root, started, &progress)?;
+        (receiver, Some(loader))
+    };
     let menu = startup_menu::StartupMenu::new(&options, pack_error.as_deref())?;
+    let sound_registry = (!waiting_for_choice && options.dedicated.is_none()).then(|| {
+        let root = vanilla_root.clone();
+        std::thread::spawn(move || {
+            // Starling: a phone's setup before 0.1.6 left the sounds out.
+            horizon_client::preparer::complete_sounds(&root);
+            horizon_client::sound_events::SoundRegistry::load(
+                &horizon_assets::resource_source::ResourceSource::directory(root),
+            )
+        })
+    });
     let loading = Loading {
         window: None,
         renderer: None,
+        boot_renderer: None,
+        world_renderer: None,
         boot: horizon_client::hud::HudAtlas::boot(),
         gui: None,
         settings,
@@ -316,27 +305,34 @@ pub(super) fn run_loading(
         receiver,
         loaded: None,
         delivered: false,
-        handle: Some(loader),
+        handle: loader,
         shown: false,
         ui_at: None,
         title_drawn: false,
         menu,
         error: None,
+        failure: None,
+        setup,
+        touch_pointer: Default::default(),
+        imports: Default::default(),
+        audio: None,
+        sound_registry,
+        suspended: false,
     };
     let mut app = App::Loading(Box::new(loading));
-    let result = EventLoop::new()?.run_app(&mut app);
+    let result = event_loop()?.run_app(&mut app);
     narrator::stop();
     match &mut app {
         // Ready: splitscreen around P1's game.
-        App::Ready(split) => leave_fullscreen_after(&result, &mut split.game().settings),
+        App::Ready(split) => leave_fullscreen_after(&result, &mut split.host.settings),
         App::Loading(loading) => leave_fullscreen_after(&result, &mut loading.settings),
     }
     result?;
     match app {
         App::Ready(mut split) => {
-            write_report(split.game())?;
-            if let Some(e) = split.game().error.take() {
-                return Err(e.boxed());
+            write_report(&split.host)?;
+            if let Some(e) = split.host.error.take() {
+                return Err(e);
             }
         }
         App::Loading(loading) => {

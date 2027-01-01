@@ -91,7 +91,7 @@ fn drop_pig(x: f64) -> (f32, Option<[i32; 3]>, f64) {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_pig_landing_on_the_stone_beside_honey_takes_the_stones_fall() {
     let (health, supporting, y) = drop_pig(8.9);
     assert_eq!(y, 100.0, "the box rests on the stone's top");
@@ -100,13 +100,10 @@ fn a_pig_landing_on_the_stone_beside_honey_takes_the_stones_fall() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_pig_landing_fully_on_honey_takes_a_fifth_of_the_fall() {
     let (health, supporting, y) = drop_pig(8.5);
     assert_eq!(y, 99.9375);
     assert_eq!(supporting, Some([8, 99, 8]));
     assert_eq!(health, 10.0);
 }
-
-#[path = "tests/mob_friction_tests.rs"]
-mod mob_friction_tests;

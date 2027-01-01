@@ -140,7 +140,7 @@ def args_for():
     return Namespace(
         build=str(ROOT / 'target/release'),
         game='horizon',
-        resources=str(lab.RESOURCES),
+        resources=str(ROOT / '.local/horizon-client/26.3'),
         width=1280,
         height=720,
         offscreen=True,

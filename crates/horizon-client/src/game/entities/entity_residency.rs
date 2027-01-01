@@ -171,7 +171,7 @@ macro_rules! define_resident_access {
             }
             $($crate::game::entity_residency::bind_resident_list!($kind, $this$(.$field)+, journal, Owner { dimension, kind: Kind::$kind });)*
             $this$(.$projectiles)+.bind_residency(journal, Owner { dimension, kind: Kind::Projectile }, |entity| (entity.id, entity.join_seq()));
-            $this.dragon.bind_residency_specialized(journal, Owner { dimension, kind: Kind::Dragon }, |entity| (entity.id, entity.join_seq()), (Kind::DragonPart, 8, |dragon, offset| dragon.parts.get(usize::from(offset)).map(|part| part.3)));
+            $this.dragon.bind_residency_specialized(journal, Owner { dimension, kind: Kind::Dragon }, |entity| (entity.id, entity.join_seq()), horizon_client::join_seq::residency::Source::Ordinary, Some((Kind::DragonPart, 8, |dragon, offset| dragon.parts.get(usize::from(offset)).map(|part| part.3))), None);
         }
         pub(super) fn with_resident_owner_slot<R>(
             &mut $this,
@@ -279,7 +279,7 @@ mod tests {
     use horizon_core::{geometry::Vec3, position::BlockPos};
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn resident_slot_access_routes_live_parked_taken_and_disjoint() {
         use crate::game::Dim;
         use std::num::NonZeroU32;
@@ -358,7 +358,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn resident_slot_access_cushion_reentry_and_panic_preserve_actual_lifetime() {
         use horizon_mod_runtime::attachments::{
             Attachments, HasAttachmentLifetime, index::AttachmentIndex,
@@ -415,7 +415,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn game_residency_tracks_lift_spawn_restore_and_epoch_rebind() {
         with_game(|game| {
             game.reset_entity_residency();
@@ -452,7 +452,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn initial_non_overworld_owner_is_bound_before_level_notification() {
         use crate::game::Dim;
         with_game(|game| {
@@ -473,7 +473,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn parked_owners_rebind_and_route_without_trial_dimension_swaps() {
         use crate::game::Dim;
         with_game(|game| {
@@ -511,7 +511,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn logical_removal_is_not_lifted_absence_or_physical_retirement() {
         with_game(|game| {
             game.reset_entity_residency();
@@ -541,7 +541,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn late_tracking_admission_publishes_the_previously_zero_id() {
         with_game(|game| {
             game.reset_entity_residency();

@@ -1,8 +1,6 @@
 //! Loads, equips and saves entities in the format of `VanillaMobAttributeNbtOracle`
 //! (tools/test_mob_attribute_nbt_parity.py): the attribute values and bases asked
-//! for, and the saved `attributes` list as exact double bits. A bee case instead
-//! settles a legacy `AngerTime` at the case's game time and prints the saved bee
-//! and anger numbers.
+//! for, and the saved `attributes` list as exact double bits.
 //!
 //! usage: mob_attribute_nbt_fixture RESOURCES CASES OUTPUT
 use horizon_client::{
@@ -66,49 +64,10 @@ fn saved(tag: &Tag) -> String {
     })
 }
 
-fn num(tag: Option<&Tag>) -> i64 {
-    match tag {
-        Some(Tag::Byte(v)) => i64::from(*v),
-        Some(Tag::Short(v)) => i64::from(*v),
-        Some(Tag::Int(v)) => i64::from(*v),
-        Some(Tag::Long(v)) => *v,
-        Some(Tag::Float(b)) => f32::from_bits(*b) as i64,
-        Some(Tag::Double(b)) => f64::from_bits(*b) as i64,
-        _ => 0,
-    }
-}
-
-/// The saved bee and anger numbers, as `bee <key> <value>` fields.
-fn bee_saved(tag: &Tag) -> String {
-    format!(
-        "\tbee HasNectar {}\tbee HasStung {}\tbee TicksSincePollination {}\tbee CannotEnterHiveTicks {}\tbee CropsGrownSincePollination {}\tbee anger_end_time {}",
-        num(tag.get("HasNectar")),
-        num(tag.get("HasStung")),
-        num(tag.get("TicksSincePollination")),
-        num(tag.get("CannotEnterHiveTicks")),
-        num(tag.get("CropsGrownSincePollination")),
-        num(tag.get("anger_end_time")),
-    )
-}
-
-fn stack(item: &Value, items: &Items) -> Option<ItemStack> {
-    match item {
-        Value::String(s) if !s.is_empty() => Some(ItemStack::new(s, 1)),
-        Value::Object(o) => {
-            let id = o.get("item")?.as_str()?;
-            let mut stack = ItemStack::new(id, 1);
-            match o.get("damage") {
-                Some(Value::String(s)) if s == "max" => {
-                    stack.damage = items.get(id).map_or(0, |i| i.max_damage);
-                }
-                Some(Value::Number(n)) => stack.damage = u32::try_from(n.as_u64()?).ok()?,
-                Some(_) => return None,
-                None => {}
-            }
-            Some(stack)
-        }
-        _ => None,
-    }
+fn stack(item: &Value) -> Option<ItemStack> {
+    item.as_str()
+        .filter(|s| !s.is_empty())
+        .map(|s| ItemStack::new(s, 1))
 }
 
 pub fn main() -> horizon_client::Result<()> {
@@ -141,18 +100,10 @@ pub fn main() -> horizon_client::Result<()> {
                    seed: &dyn Fn() -> Vec<Tag>| {
             for pass in passes {
                 for (slot_name, item) in pass.as_object().into_iter().flatten() {
-                    equipment.set(slot(slot_name), stack(item, &items));
+                    equipment.set(slot(slot_name), stack(item));
                 }
-                // The cases' stacks carry no enchantments.
-                live.collect_equipment_changes(
-                    &catalog,
-                    entity,
-                    equipment,
-                    &items,
-                    &horizon_items::enchant::Enchantments::default(),
-                    seed,
-                )
-                .unwrap();
+                live.collect_equipment_changes(&catalog, entity, equipment, &items, seed)
+                    .unwrap();
             }
         };
         let (reads, saved_tag) = if entity == "minecraft:armor_stand" {
@@ -177,17 +128,9 @@ pub fn main() -> horizon_client::Result<()> {
                     .map(|(_, e)| e)
                     .collect()
             };
-            if entity != "minecraft:bee" {
-                run(&mut live, &mut equipment, &|| seed(&mob));
-            }
+            run(&mut live, &mut equipment, &|| seed(&mob));
             mob.extra.live = live;
             mob.extra.equipment = equipment;
-            if entity == "minecraft:bee" {
-                // A legacy `AngerTime` anchors at the level's game time
-                // (`NeutralMob.setTimeToRemainAngry` in vanilla's load).
-                let game_time = case["game_time"].as_i64().unwrap_or(0);
-                horizon_client::mobs::bee::finish_load(&mut mob, game_time);
-            }
             let reads: Vec<Option<(f64, f64)>> = case["read"]
                 .as_array()
                 .into_iter()
@@ -210,11 +153,7 @@ pub fn main() -> horizon_client::Result<()> {
                 }
             }
         }
-        if entity == "minecraft:bee" {
-            row.push_str(&bee_saved(&saved_tag));
-        } else {
-            row.push_str(&saved(&saved_tag));
-        }
+        row.push_str(&saved(&saved_tag));
         out.push_str(&row);
         out.push('\n');
     }

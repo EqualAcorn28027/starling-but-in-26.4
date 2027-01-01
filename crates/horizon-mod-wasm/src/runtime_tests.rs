@@ -2,48 +2,6 @@ use super::*;
 
 use crate::test_log::{CAPTURE, capture_logs};
 
-#[path = "runtime_tests/payload_busy.rs"]
-mod payload_busy;
-
-#[path = "runtime_tests/nested_worker.rs"]
-mod nested_worker;
-
-#[path = "runtime_tests/calls.rs"]
-mod calls;
-
-#[test]
-fn wasm_clipboard_imports_are_denied_without_a_host() {
-    use crate::boundary::{import_by_name, import_name};
-
-    let read = import_name("ClientHost", "clipboard_text").unwrap();
-    let write = import_name("ClientHost", "set_clipboard_text").unwrap();
-    let mut cx = Cx::default();
-    let mut reply = Writer::new();
-
-    // SAFETY: the context is live and exclusively borrowed. It has no native frame,
-    // so a regression that tries to acquire a clipboard-capable host will fail here.
-    unsafe { serve(import_by_name(read).unwrap(), &mut cx, &[], &mut reply) }.unwrap();
-    assert_eq!(
-        Reader::decode::<Option<String>>(reply.bytes()).unwrap(),
-        None
-    );
-
-    let mut input = Writer::new();
-    input.put("sample");
-    reply.clear();
-    // SAFETY: same live context, and input and reply use separate buffers.
-    unsafe {
-        serve(
-            import_by_name(write).unwrap(),
-            &mut cx,
-            input.bytes(),
-            &mut reply,
-        )
-    }
-    .unwrap();
-    assert!(!Reader::decode::<bool>(reply.bytes()).unwrap());
-}
-
 #[test]
 fn released_queue_empty_fast_path_does_not_wait_for_its_mutex() {
     let releases = Arc::new(Releases::<Id>::default());
@@ -113,22 +71,14 @@ impl<F: FnMut() -> i64> mod_api::StructureRandom for Random<F> {
 fn guest(layout: u64, body: &str) -> Vec<u8> {
     guest_with_exports(layout, body, "")
 }
-/// The calls these hand-written guests make through `call $host`, by the game's ids.
-const CALLS: &[(&str, &str)] = &[
-    ("StructureRandom", "next_long"),
-    ("EnergyHandler", "amount"),
-];
 pub(super) fn guest_with_exports(layout: u64, body: &str, exports: &str) -> Vec<u8> {
-    let (imports, host) = crate::calls::host_shim(CALLS);
-    let body = crate::calls::answering(&crate::calls::shim_keys(CALLS), body);
     wat::parse_str(format!(
         r#"(module
       (@custom "dylink.0" "\01\04\00\00\00\00")
       (import "env" "memory" (memory 1))
       (import "env" "__indirect_function_table" (table 1 funcref))
-      {imports}
+      (import "horizon" "host" (func $host (param i32 i32 i32 i32 i32) (result i32)))
       (import "horizon" "host_reply" (func $reply (param i32)))
-      {host}
       (func (export "horizon_layout") (result i64) i64.const {layout})
       (func $recurse (param $depth i32) (result i32)
         local.get $depth i32.eqz
@@ -360,37 +310,6 @@ fn guest_panic_text_is_logged_with_mod_id_and_no_reply() {
                 .count(),
             1
         );
-    })
-}
-
-#[test]
-fn an_oversized_guest_log_line_is_cut_before_it_is_copied() {
-    crate::test_stack::on_guest_stack(|| {
-        capture_logs();
-        let module = module(&format!(
-            "i32.const {} local.get 1 local.get 2 i32.const -1 i32.const 0 call $host i32.const 0 i32.ne if unreachable end i64.const 0",
-            mod_api::wire::HOST_LOG
-        ));
-        let long = "x".repeat(50_000);
-        let answer = module.call(
-            CallClass::Hook,
-            Frame::default(),
-            0,
-            None,
-            |w| {
-                w.put(&3u8);
-                w.put(&format!("oversized-log-line {long}"));
-            },
-            |r| r.take::<()>(),
-        );
-        assert_eq!(answer, Some(()));
-        let messages = CAPTURE.0.lock().unwrap();
-        let line = messages
-            .iter()
-            .find(|message| message.starts_with("wasm mod test: oversized-log-line "))
-            .expect("the line is still logged");
-        assert!(line.len() < 5000, "{} bytes", line.len());
-        assert!(line.ends_with("(truncated)"));
     })
 }
 
@@ -847,9 +766,40 @@ fn layout_mismatch_is_a_mods_page_refusal() {
         .err()
         .unwrap();
         assert!(matches!(refusal, Refusal::Layout { .. }));
-        assert!(refusal.to_string().contains("rebuild it"), "{refusal}");
+        assert_eq!(
+            refusal.to_string(),
+            "built for another version of the mod API (including the prepared can_equip ABI)"
+        );
     })
 }
+#[test]
+fn point_record_layout_mismatch_is_refused() {
+    crate::test_stack::on_guest_stack(|| {
+        let bytes = wat::parse_str(format!(
+            r#"(module (@custom "dylink.0" "\01\04\00\00\00\00")
+        (func (export "horizon_layout") (result i64) i64.const {})
+        (func (export "horizon_layout_ext") (result i64) i64.const {})
+        (func (export "horizon_in") (param i32) (result i32) i32.const 0)
+        (func (export "horizon_hook") (param i32) (result i64) i64.const 0))"#,
+            *mod_api::wire::LAYOUT,
+            mod_points::POINT_LAYOUT ^ 1
+        ))
+        .unwrap();
+        let refusal = WasmMod::instantiate(
+            &engine().unwrap(),
+            DEFAULT_GROUP_MEMORY_MIB,
+            &[Member {
+                name: "points",
+                module: &bytes,
+            }],
+            None,
+        )
+        .err()
+        .unwrap();
+        assert!(matches!(refusal, Refusal::PointLayout { .. }));
+    })
+}
+
 #[test]
 fn callback_borrows_only_the_lent_context_and_restores_depth() {
     crate::test_stack::on_guest_stack(|| {
@@ -1058,6 +1008,9 @@ fn nested_load_calls_do_not_extend_the_outer_deadline() {
         let entered = Cell::new(false);
         let mut random = Random(|| {
             entered.set(true);
+            // The outer hook spends its budget: its thread works past it, in CPU time where the
+            // system keeps one, and the epoch clock goes past its deadline.
+            work_past(Duration::from_millis(150));
             for _ in 0..1000 {
                 epoch.increment_epoch();
             }
@@ -1079,6 +1032,47 @@ fn nested_load_calls_do_not_extend_the_outer_deadline() {
         let _ = module.call(CallClass::Hook, frame, 0, None, |_| {}, |r| r.take::<i64>());
         assert!(entered.get());
         assert!(module.is_stopped());
+    })
+}
+
+/// Keeps this thread busy until it has spent `budget` of CPU time, or of wall time on a system
+/// without a CPU clock per thread.
+fn work_past(budget: Duration) {
+    let cpu = thread_cpu();
+    let wall = Instant::now();
+    while match (cpu, thread_cpu()) {
+        (Some(started), Some(now)) => now.saturating_sub(started) < budget,
+        _ => wall.elapsed() < budget,
+    } {
+        std::hint::spin_loop();
+    }
+}
+
+#[test]
+fn a_hook_whose_thread_was_off_the_cpu_past_its_deadline_goes_on() {
+    if thread_cpu().is_none() {
+        return;
+    }
+    crate::test_stack::on_guest_stack(|| {
+        let id = crate::boundary::import_id("StructureRandom", "next_long").unwrap();
+        // After the import, a loop header checks the epoch deadline again.
+        let module = module(&format!(
+            "i32.const {id} i32.const 0 i32.const 0 i32.const 2048 i32.const 8 call $host drop loop end i64.const 8796093022216"
+        ));
+        let epoch = module.running.group.lock().unwrap().store.engine().clone();
+        // The epoch clock goes far past the hook's deadline while its thread does no work, as when
+        // a phone takes the game's thread off the CPU.
+        let mut random = Random(|| {
+            for _ in 0..1000 {
+                epoch.increment_epoch();
+            }
+            7
+        });
+        let mut frame = Frame::default();
+        frame.set_structure_random_mut(&mut random);
+        let answer = module.call(CallClass::Hook, frame, 0, None, |_| {}, |r| r.take::<i64>());
+        assert!(!module.is_stopped());
+        assert!(answer.is_some());
     })
 }
 
@@ -1249,10 +1243,10 @@ fn native_panic_stops_group_before_held_resources_drop() {
         let mut random = Random(|| panic!("native callback"));
         let mut frame = Frame::default();
         frame.set_structure_random_mut(&mut random);
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            module.call(CallClass::Hook, frame, 0, None, |_| {}, |r| r.take::<i64>())
-        }));
-        assert!(result.is_err());
+        // The panic stays in the call: the group stops as on a trap, and the call answers nothing.
+        let result = module.call(CallClass::Hook, frame, 0, None, |_| {}, |r| r.take::<i64>());
+        assert_eq!(result, None);
+        assert!(module.is_stopped());
         assert!(dropped.load(Ordering::Relaxed));
         assert_eq!(call(&module), None);
         let group = module
@@ -1385,17 +1379,16 @@ fn released_dispatch_receiver_cannot_reenter_guest_while_unwinding() {
         let mut host = mod_api::testing::FakeHost::new();
         let mut frame = Frame::default();
         frame.set_server_host_mut(&mut host);
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            module.call(
-                CallClass::Hook,
-                frame,
-                0,
-                None,
-                |w| w.put_owned(piece),
-                |r| r.take::<()>(),
-            )
-        }));
-        assert!(result.is_err());
+        // The panic stays in the call (the group stops); the receiver's drop is still refused.
+        let result = module.call(
+            CallClass::Hook,
+            frame,
+            0,
+            None,
+            |w| w.put_owned(piece),
+            |r| r.take::<()>(),
+        );
+        assert_eq!(result, None);
         assert!(refused.load(Ordering::Relaxed));
         assert!(module.is_stopped());
     })
@@ -1624,8 +1617,7 @@ fn nested_busy_refusal_survives() {
         *module.running.holder.lock().unwrap() = Some(Holder {
             module: "holder_mod".into(),
             export: 7,
-            name: "test::holder".into(),
-            thread: THREAD_NAME.with(Arc::clone),
+            thread: std::thread::current(),
             since: Instant::now() - Duration::from_secs(3),
         });
         assert_eq!(call(&module), None);
@@ -2245,6 +2237,33 @@ fn a_lowered_limit_refuses_growth_inside_the_guest() {
 }
 
 #[test]
+fn old_unprepared_can_equip_fingerprint_is_refused_at_load() {
+    crate::test_stack::on_guest_stack(|| {
+        let old = mod_api::wire_core_layout();
+        assert_ne!(old, *mod_api::wire::LAYOUT);
+        let bytes = guest(old, "unreachable");
+        let refusal = WasmMod::instantiate(
+            &engine().unwrap(),
+            DEFAULT_GROUP_MEMORY_MIB,
+            &[Member {
+                name: "old_can_equip",
+                module: &bytes,
+            }],
+            None,
+        )
+        .err()
+        .unwrap();
+        assert!(
+            refusal
+                .to_string()
+                .contains("prepared can_equip ABI layout mismatch"),
+            "{refusal}"
+        );
+        assert!(refusal.to_string().contains("old unprepared layout"));
+    });
+}
+
+#[test]
 fn refused_prepared_release_stops_group_before_another_stack_can_be_prepared() {
     crate::test_stack::on_guest_stack(|| {
         let refusal = (1024u64 << 32) | u64::from(u32::MAX);
@@ -2410,127 +2429,4 @@ fn shared_memory_and_atomics_are_refused_and_an_ordinary_member_links() {
         )
         .is_none()
     );
-}
-
-#[test]
-fn epoch_ticker_parks_while_idle_and_interrupts_active_guest_calls() {
-    crate::test_stack::on_guest_stack(|| {
-        let ticker = Arc::new(EpochTicker::new());
-        let engine = Engine::new(&engine_config()).unwrap();
-        {
-            let mut state = ticker.state.lock().unwrap();
-            state.engines.push(engine.weak());
-            state.started = true;
-        }
-        let thread = std::thread::spawn({
-            let ticker = Arc::clone(&ticker);
-            move || ticker.run()
-        });
-
-        // No active guest call: the ticker stays parked and records zero ticks.
-        std::thread::sleep(Duration::from_millis(25));
-        assert_eq!(ticker.ticks(), 0, "epoch ticker must not tick while idle");
-
-        // An active guest call wakes the ticker and interrupts a runaway loop.
-        let bytes = wat::parse_str(r#"(module (func (export "spin") (loop br 0)))"#).unwrap();
-        let module = wasmtime::Module::new(&engine, &bytes).unwrap();
-        let mut store = Store::new(&engine, ());
-        store.set_epoch_deadline(10);
-        let instance = wasmtime::Instance::new(&mut store, &module, &[]).unwrap();
-        let spin = instance
-            .get_typed_func::<(), ()>(&mut store, "spin")
-            .unwrap();
-
-        let guard = ticker.enter();
-        let started = Instant::now();
-        let err = spin.call(&mut store, ()).unwrap_err();
-        drop(guard);
-
-        assert_eq!(
-            err.downcast_ref::<wasmtime::Trap>(),
-            Some(&wasmtime::Trap::Interrupt),
-            "expected epoch interrupt trap, got {err:#}"
-        );
-        assert!(started.elapsed() < Duration::from_secs(2));
-        let ticks_after_call = ticker.ticks();
-        assert!(
-            ticks_after_call >= 10,
-            "expected >= 10 ticks, got {ticks_after_call}"
-        );
-
-        // Once the guard drops, the ticker parks again and stops ticking.
-        std::thread::sleep(Duration::from_millis(25));
-        assert_eq!(
-            ticker.ticks(),
-            ticks_after_call,
-            "epoch ticker must stop ticking once idle again"
-        );
-
-        ticker.stop();
-        thread.join().unwrap();
-    });
-}
-
-#[test]
-#[ignore = "daily"]
-fn looping_constructor_of_an_import_less_group_hits_the_load_deadline() {
-    crate::test_stack::on_guest_stack(|| {
-        let engine = engine().unwrap();
-        let bytes = wat::parse_str(
-            r#"(module (@custom "dylink.0" "\01\04\00\00\00\00")
-            (func (export "__wasm_call_ctors") (loop br 0)))"#,
-        )
-        .unwrap();
-        let refusal = WasmMod::instantiate(
-            &engine,
-            DEFAULT_GROUP_MEMORY_MIB,
-            &[Member {
-                name: "spin",
-                module: &bytes,
-            }],
-            None,
-        )
-        .err()
-        .expect("a constructor that never returns must be interrupted");
-        assert!(
-            format!("{refusal:?}").contains("__wasm_call_ctors"),
-            "{refusal:?}"
-        );
-    })
-}
-
-fn host_log_payload(level: Option<u8>, text: &str) -> Vec<u8> {
-    let mut writer = Writer::new();
-    if let Some(level) = level {
-        writer.put(&level);
-    }
-    writer.put_str(text);
-    writer.into_bytes()
-}
-
-#[test]
-fn host_log_line_keeps_the_level_it_carries_and_falls_back_for_a_bare_string() {
-    assert_eq!(
-        super::host_log_line(&host_log_payload(Some(3u8), "a levelled line"), false).unwrap(),
-        (log::Level::Info, "a levelled line".to_owned())
-    );
-    assert_eq!(
-        super::host_log_line(&host_log_payload(Some(2u8), "a warning"), false).unwrap(),
-        (log::Level::Warn, "a warning".to_owned())
-    );
-    assert_eq!(
-        super::host_log_line(&host_log_payload(None, "a legacy bare line"), false).unwrap(),
-        (log::Level::Error, "a legacy bare line".to_owned())
-    );
-}
-
-#[test]
-fn host_log_line_keeps_a_truncated_head_and_refuses_trailing_bytes() {
-    let payload = host_log_payload(Some(3u8), "a head that runs past the copy");
-    let truncated = super::host_log_line(&payload, true).unwrap();
-    assert_eq!(truncated.0, log::Level::Error);
-    assert!(truncated.1.ends_with("(truncated)"));
-    let mut trailing = host_log_payload(Some(3u8), "a line");
-    trailing.push(7);
-    assert!(super::host_log_line(&trailing, false).is_err());
 }

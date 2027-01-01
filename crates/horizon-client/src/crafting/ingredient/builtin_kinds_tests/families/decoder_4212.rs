@@ -32,7 +32,7 @@ fn attack_range_persistent_codec_matches_recipes_without_candidate_allocations()
     std::fs::create_dir_all(root.path().join("data/minecraft/recipe")).unwrap();
     let load = load();
     let context = load.loop_context(LoopSide::Server, []);
-    let mut items = crate::crafting::tests::registry(&["stone", "diamond", "stick", "dirt"]);
+    let mut items = Items::empty();
     // Synthetic test prototypes, not vanilla defaults: stone inherits an empty
     // range record and damage; dirt inherits a distinct six-field range.
     items.component_defaults = Arc::new(std::collections::HashMap::from([
@@ -213,16 +213,15 @@ fn attack_range_persistent_codec_matches_recipes_without_candidate_allocations()
                     vec![serde_json::to_vec(&file(json!({}), false, "minecraft:stick")).unwrap()],
                 ),
             ];
-            let error = Recipes::load(root.path(), &items, &PackOverlay::new(&files), &load)
-                .err()
-                .unwrap()
-                .to_string();
+            let omitted =
+                Recipes::load(root.path(), &items, &PackOverlay::new(&files), &load).unwrap();
+            assert_eq!(omitted.crafting.len(), 1, "{name}: {invalid}");
             assert!(
-                error.contains("attack_range/recipe/recipe.json")
-                    && error.contains("minecraft:attack_range")
-                    && !error.contains("sibling"),
-                "{name}: {invalid}: {error}"
+                omitted
+                    .craft(&context, &[Some(ItemStack::new("minecraft:stick", 1))], 1)
+                    .is_some()
             );
+            assert!(omitted.recipe("attack_range:recipe").is_none());
         }
     }
     for invalid in [json!(1), json!("fixture:provider"), json!([]), Value::Null] {

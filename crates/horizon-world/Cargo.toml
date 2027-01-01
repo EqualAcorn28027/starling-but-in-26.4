@@ -18,6 +18,10 @@ horizon-core = { path = "../horizon-core" }
 horizon-mod-api-macros = { path = "../horizon-mod-api-macros" }
 horizon-assets = { path = "../horizon-assets" }
 horizon-threads = { path = "../horizon-threads" }
+# starling's engine-points scanner requires every crate with mod points to depend on
+# horizon-engine-slots directly (26.4's upstream scanner does not; the crate's points are
+# macro-expanded instead).
+horizon-engine-slots = { path = "../horizon-engine-slots" }
 flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs", "runtime_detection"] }
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 xxhash-rust = { version = "0.8.19", features = ["xxh32"] }

@@ -1,5 +1,5 @@
 //! Exercise the generated proxies and service against the real guest dispatcher, without wasm.
-// Generated fixtures exercise every shape; TODO(arismoko/horizon#2273): make the generator emit clippy-clean code.
+// Generated fixtures exercise every shape; TODO(#2273): make the generator emit clippy-clean code.
 #![allow(clippy::all, unused_comparisons, unreachable_patterns, dead_code)]
 #![allow(dead_code, unused_variables, unused_mut, unsafe_op_in_unsafe_fn)]
 use mod_api::wire::{Id, Reader, WireError, Writer, guest};
@@ -12,27 +12,6 @@ include!(concat!(env!("OUT_DIR"), "/wire_loopback_hooks.rs"));
 mod boundary {
     include!(concat!(env!("OUT_DIR"), "/wire_host_generated.rs"));
 }
-// `boundary::serve` grows a frame with every hook, and debug builds overflow libtest's default 2 MiB thread stack.
-// Raise it before main, while the process is still single-threaded, so every test thread reads it (the same
-// constructor pattern as horizon-threads' test_game_dir).
-extern "C" fn raise_test_thread_stack() {
-    if std::env::var_os("RUST_MIN_STACK").is_none() {
-        // SAFETY: runs before main, so no other thread reads the environment.
-        unsafe { std::env::set_var("RUST_MIN_STACK", (16usize << 20).to_string()) };
-    }
-}
-#[cfg(all(unix, not(target_vendor = "apple")))]
-#[used]
-#[unsafe(link_section = ".init_array")]
-static RAISE_TEST_THREAD_STACK: extern "C" fn() = raise_test_thread_stack;
-#[cfg(target_vendor = "apple")]
-#[used]
-#[unsafe(link_section = "__DATA,__mod_init_func")]
-static RAISE_TEST_THREAD_STACK: extern "C" fn() = raise_test_thread_stack;
-#[cfg(target_os = "windows")]
-#[used]
-#[unsafe(link_section = ".CRT$XCU")]
-static RAISE_TEST_THREAD_STACK: extern "C" fn() = raise_test_thread_stack;
 /// The generated proxies' refusal reason; the loopback refuses only on its own encode errors.
 fn wasm_call_refusal() -> String {
     "loopback refused".into()
@@ -114,17 +93,6 @@ impl Drop for TransportScope {
     }
 }
 impl WasmMod {
-    // The synchronous loopback has no competing guest-store owner.
-    fn call_payload<R>(
-        &self,
-        frame: boundary::Frame,
-        id: u32,
-        handler: Option<Id>,
-        encode: impl FnOnce(&mut Writer),
-        decode: impl FnOnce(&mut Reader<'_>) -> Result<R, WireError>,
-    ) -> Result<Option<R>, mod_api::PayloadBusy> {
-        Ok(self.call(CallClass::Callback, frame, id, handler, encode, decode))
-    }
     fn same_group(&self, other: &Self) -> bool {
         self.group == other.group
     }
@@ -140,8 +108,6 @@ impl WasmMod {
         encode: impl FnOnce(&mut Writer),
         decode: impl FnOnce(&mut Reader<'_>) -> Result<R, WireError>,
     ) -> Option<R> {
-        static INSTALL_HOOKS: std::sync::Once = std::sync::Once::new();
-        INSTALL_HOOKS.call_once(|| guest::set_test_hooks(&Mod));
         // Each mock Cx models a fresh store; real stores own their guest string table.
         guest::reset_static_strings();
         let mut cx = Box::new(boundary::Cx::default());
@@ -228,6 +194,10 @@ impl LoopContext for Context {
     fn mod_recipe_property_contains(&self, _: &str, _: mod_api::ItemKey) -> bool {
         false
     }
+}
+#[unsafe(no_mangle)]
+fn __horizon_mod_hooks() -> Box<dyn Hooks> {
+    Box::new(Mod)
 }
 #[derive(Debug)]
 struct Piece;
@@ -756,13 +726,7 @@ fn wire_loopback_checked_append_is_atomic_and_bit_exact() {
     mod_api::testing::with_mods(Arc::from(mods), || {
         for attack in [0, 1, 2, 3] {
             APPEND_ATTACK.set(attack);
-            // The earlier changes a guest must hand back untouched, one of each shape.
-            let mut changes = vec![
-                EffectTickChange::Heal(f32::from_bits(0x7fc01234)),
-                EffectTickChange::StopNavigation,
-                EffectTickChange::SetTarget(Some(holder)),
-            ];
-            let prefix = changes[1..].to_vec();
+            let mut changes = vec![EffectTickChange::Heal(f32::from_bits(0x7fc01234))];
             let mut keep = true;
             mod_api::dispatch_apply_effect_tick(
                 &World,
@@ -780,20 +744,15 @@ fn wire_loopback_checked_append_is_atomic_and_bit_exact() {
                 },
             );
             assert!(matches!(changes[0], EffectTickChange::Heal(v) if v.to_bits() == 0x7fc01234));
-            assert_eq!(changes[1..3], prefix);
             if attack == 0 {
                 assert!(!keep);
                 assert_eq!(
-                    &changes[3..],
+                    &changes[1..],
                     &[
                         EffectTickChange::Heal(2.5),
                         EffectTickChange::Hurt("minecraft:wither".into(), 3.),
                         EffectTickChange::Eat(2, 0.25),
-                        EffectTickChange::AddExhaustion(0.5),
-                        EffectTickChange::SetDeltaMovement([0.0, -0.5, 0.25]),
-                        EffectTickChange::StopNavigation,
-                        EffectTickChange::SetTarget(None),
-                        EffectTickChange::SetTarget(Some(holder)),
+                        EffectTickChange::AddExhaustion(0.5)
                     ]
                 );
             } else {
@@ -801,7 +760,7 @@ fn wire_loopback_checked_append_is_atomic_and_bit_exact() {
                     keep,
                     "refused prefix must also refuse the public keep writeback"
                 );
-                assert_eq!(changes.len(), 3);
+                assert_eq!(changes.len(), 1);
             }
         }
         APPEND_ATTACK.set(0);
@@ -1427,12 +1386,6 @@ fn wire_loopback_provider_queries_return_owned_options_and_atomic_cursor_writeba
     mod_api::__private::initialize().unwrap();
     let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
     use mod_api::*;
-    struct NoopBlockProvider;
-    impl<T: ?Sized> BlockCapabilityProvider<T> for NoopBlockProvider {
-        fn provide(&self, _: &mut dyn ServerHost, _: BlockSide) -> Option<Box<T>> {
-            None
-        }
-    }
     struct Table;
     impl CapabilityProviders for Table {}
     impl BlocksCapabilityProviders for Table {
@@ -1448,7 +1401,9 @@ fn wire_loopback_provider_queries_return_owned_options_and_atomic_cursor_writeba
                 (Some(_), None) => {
                     *index += 1;
                     Some((
-                        BlockProviderOf::EnergyHandler(Arc::new(NoopBlockProvider)),
+                        BlockProviderOf::EnergyHandler(Arc::new(
+                            |_: &mut dyn ServerHost, _: BlockSide| None::<Box<dyn EnergyHandler>>,
+                        )),
                         "test:block",
                         true,
                     ))
@@ -1456,7 +1411,11 @@ fn wire_loopback_provider_queries_return_owned_options_and_atomic_cursor_writeba
                 (None, Some(_)) => {
                     *index += 4;
                     Some((
-                        BlockProviderOf::ResourceHandlerItemResource(Arc::new(NoopBlockProvider)),
+                        BlockProviderOf::ResourceHandlerItemResource(Arc::new(
+                            |_: &mut dyn ServerHost, _: BlockSide| {
+                                None::<Box<dyn ResourceHandler<ItemResource>>>
+                            },
+                        )),
                         "test:plain_block",
                         false,
                     ))
@@ -1524,9 +1483,6 @@ fn wire_loopback_provider_queries_return_owned_options_and_atomic_cursor_writeba
     impl DefaultCapabilitiesCapabilityProviders for Table {
         fn block_container(&self, _: &str) -> Option<ModContainer> {
             None
-        }
-        fn block_container_keeps_contents(&self, _: &str) -> bool {
-            false
         }
         fn block_fluids(&self, _: &str) -> Option<ModFluidTanks> {
             None
@@ -2255,61 +2211,6 @@ fn world_phase_messages_round_trip_returns_filter_decision() {
         Reader::decode::<Option<bool>>(out.bytes()).unwrap(),
         Some(false)
     );
-}
-
-#[test]
-fn world_phase_profiles_round_trip_a_resolved_profile() {
-    mod_api::__private::initialize().unwrap();
-    struct World;
-    impl mod_api::Host for World {}
-    mod_api::impl_host_areas!(World);
-    impl mod_api::ServerHost for World {}
-    mod_api::impl_server_host_areas!(World, except(services));
-    impl mod_api::prelude::ServicesServerHost for World {
-        fn profiles(&mut self) -> &mut dyn mod_api::Profiles {
-            self
-        }
-    }
-    impl mod_api::Profiles for World {
-        fn resolve_name(&mut self, name: &str) -> mod_api::ProfileResolution {
-            assert_eq!(name, "Notch");
-            mod_api::ProfileResolution::Done(Some(mod_api::GameProfile::new(
-                0x069a_79f4_44e9_4726_a5be_fca9_0e38_aaf5,
-                "Notch".into(),
-                vec![mod_api::ProfileProperty::new(
-                    "textures".into(),
-                    "value".into(),
-                    Some("signature".into()),
-                )],
-            )))
-        }
-    }
-    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
-    let mut world = World;
-    let mut frame = boundary::Frame::default();
-    frame.set_server_host_mut(&mut world);
-    let mut cx = boundary::Cx::default();
-    cx.frames.push(frame);
-    let id = boundary::import_id("Profiles", "resolve_name").unwrap();
-    let mut input = Writer::new();
-    input.put("Notch");
-    let mut out = Writer::new();
-    unsafe { boundary::serve(id, &mut cx, input.bytes(), &mut out) }.unwrap();
-    match Reader::decode::<mod_api::ProfileResolution>(out.bytes()).unwrap() {
-        mod_api::ProfileResolution::Done(Some(profile)) => {
-            assert_eq!(profile.uuid, 0x069a_79f4_44e9_4726_a5be_fca9_0e38_aaf5);
-            assert_eq!(profile.name, "Notch");
-            assert_eq!(
-                profile.properties,
-                [mod_api::ProfileProperty::new(
-                    "textures".into(),
-                    "value".into(),
-                    Some("signature".into())
-                )]
-            );
-        }
-        other => panic!("expected a resolved profile, got {other:?}"),
-    }
 }
 
 #[test]

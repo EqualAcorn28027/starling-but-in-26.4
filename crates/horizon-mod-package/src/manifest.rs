@@ -2,14 +2,14 @@
 //!
 //! Raw injection schema adapted from horizon-mixins (Copyright (c) 2026 levzzz),
 //! MIT licensed; see `HORIZON_MIXINS_LICENSE` and `THIRD_PARTY_NOTICES.md`.
-mod deps;
+pub mod inject;
 mod jar;
 pub mod loops;
 pub mod mixin;
 mod wasm;
 pub use jar::{
     JarConflict, JarInputsError, JarRef, JarRequirement, MissingJar, collect_jar_requirements,
-    jar_requirements_for, missing_jars,
+    missing_jars,
 };
 pub use wasm::{MAX_WASM, Wasm, WasmError, sha512_of};
 
@@ -41,12 +41,6 @@ pub const MAX_WASM_MEMORY_MIB: u32 = 4096;
 /// The largest manifest this build reads.
 /// Maximum manifest bytes accepted by package readers and developer tools.
 pub const MAX_MANIFEST: u64 = 32 << 20;
-
-/// The most source files (`Cargo.toml`, `Cargo.lock`, `build.rs`, `src/**`, the root notices) a
-/// package selects. Kept independent from content-file limits.
-pub const MAX_SOURCE_FILES: usize = 65_536;
-/// The most bytes those source files take, unpacked.
-pub const MAX_SOURCE_BYTES: u64 = 64 << 20;
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -115,41 +109,22 @@ pub struct Manifest {
     /// Game internals used by this mod, fingerprinted against its pinned build.
     #[serde(default)]
     pub internals: Vec<Internal>,
+    #[serde(default, deserialize_with = "inject::rows")]
+    pub inject: Vec<inject::Inject>,
+    /// Files the `.hmod` leaves out and the game fetches on the player's device (Starling): a
+    /// ported Java mod's assets, which its authors keep (All Rights Reserved), from the very
+    /// file on Modrinth the player could download themselves ([`crate::fetch`]).
+    #[serde(default)]
+    pub assets: Option<Assets>,
     /// Free-form values other mods read through `PackageInfo::property`.
     #[serde(default)]
     pub properties: std::collections::BTreeMap<String, Property>,
-    /// The Java mod a port was made from, so its licence travels with the port
-    /// (docs/modpacks.md, Licences). Recorded only: nothing checks it yet.
-    #[serde(default)]
-    pub ported_from: Option<PortedFrom>,
-    #[serde(default)]
-    pub builtin: bool,
-    #[serde(default = "default_true")]
-    pub default_enabled: bool,
-    #[serde(default)]
-    pub legacy_enabled_from: Vec<LegacyEnabledFrom>,
 }
 
-mod legacy;
-pub use legacy::LegacyEnabledFrom;
-use legacy::{default_true, validate_builtin_fields};
-
-/// `ported_from = { id, version, license, url }`: the original mod as its own metadata names it.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct PortedFrom {
-    /// The original's mod id (`fabric.mod.json` `id`, `mods.toml` `modId`).
-    pub id: String,
-    pub version: String,
-    /// An SPDX id or the original's own licence string.
-    pub license: String,
-    /// The original's page, such as its Modrinth or CurseForge project.
-    pub url: String,
-}
-
-/// Why a manifest that declares `[[inject]]` is refused.
-pub const INJECT_REMOVED: &str = "[[inject]] was removed (#19576): listen through a typed hook in mod_api, \
-     or change the function with [[native.mixin]]; remove the [[inject]] tables";
+/// The most `[properties]` keys a manifest may declare.
+pub const MAX_PROPERTIES: usize = 64;
+/// The most `[properties]` bytes: keys and strings by length, 8 per number, 1 per boolean.
+pub const MAX_PROPERTY_BYTES: usize = 8 << 10;
 
 /// One `[properties]` value: a table or array is refused.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -161,7 +136,37 @@ pub enum Property {
     String(String),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+/// A manifest's `[assets]`.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Assets {
+    pub fetch: Fetch,
+}
+
+/// `[assets.fetch]`: one file on Modrinth, found and checked by its SHA-512, and the folders of
+/// it the game takes.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Fetch {
+    /// The Modrinth project (its slug), shown to the player.
+    pub modrinth: String,
+    /// The version the file is of, shown.
+    pub version: String,
+    /// The file's name, shown.
+    pub file: String,
+    /// Its size in bytes: shown before the download, and the most it may be.
+    pub size: u64,
+    /// Its SHA-512 in lowercase hex: Modrinth finds the file by it, and the download must match.
+    pub sha512: String,
+    /// What the game takes from it: folders `assets/<namespace>/` of the mod's own namespaces.
+    pub take: Vec<String>,
+}
+
+/// The biggest file `[assets.fetch]` may name.
+const MAX_FETCH: u64 = 256 << 20;
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(untagged)]
 pub enum Dependency {
     Version(semver::VersionReq),
     Detailed(DependencyDetails),
@@ -173,16 +178,10 @@ pub struct DependencyDetails {
     pub version: semver::VersionReq,
     #[serde(default)]
     pub optional: bool,
-    /// Additional Cargo features requested from a native library dependency.
-    #[serde(default)]
-    pub features: Vec<String>,
-    /// Cargo enables the library's default features unless explicitly disabled.
-    #[serde(default, rename = "default-features")]
-    pub default_features: Option<bool>,
     /// The installation on which this dependency declaration applies.
     #[serde(default = "both_sides")]
     pub side: Side,
-    /// A mod-provided explanation.
+    /// A mod-provided explanation, at most 512 bytes.
     #[serde(default)]
     pub reason: Option<String>,
     /// An HTTPS link with more information.
@@ -193,9 +192,27 @@ pub struct DependencyDetails {
     pub order: mod_vocab::DependencyOrder,
 }
 
+impl Dependency {
+    /// The dependency's typed declaration, with bare-version defaults filled in.
+    pub fn details(&self) -> DependencyDetails {
+        match self {
+            Self::Version(version) => DependencyDetails {
+                version: version.clone(),
+                optional: false,
+                side: Side::Both,
+                reason: None,
+                url: None,
+                order: mod_vocab::DependencyOrder::After,
+            },
+            Self::Detailed(details) => details.clone(),
+        }
+    }
+}
+
 /// An `[incompatible]` or `[discouraged]` entry: the versions of the other mod it matches
 /// (`"<2"`), or a table that also gives the player a reason and a link.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(untagged)]
 pub enum Rule {
     Version(semver::VersionReq),
     Detailed(RuleDetails),
@@ -207,7 +224,7 @@ pub struct RuleDetails {
     /// Every version when left out.
     #[serde(default = "any_version")]
     pub version: semver::VersionReq,
-    /// Why, shown when the rule fails.
+    /// Why, shown when the rule fails: at most 512 bytes.
     #[serde(default)]
     pub reason: Option<String>,
     /// Where to read more, shown with the reason: an `https://` link.
@@ -224,6 +241,21 @@ fn both_sides() -> Side {
 
 fn any_version() -> semver::VersionReq {
     semver::VersionReq::STAR
+}
+
+impl Rule {
+    /// The versions, reason, link and side, the bare form's as defaults.
+    pub fn details(&self) -> RuleDetails {
+        match self {
+            Self::Version(version) => RuleDetails {
+                version: version.clone(),
+                reason: None,
+                url: None,
+                side: Side::Both,
+            },
+            Self::Detailed(details) => details.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -246,31 +278,6 @@ pub struct Native {
     /// Slots of published game loops, native only (`mod_api::loops`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub r#loop: Vec<loops::Loop>,
-    /// Lets the mod ask the player to open an existing save from the title screen (`request_world`); the
-    /// question names the mod. Off unless declared. Only this mod's own declaration grants it: a request whose
-    /// caller is unidentified is refused with `NotPermitted`, whatever other mods declare.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub world_control: bool,
-    /// Whether the mod may regenerate the vanilla levels with `RuntimeLevels::reset_vanilla`; default off.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub level_reset: bool,
-    /// Whether the mod may save and close a vanilla or startup level with `RuntimeLevels::unload_world`; default off.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub level_unload: bool,
-    /// Whether the mod may start HTTP GETs with `http_get`; default off. On a server it is only half of the
-    /// permission: the server admin's `[mod_http.<mod id>] hosts` in `server.toml` must also name each host, and
-    /// by default none does. On a client it reaches public hosts only.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub http: bool,
-    /// Whether the mod may open WebSockets with `websocket_open` on a client; default off. Only public hosts are
-    /// reached.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub websocket: bool,
-    /// Lets the mod use microphone capture (`microphone_permission`, `open_microphone_capture`);
-    /// default off. Declaring it grants nothing by itself: the runtime permission state still
-    /// decides, and capture refuses until a platform backend lands.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub microphone: bool,
 }
 
 /// One declared game internal, as listed in the pinned game's `internals.json`.
@@ -306,28 +313,74 @@ pub struct Module {
 
 pub use mod_vocab::Side;
 
-/// What a content mod adds; the player sees it before turning the mod on.
+/// What a mod may do; the player sees it before turning the mod on. A content mod's is
+/// `registries`; the others are the wasm mods' of the registry's index (Starling 0.8.0 read them,
+/// and the index still lists such mods), and one this game does not know yet is `Unknown`, so a
+/// newer index still reads.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "kebab-case")]
 pub enum Capability {
+    GameRead,
+    Chat,
+    Hud,
+    Storage,
+    /// Runs vanilla commands as the player, with the player's permissions.
+    Command,
     /// New blocks, items and mob effects from the mod's `data/` (API 0.2).
     Registries,
+    Ui,
+    Render,
+    Input,
+    Players,
+    World,
+    Recipes,
+    /// A capability a newer game added.
+    #[serde(other)]
+    Unknown,
 }
 impl Capability {
     /// What the player reads before turning the mod on: "May <this>".
     pub fn describe(self) -> &'static str {
         match self {
+            Capability::GameRead => "see your position, health and the time",
+            Capability::Chat => "show you chat messages",
+            Capability::Hud => "draw text on your screen",
+            Capability::Storage => "save its own settings to disk",
+            Capability::Command => "run commands as you, with your permissions",
             Capability::Registries => {
                 "add blocks, items, mob effects and entity types to your worlds"
             }
+            Capability::Ui => "show its own screens and a settings page",
+            Capability::Render => "draw on your screen, shake and zoom the camera",
+            Capability::Input => {
+                "see the keys you hold and your clicks, take over the use button on its own items and the mouse wheel, and add keys"
+            }
+            Capability::Players => "see who is on the server and message them",
+            Capability::World => "read and change the world's blocks",
+            Capability::Recipes => {
+                "read the game's recipes and items and which recipes you know, place recipes in your crafting grid and, in creative mode, give you items"
+            }
+            Capability::Unknown => "do something this version of the game does not know",
         }
     }
 }
 impl fmt::Display for Capability {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Capability::Registries => f.write_str("registries"),
-        }
+        f.write_str(match self {
+            Capability::GameRead => "game-read",
+            Capability::Chat => "chat",
+            Capability::Hud => "hud",
+            Capability::Storage => "storage",
+            Capability::Command => "command",
+            Capability::Registries => "registries",
+            Capability::Ui => "ui",
+            Capability::Render => "render",
+            Capability::Input => "input",
+            Capability::Players => "players",
+            Capability::World => "world",
+            Capability::Recipes => "recipes",
+            Capability::Unknown => "unknown",
+        })
     }
 }
 
@@ -378,50 +431,8 @@ impl Internal {
     }
 }
 
-/// Reads a manifest stream up to [`MAX_MANIFEST`] bytes, checking byte length before UTF-8.
-fn read_manifest_text(reader: impl Read) -> Result<String, String> {
-    let mut bytes = Vec::new();
-    reader
-        .take(MAX_MANIFEST + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("{MANIFEST}: {e}"))?;
-    if bytes.len() as u64 > MAX_MANIFEST {
-        return Err(format!("{MANIFEST}: over {} MiB", MAX_MANIFEST >> 20));
-    }
-    String::from_utf8(bytes).map_err(|e| format!("{MANIFEST}: {e}"))
-}
-
 impl Manifest {
-    /// Reads and parses `horizon-mod.toml` from `path` under the [`MAX_MANIFEST`] boundary.
-    pub fn read_file(path: &Path) -> Result<Self, String> {
-        let file = std::fs::File::open(path).map_err(|e| format!("{MANIFEST}: {e}"))?;
-        let text = read_manifest_text(file)?;
-        Self::parse(&text)
-    }
-
-    /// Why this mod is tied to one exact build (a non-fingerprintable `[native.*]` table such as
-    /// `bridge`, `module`, or `state`); `None` for an API-only mod or one whose declared game code
-    /// (`[[native.mixin]]`, `[[native.loop]]`, `[[internals]]`) is judged by its fingerprints.
-    pub fn exact_build_reason(&self) -> Option<String> {
-        let native = self.native.as_ref()?;
-        let table = if !native.bridge.is_empty() {
-            "bridge"
-        } else if !native.module.is_empty() {
-            "module"
-        } else if !native.state.is_empty() {
-            "state"
-        } else {
-            return None;
-        };
-        Some(format!("it has a [native.{table}] table"))
-    }
-
     pub fn parse(text: &str) -> Result<Self, String> {
-        Self::parse_with(text, Rules::Current)
-    }
-
-    /// [`Self::parse`] under `under`.
-    pub fn parse_with(text: &str, under: Rules) -> Result<Self, String> {
         let both = || {
             format!(
                 "{MANIFEST}: a mod is [native] or [wasm], not both; only [native] tables \
@@ -453,9 +464,20 @@ impl Manifest {
         };
         let m: Manifest = toml::from_str(text).map_err(|e| {
             // Serde knows the rejected field; this owning boundary supplies its provenance.
-            // `inject` is an unknown field now; a manifest that has it is told why.
-            if toml::from_str::<toml::Table>(text).is_ok_and(|table| table.contains_key("inject")) {
-                return format!("{MANIFEST}: {INJECT_REMOVED}");
+            if let Ok(table) = toml::from_str::<toml::Table>(text)
+                && let Some(rows) = table.get("inject").and_then(toml::Value::as_array)
+            {
+                for row in rows {
+                    if let Some(Err(error)) = row.as_table().cloned().map(inject::row) {
+                        let field = |key| row.get(key).and_then(toml::Value::as_str).unwrap_or("?");
+                        let id = table.get("id").and_then(toml::Value::as_str).unwrap_or("?");
+                        return format!(
+                            "{MANIFEST}: {id}:{}: {}: {error}",
+                            field("id"),
+                            field("at")
+                        );
+                    }
+                }
             }
             let native_alone = toml::from_str::<toml::Table>(text).is_ok_and(|mut table| {
                 table.contains_key("wasm")
@@ -468,6 +490,24 @@ impl Manifest {
                 format!("{MANIFEST}: {e}")
             }
         })?;
+        if m.side == Side::Server {
+            return Err(format!(
+                "{MANIFEST}: top-level side = \"server\" is not a supported package side"
+            ));
+        }
+        inject::Inject::check_all(&m.inject, &m.id, m.native.is_some() || m.wasm.is_some())
+            .map_err(|e| e.to_string())?;
+        for entry in &m.inject {
+            if m.dependencies
+                .keys()
+                .any(|id| entry.at.split("::").next() == Some(id.replace('-', "_").as_str()))
+            {
+                return Err(format!(
+                    "{}: target {} is another mod's function; use the library mod's own hooks and functions",
+                    entry.id, entry.at
+                ));
+            }
+        }
         Internal::check_all(&m.internals)?;
         if !m.internals.is_empty() && m.native.is_none() && m.wasm.is_none() {
             return Err(format!(
@@ -486,19 +526,6 @@ impl Manifest {
                 m.id
             ));
         }
-        // The id is the mod's first owned namespace, so the reserved ones are refused here too.
-        if RESERVED_NAMESPACES.contains(&m.id.as_str()) {
-            return Err(format!(
-                "{MANIFEST}: id {} is a namespace no mod may claim",
-                m.id
-            ));
-        }
-        if let Err(error) = crate::dependencies::parse_version(&m.version) {
-            return Err(format!(
-                "{MANIFEST}: {}: invalid version {:?}: {error}",
-                m.id, m.version
-            ));
-        }
         let rules = m.incompatible.iter().chain(&m.discouraged);
         for id in m
             .dependencies
@@ -512,23 +539,16 @@ impl Manifest {
         }
         let rule_notes = rules.map(|(id, rule)| {
             let details = rule.details();
-            (id, details.url)
+            (id, details.reason, details.url)
         });
         let dependency_notes = m.dependencies.iter().map(|(id, dependency)| {
             let details = dependency.details();
-            (id, details.url)
+            (id, details.reason, details.url)
         });
-        if m.native.is_none()
-            && let Some((id, _)) = m.dependencies.iter().find(|(_, dependency)| {
-                matches!(dependency, Dependency::Detailed(details)
-                        if !details.features.is_empty() || details.default_features.is_some())
-            })
-        {
-            return Err(format!(
-                "{MANIFEST}: Cargo features for {id} need a [native] mod"
-            ));
-        }
-        for (id, url) in rule_notes.chain(dependency_notes) {
+        for (id, reason, url) in rule_notes.chain(dependency_notes) {
+            if reason.as_ref().is_some_and(|reason| reason.len() > 512) {
+                return Err(format!("{MANIFEST}: rule for {id}: reason over 512 bytes"));
+            }
             if url.as_ref().is_some_and(|url| !url.starts_with("https://")) {
                 return Err(format!("{MANIFEST}: rule for {id}: url is not https://"));
             }
@@ -540,7 +560,6 @@ impl Manifest {
                 "{MANIFEST}: wasm_memory_mib {mib} is not 1 to {MAX_WASM_MEMORY_MIB} (wasm32's 4 GiB)"
             ));
         }
-        validate_builtin_fields(&m)?;
         if m.native.is_some() && m.wasm.is_some() {
             if let Some(refusal) = wasm_loop() {
                 return Err(refusal);
@@ -555,7 +574,6 @@ impl Manifest {
                 .map(|n| n.mixin.as_slice())
                 .unwrap_or_default(),
             &m.id,
-            under,
         )
         .map_err(|e| format!("{MANIFEST}: {e}"))?;
         loops::Loop::check_all(
@@ -589,7 +607,8 @@ impl Manifest {
         }
         if let Some(native) = &m.native {
             // Native source edits share one id space.
-            let mut ids = std::collections::HashSet::new();
+            let mut ids: std::collections::HashSet<_> =
+                m.inject.iter().map(|entry| &entry.id).collect();
             for id in native
                 .mixin
                 .iter()
@@ -648,7 +667,11 @@ impl Manifest {
                     ));
                 }
             }
-            if native.game.is_empty() || !revision(&native.horizon) || !revision(&native.mixins) {
+            if m.version.is_empty()
+                || native.game.is_empty()
+                || !revision(&native.horizon)
+                || !revision(&native.mixins)
+            {
                 return Err(format!(
                     "{MANIFEST}: native requires game and exact revisions"
                 ));
@@ -658,6 +681,25 @@ impl Manifest {
             return Err(format!(
                 "unsupported content API {}; this Horizon reads {API}",
                 m.api
+            ));
+        }
+        let property_bytes: usize = m
+            .properties
+            .iter()
+            .map(|(key, value)| {
+                key.len()
+                    + match value {
+                        Property::Boolean(_) => 1,
+                        Property::Integer(_) | Property::Float(_) => 8,
+                        Property::String(text) => text.len(),
+                    }
+            })
+            .sum();
+        if m.properties.len() > MAX_PROPERTIES || property_bytes > MAX_PROPERTY_BYTES {
+            return Err(format!(
+                "{MANIFEST}: [properties] holds at most {MAX_PROPERTIES} keys and {MAX_PROPERTY_BYTES} \
+                 bytes; this one has {} keys and {property_bytes} bytes",
+                m.properties.len()
             ));
         }
         if m.capabilities != [Capability::Registries] {
@@ -679,23 +721,6 @@ impl Manifest {
                 ));
             }
         }
-        if let Some(from) = &m.ported_from {
-            if [&from.id, &from.version, &from.license]
-                .iter()
-                .any(|text| text.trim().is_empty() || text.len() > 256)
-            {
-                return Err(format!(
-                    "{MANIFEST}: ported_from needs id, version and license, each at most 256 bytes"
-                ));
-            }
-            if from.url.len() > 2048
-                || !(from.url.starts_with("https://") || from.url.starts_with("http://"))
-            {
-                return Err(format!(
-                    "{MANIFEST}: ported_from url is an http(s) link of at most 2048 characters"
-                ));
-            }
-        }
         for (i, ns) in m.namespaces.iter().enumerate() {
             // Vanilla's namespace characters, at most as long as an id.
             let chars_ok = (1..=64).contains(&ns.len())
@@ -707,13 +732,6 @@ impl Manifest {
                     "{MANIFEST}: namespace {ns:?} is not [a-z0-9_.-]{{1,64}}"
                 ));
             }
-            // Windows drops a folder name's trailing dot, so `horizon.` would write into
-            // `horizon`; a leading one is refused alike.
-            if ns.starts_with('.') || ns.ends_with('.') {
-                return Err(format!(
-                    "{MANIFEST}: namespace {ns:?} starts or ends with a dot"
-                ));
-            }
             if RESERVED_NAMESPACES.contains(&ns.as_str()) {
                 return Err(format!(
                     "{MANIFEST}: namespace {ns} is not a mod's to claim (only to add to its tags)"
@@ -723,46 +741,61 @@ impl Manifest {
                 return Err(format!("{MANIFEST}: namespace {ns} is listed twice"));
             }
         }
+        if let Some(Assets { fetch }) = &m.assets {
+            m.check_fetch(fetch)
+                .map_err(|e| format!("{MANIFEST}: [assets.fetch]: {e}"))?;
+        }
         Ok(m)
+    }
+    fn check_fetch(&self, fetch: &Fetch) -> Result<(), String> {
+        if !self.capabilities.contains(&Capability::Registries) {
+            return Err("fetched assets are content, which needs capability registries".into());
+        }
+        let hex = fetch.sha512.len() == 128
+            && fetch
+                .sha512
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        if !hex {
+            return Err("sha512 is not 128 lowercase hex digits".into());
+        }
+        if !(1..=MAX_FETCH).contains(&fetch.size) {
+            return Err(format!("size is not 1 to {} MiB", MAX_FETCH >> 20));
+        }
+        let plain = |s: &str| {
+            (1..=128).contains(&s.len())
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_.+-".contains(&b))
+        };
+        for (field, value) in [
+            ("modrinth", &fetch.modrinth),
+            ("version", &fetch.version),
+            ("file", &fetch.file),
+        ] {
+            if !plain(value) {
+                return Err(format!("{field} {value:?} is not [A-Za-z0-9_.+-]{{1,128}}"));
+            }
+        }
+        if fetch.take.is_empty() {
+            return Err("take lists no folder".into());
+        }
+        for folder in &fetch.take {
+            let ns = folder
+                .strip_prefix("assets/")
+                .and_then(|f| f.strip_suffix('/'))
+                .filter(|ns| !ns.contains('/'));
+            if !ns.is_some_and(|ns| self.owned_namespaces().any(|own| own == ns)) {
+                return Err(format!(
+                    "take {folder:?} is not assets/<namespace>/ of the mod's own namespaces"
+                ));
+            }
+        }
+        Ok(())
     }
     /// The namespaces the mod's content owns: its id, then `namespaces`.
     pub fn owned_namespaces(&self) -> impl Iterator<Item = &str> {
         std::iter::once(self.id.as_str()).chain(self.namespaces.iter().map(String::as_str))
     }
-    /// The refusal of a `side = "server"` mod whose code declares registry content (one of
-    /// `declared`, each its registry kind and id, in a namespace it owns), naming the mod, the
-    /// kind and the id: every client must have that content.
-    pub fn server_only_declaration<'a>(
-        &self,
-        mut declared: impl Iterator<Item = (&'a str, &'a str)>,
-    ) -> Option<String> {
-        if self.side != Side::Server {
-            return None;
-        }
-        let (kind, id) = declared.find(|(_, id)| {
-            let ns = id.split_once(':').map_or("", |(ns, _)| ns);
-            self.owned_namespaces().any(|owned| owned == ns)
-        })?;
-        Some(format!(
-            "{}: a side = \"server\" mod declares the {kind} {id}, which every client must have; \
-             declare side = \"both\"",
-            self.id
-        ))
-    }
-}
-
-/// Top-level paths of the native mod format from before the `.hmod` SDK. A package holding one is
-/// refused: it has to be made again for the new SDK.
-pub const LEGACY_PATHS: [&str; 4] = [
-    "horizon-native.json",
-    "horizon-mixin.toml",
-    "native",
-    "rust",
-];
-
-/// Whether archive path `name` belongs to the native format from before the `.hmod` SDK.
-pub fn legacy_path(name: &str) -> bool {
-    LEGACY_PATHS.contains(&name.split('/').next().unwrap_or(""))
 }
 
 /// Folders of a mod's project that are never part of its package: Git's, Cargo's build output
@@ -784,64 +817,12 @@ pub fn source_file(name: &str) -> bool {
                 .any(|prefix| name.starts_with(prefix)))
 }
 
-pub(crate) fn plain_path(name: &str) -> bool {
-    path_problem(name).is_none()
-}
-
-/// Why `name` is no plain relative path every platform writes as the file it names. ASCII only,
-/// so the case-folded names the package checks compare are the file system's: no normalisation
-/// tells a composed `é` from `e` and a combining accent, which macOS stores as one.
-pub(crate) fn path_problem(name: &str) -> Option<&'static str> {
-    if !name.is_ascii() {
-        return Some("entry names must be ASCII");
-    }
-    if name.starts_with('/') || name.contains(['\\', ':']) {
-        return Some("entry names are relative and separated by `/`");
-    }
-    name.split('/').find_map(|part| {
-        if part.is_empty() || part == "." || part == ".." {
-            Some("entry names have no empty, `.` or `..` parts")
-        } else {
-            part_problem(part)
-        }
-    })
-}
-
-/// Why a path part names another file, or none, on some platform: a trailing dot or space
-/// (Windows drops them, so `a.` and `a ` are `a`), a `~` (NTFS short names such as `resour~1.rs`
-/// alias long ones), a Windows device name whatever its case, extension or trailing spaces
-/// (`COM¹`-`COM³` and `LPT¹`-`LPT³` too), or more than the 255 bytes file systems take.
-pub(crate) fn part_problem(part: &str) -> Option<&'static str> {
-    let stem = part.split('.').next().unwrap_or(part).trim_end_matches(' ');
-    let stem = stem.to_ascii_lowercase();
-    let superscript = ["com", "lpt"].iter().any(|device| {
-        stem.strip_prefix(device)
-            .is_some_and(|n| ["¹", "²", "³"].contains(&n))
-    });
-    if part.ends_with(['.', ' ']) {
-        Some("no part of an entry name may end in a dot or space, which Windows drops")
-    } else if part.contains('~') {
-        Some("entry names may not hold `~`, which Windows short names use")
-    } else if reserved_mod_id(&stem) || superscript {
-        Some("no part of an entry name may be a Windows device name")
-    } else if part.len() > 255 {
-        Some("no part of an entry name may be longer than 255 bytes")
-    } else {
-        None
-    }
-}
-
-/// Which of this program's rules a manifest is read under.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Rules {
-    /// A mod written, installed or staged for a new build: every rule.
-    Current,
-    /// A mod already compiled into a native build, read to identify it or to prepare that
-    /// build's launch. A build-input rule added after the build was made (an OVERWRITE mixin's
-    /// fingerprint pin, #20554) is not applied: the build passed its own launcher's rules, and
-    /// its program reads these packages again with its own as it starts
-    /// ([`crate::runtime::Runtime::load`]).
-    Built,
+fn plain_path(name: &str) -> bool {
+    !name.starts_with('/')
+        && !name.contains(['\\', ':'])
+        && !name
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
 }
 
 /// A mod as found on disk.
@@ -868,15 +849,10 @@ impl Package {
 
     /// The package's `mod.wasm`, checked against its `[wasm]` section.
     pub fn read_wasm(path: &Path) -> Result<Vec<u8>, String> {
-        Self::read(path)?.wasm(path)
-    }
-
-    /// The `mod.wasm` of this package, read from `path`, checked against its `[wasm]` section.
-    pub fn wasm(&self, path: &Path) -> Result<Vec<u8>, String> {
-        let wasm = self
+        let package = Self::read(path)?;
+        let wasm = package
             .manifest
             .wasm
-            .as_ref()
             .ok_or(WasmError::Undeclared.to_string())?;
         // Read at most one byte past the cap, so an oversized file is refused unread.
         let mut bytes = Vec::new();
@@ -905,18 +881,18 @@ impl Package {
 
     /// Read a flat `.hmod` or project folder, without executing native code.
     pub fn read(path: &Path) -> Result<Self, String> {
-        Self::read_with(path, Rules::Current)
-    }
-
-    /// [`Self::read`] under `rules`.
-    pub fn read_with(path: &Path, rules: Rules) -> Result<Self, String> {
         let metadata = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
         let mut icon = None;
         let mut has_cargo = false;
         let mut has_source = false;
         let has_wasm;
         let toml = if metadata.is_dir() {
-            for old in LEGACY_PATHS {
+            for old in [
+                "horizon-native.json",
+                "horizon-mixin.toml",
+                "native",
+                "rust",
+            ] {
                 if std::fs::symlink_metadata(path.join(old)).is_ok() {
                     return Err(format!("{old}: unsupported package path"));
                 }
@@ -954,9 +930,16 @@ impl Package {
             for (name, _) in crate::content::folder_files(path)? {
                 check_folder_file(path, &name)?;
             }
-            read_manifest_text(
-                std::fs::File::open(path.join(MANIFEST)).map_err(|e| format!("{MANIFEST}: {e}"))?,
-            )?
+            let mut text = String::new();
+            std::fs::File::open(path.join(MANIFEST))
+                .map_err(|e| format!("{MANIFEST}: {e}"))?
+                .take(MAX_MANIFEST + 1)
+                .read_to_string(&mut text)
+                .map_err(|e| format!("{MANIFEST}: {e}"))?;
+            if text.len() as u64 > MAX_MANIFEST {
+                return Err(format!("{MANIFEST}: over {} MiB", MAX_MANIFEST >> 20));
+            }
+            text
         } else {
             if !metadata.is_file() {
                 return Err(format!(
@@ -970,10 +953,10 @@ impl Package {
             {
                 let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
                 let mut zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
-                return Self::read_zip_with(&mut zip, rules);
+                return Self::read_zip(&mut zip);
             }
         };
-        let mut package = Self::from_parts(&toml, rules, icon, has_cargo, has_source, has_wasm)?;
+        let mut package = Self::from_parts(&toml, icon, has_cargo, has_source, has_wasm)?;
         match std::fs::File::open(path.join(crate::layouts::FILE)) {
             Ok(file) => {
                 check_folder_file(path, crate::layouts::FILE)?;
@@ -989,34 +972,9 @@ impl Package {
         Ok(package)
     }
 
-    /// Read and validate an archive from bytes the caller has already opened: the same rule
-    /// [`read_zip`](Self::read_zip) applies, so what a caller mounts is what these checks read
-    /// rather than a pathname that may hold another package by the time it is opened again.
-    pub fn read_stream<R: Read + std::io::Seek>(reader: R) -> Result<Self, String> {
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = reader;
-            Err("archive I/O is unavailable on wasm32".into())
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let mut zip = zip::ZipArchive::new(reader).map_err(|e| e.to_string())?;
-            Self::read_zip(&mut zip)
-        }
-    }
-
     /// Read and validate an archive, including all selected source and resource entries.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn read_zip<R: Read + std::io::Seek>(zip: &mut zip::ZipArchive<R>) -> Result<Self, String> {
-        Self::read_zip_with(zip, Rules::Current)
-    }
-
-    /// [`Self::read_zip`] under `rules`.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn read_zip_with<R: Read + std::io::Seek>(
-        zip: &mut zip::ZipArchive<R>,
-        rules: Rules,
-    ) -> Result<Self, String> {
         let mut icon = None;
         let mut has_cargo = false;
         let mut has_source = false;
@@ -1024,23 +982,16 @@ impl Package {
         let mut entries = Vec::new();
         let mut layouts = None;
         let mut uses = false;
-        let mut folded = std::collections::HashSet::new();
         for i in 0..zip.len() {
             let mut entry = zip.by_index(i).map_err(|e| e.to_string())?;
             let name = entry.name().map_err(|e| e.to_string())?.into_owned();
             let mode = entry.unix_mode().unwrap_or_default();
             entries.push((name.clone(), entry.size(), entry.is_dir()));
-            // Every entry, a content-only package's too: a reader that takes `\` for `/` (the
-            // resource loader does) must see the same names the checks below saw.
-            if let Some(why) = path_problem(name.strip_suffix('/').unwrap_or(&name)) {
-                return Err(format!("invalid package path: {name:?}: {why}; rename it"));
-            }
-            // One file where case is ignored (Windows, macOS): staging writes one over the other.
-            if !folded.insert(name.strip_suffix('/').unwrap_or(&name).to_ascii_lowercase()) {
-                return Err(format!("duplicate package path, ignoring case: {name}"));
-            }
             let first = name.split('/').next().unwrap_or("");
-            if legacy_path(&name) {
+            if matches!(
+                first,
+                "horizon-native.json" | "horizon-mixin.toml" | "native" | "rust"
+            ) {
                 return Err(format!("{name}: unsupported package path"));
             }
             has_source |= first == "src";
@@ -1088,11 +1039,16 @@ impl Package {
                 icon = Some(crate::icon::Icon::parse(bytes)?);
             }
         }
-        let toml = read_manifest_text(
-            zip.by_name(MANIFEST)
-                .map_err(|e| format!("{MANIFEST}: {e}"))?,
-        )?;
-        let mut package = Self::from_parts(&toml, rules, icon, has_cargo, has_source, has_wasm)?;
+        let mut toml = String::new();
+        zip.by_name(MANIFEST)
+            .map_err(|e| format!("{MANIFEST}: {e}"))?
+            .take(MAX_MANIFEST + 1)
+            .read_to_string(&mut toml)
+            .map_err(|e| format!("{MANIFEST}: {e}"))?;
+        if toml.len() as u64 > MAX_MANIFEST {
+            return Err(format!("{MANIFEST}: over {} MiB", MAX_MANIFEST >> 20));
+        }
+        let mut package = Self::from_parts(&toml, icon, has_cargo, has_source, has_wasm)?;
         if uses && package.manifest.native.is_none() && package.manifest.wasm.is_none() {
             return Err(format!("a content mod has no code, so no {USES_FILE}"));
         }
@@ -1106,32 +1062,12 @@ impl Package {
             wasm.check(&bytes).map_err(|e| e.to_string())?;
         }
         package.layouts = layouts.unwrap_or_default();
-        // Content files are counted and validated for every package, including
-        // content-only archives; only the native source checks below stay
-        // conditional on source/wasm being present.
-        let mut resource_count = 0usize;
-        let mut resource_bytes = 0u64;
-        for (name, size, directory) in &entries {
-            if !directory && (name.starts_with("assets/") || name.starts_with("data/")) {
-                crate::content::check_path(name)?;
-                crate::content::check_namespace(name, &package.manifest)?;
-                if *size > crate::content::MAX_FILE {
-                    return Err(format!("{name} exceeds the content file size limit"));
-                }
-                resource_count += 1;
-                resource_bytes = resource_bytes
-                    .checked_add(*size)
-                    .ok_or("content too large")?;
-            }
-        }
-        let max_content_files = crate::content::max_files();
-        if resource_count > max_content_files || resource_bytes > crate::content::MAX_TOTAL {
-            return Err("content exceeds its entry or size limit".into());
-        }
         if package.has_source() || package.manifest.wasm.is_some() {
             let mut names = std::collections::HashSet::new();
             let mut source_count = 0usize;
             let mut source_bytes = 0u64;
+            let mut resource_count = 0usize;
+            let mut resource_bytes = 0u64;
             for (name, size, directory) in entries {
                 let path = if directory {
                     name.trim_end_matches('/')
@@ -1158,11 +1094,26 @@ impl Package {
                         source_bytes = source_bytes
                             .checked_add(size)
                             .ok_or("native package too large")?;
+                    } else if name.starts_with("assets/") || name.starts_with("data/") {
+                        crate::content::check_path(&name)?;
+                        crate::content::check_namespace(&name, &package.manifest)?;
+                        if size > crate::content::MAX_FILE {
+                            return Err(format!("{name} exceeds the content file size limit"));
+                        }
+                        resource_count += 1;
+                        resource_bytes = resource_bytes
+                            .checked_add(size)
+                            .ok_or("content too large")?;
                     }
                 }
             }
-            if source_count > MAX_SOURCE_FILES || source_bytes > MAX_SOURCE_BYTES {
+            if source_count > 511 || source_bytes > 64 << 20 {
                 return Err("native package exceeds its entry or size limit".into());
+            }
+            if resource_count > crate::content::MAX_FILES
+                || resource_bytes > crate::content::MAX_TOTAL
+            {
+                return Err("content exceeds its entry or size limit".into());
             }
         }
         Ok(package)
@@ -1170,13 +1121,12 @@ impl Package {
 
     fn from_parts(
         text: &str,
-        rules: Rules,
         icon: Option<crate::icon::Icon>,
         has_cargo: bool,
         has_source: bool,
         has_wasm: bool,
     ) -> Result<Self, String> {
-        let manifest = Manifest::parse_with(text, rules)?;
+        let manifest = Manifest::parse(text)?;
         let package = Package {
             manifest,
             icon,
@@ -1268,7 +1218,7 @@ impl Package {
                             .checked_add(size)
                             .ok_or("native package too large")?;
                         *source_count += 1;
-                        if *source_bytes > MAX_SOURCE_BYTES || *source_count > MAX_SOURCE_FILES {
+                        if *source_bytes > 64 << 20 || *source_count > 511 {
                             return Err("native package exceeds its entry or size limit".into());
                         }
                         files.insert(name, std::fs::read(path).map_err(|e| e.to_string())?);
@@ -1349,10 +1299,7 @@ impl Package {
         put(MANIFEST, manifest_text.as_bytes())?;
         for (name, bytes) in files {
             let code = manifest.native.is_some() || manifest.wasm.is_some();
-            let source = code && source_file(name);
-            if let Some(why) = path_problem(name).filter(|_| source) {
-                return Err(format!("{name:?}: {why}; rename it"));
-            }
+            let source = code && source_file(name) && plain_path(name);
             if *name == crate::layouts::FILE {
                 crate::layouts::Layouts::read(*bytes)?;
                 put(name, bytes)?;
@@ -1506,4 +1453,804 @@ pub fn find(dir: &Path) -> Vec<PathBuf> {
 }
 
 #[cfg(test)]
-mod tests;
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_index_reads_wasm_mods_capabilities_and_ones_it_does_not_know() {
+        // The registry's index lists wasm mods (`coords_hud`: game-read, hud, chat); a capability
+        // a newer game adds must not make the whole index unreadable.
+        let caps: Vec<Capability> =
+            serde_json::from_str(r#"["game-read", "hud", "chat", "registries", "telepathy"]"#)
+                .unwrap();
+        assert_eq!(
+            caps,
+            [
+                Capability::GameRead,
+                Capability::Hud,
+                Capability::Chat,
+                Capability::Registries,
+                Capability::Unknown
+            ]
+        );
+        assert_eq!(Capability::GameRead.to_string(), "game-read");
+    }
+
+    #[test]
+    fn injections_at_dependency_functions_are_refused_by_name() {
+        let text = format!(
+            "{EXAMPLE}[native]\ngame='26.3'\nmixins='bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'\nhorizon='0123456789012345678901234567890123456789'\n[dependencies]\nchemlib='1'\n[[inject]]\nid='listen'\nat='chemlib::transfer'\nkind='head'\nwith='listen'\n"
+        );
+        let error = Manifest::parse(&text).unwrap_err();
+        assert!(
+            error.contains("chemlib::transfer") && error.contains("own hooks and functions"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn declared_wasm_memory_is_one_mib_to_wasm32s_four_gib() {
+        let declare = |value: &str| {
+            Manifest::parse(&EXAMPLE.replace(
+                "capabilities = [\"registries\"]\n",
+                &format!("capabilities = [\"registries\"]\nwasm_memory_mib = {value}\n"),
+            ))
+        };
+        assert_eq!(Manifest::parse(EXAMPLE).unwrap().wasm_memory_mib, None);
+        assert_eq!(declare("1").unwrap().wasm_memory_mib, Some(1));
+        assert_eq!(declare("4096").unwrap().wasm_memory_mib, Some(4096));
+        for value in ["0", "4097"] {
+            assert!(
+                declare(value)
+                    .unwrap_err()
+                    .contains(&format!("wasm_memory_mib {value} is not 1 to 4096")),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_device_mod_ids_are_refused() {
+        for id in ["con", "prn", "aux", "nul", "com1", "com9", "lpt1", "lpt9"] {
+            assert!(
+                Manifest::parse(&EXAMPLE.replace("ruby", id))
+                    .unwrap_err()
+                    .contains("reserved Windows device name"),
+                "{id}"
+            );
+        }
+        for id in ["console", "com0", "com10", "lpt0", "con_tool"] {
+            assert!(
+                Manifest::parse(&EXAMPLE.replace("ruby", id)).is_ok(),
+                "{id}"
+            );
+        }
+    }
+
+    const EXAMPLE: &str = r#"
+id = "ruby"
+name = "Ruby"
+version = "0.1.0"
+api = "0.2"
+capabilities = ["registries"]
+"#;
+
+    #[test]
+    fn refuses_bad_ids_and_retired_manifests() {
+        let bad_id = EXAMPLE.replace("ruby", "Ruby!");
+        assert!(Manifest::parse(&bad_id).unwrap_err().contains("is not"));
+        for api in ["0.1", "0.3", "0.4"] {
+            let text = EXAMPLE.replace("api = \"0.2\"", &format!("api = \"{api}\""));
+            assert!(
+                Manifest::parse(&text)
+                    .unwrap_err()
+                    .contains("unsupported content API")
+            );
+        }
+        for caps in ["[]", "[\"hud\"]", "[\"registries\", \"registries\"]"] {
+            let text = EXAMPLE.replace("[\"registries\"]", caps);
+            assert!(Manifest::parse(&text).is_err());
+        }
+        for field in ["network = true", "experimental = []", "side = \"server\""] {
+            assert!(Manifest::parse(&format!("{EXAMPLE}{field}\n")).is_err());
+        }
+        assert_eq!(Manifest::parse(EXAMPLE).unwrap().side, Side::Client);
+        assert_eq!(
+            Manifest::parse(&format!("{EXAMPLE}side = \"both\"\n"))
+                .unwrap()
+                .side,
+            Side::Both
+        );
+    }
+
+    #[test]
+    fn native_manifest_requires_exact_pins_and_known_fields() {
+        let native = format!(
+            "[native]\ngame = '26.3'\nhorizon = '{}'\nmixins = '{}'\n",
+            "a".repeat(40),
+            "b".repeat(40)
+        );
+        Manifest::parse(&format!("{EXAMPLE}{native}")).unwrap();
+        assert!(
+            Manifest::parse(&format!(
+                "{EXAMPLE}{}",
+                native.replace(&"a".repeat(40), "main")
+            ))
+            .is_err()
+        );
+        for unsupported in ["unexpected = true", "[[native.post_build]]\nbin = 'bake'"] {
+            assert!(Manifest::parse(&format!("{EXAMPLE}{native}{unsupported}\n")).is_err());
+        }
+    }
+
+    #[test]
+    fn native_unknown_fields_are_refused_at_the_owning_boundary() {
+        let pin = "a".repeat(40);
+        let base = format!("{EXAMPLE}[native]\ngame='26.3'\nhorizon='{pin}'\nmixins='{pin}'\n");
+        let mut accepted = Vec::new();
+        for field in [
+            "injection=[]",
+            "[[native.injection]]\nid='tick'\ntarget='game::tick'\nkind='HEAD'\nraw='tick'",
+            "internals=[]",
+            "[[native.internals]]\npath='Game'\nhash='h'",
+            "unexpected=true",
+        ] {
+            let text = format!("{base}{field}\n");
+            match Manifest::parse(&text) {
+                Ok(_) => accepted.push(field),
+                Err(error) => assert!(error.contains("unknown field"), "{error}"),
+            }
+            // The same owning serde boundary applies outside Manifest::parse.
+            if toml::from_str::<Native>(text.split("[native]\n").nth(1).unwrap()).is_ok() {
+                accepted.push(field);
+            }
+        }
+        assert!(
+            accepted.is_empty(),
+            "accepted unknown native fields: {accepted:?}"
+        );
+    }
+
+    #[test]
+    fn internal_kinds_distinguish_members_and_round_trip() {
+        let base = format!(
+            "{EXAMPLE}[native]\ngame='26.3'\nhorizon='{}'\nmixins='{}'\n",
+            "a".repeat(40),
+            "b".repeat(40)
+        );
+        let declaration = "internals=[{path='Round::listening',kind='field',hash='1234'}, {path='Round::listening',kind='method',hash='5678'}]\n";
+        let manifest =
+            Manifest::parse(&base.replace("[native]", &format!("{declaration}[native]"))).unwrap();
+        assert_eq!(manifest.internals[1].kind.as_deref(), Some("method"));
+        let row = toml::to_string(&manifest.internals[1]).unwrap();
+        assert_eq!(
+            toml::from_str::<Internal>(&row).unwrap(),
+            manifest.internals[1]
+        );
+        let native = manifest.native.unwrap();
+        let text = toml::to_string(&native).unwrap();
+        assert_eq!(toml::from_str::<Native>(&text).unwrap(), native);
+        for kind in ["field", ""] {
+            let invalid = declaration.replace("kind='method'", &format!("kind='{kind}'"));
+            assert!(
+                Manifest::parse(&base.replace("[native]", &format!("{invalid}[native]"))).is_err()
+            );
+        }
+        let untyped = Internal {
+            path: "Game".into(),
+            kind: None,
+            hash: Some("1234".into()),
+        };
+        assert!(!toml::to_string(&untyped).unwrap().contains("kind"));
+    }
+
+    #[test]
+    fn native_modules_are_validated() {
+        let native = format!(
+            "[native]\ngame = '26.3'\nhorizon = '{}'\nmixins = '{}'\n",
+            "a".repeat(40),
+            "b".repeat(40)
+        );
+        let module = "[[native.module]]\nid = 'runtime'\nfile = 'crates/horizon-client/src/game.rs'\nname = 'runtime'\nsource = 'src/runtime.rs'\n";
+        let manifest = Manifest::parse(&format!("{EXAMPLE}{native}{module}")).unwrap();
+        let module = &manifest.native.as_ref().unwrap().module[0];
+        assert_eq!(module.name, "runtime");
+        assert_eq!(module.visibility, None);
+        // Support modules still forward whole to horizon-mixins.
+        let forwarded = toml::to_string(manifest.native.as_ref().unwrap()).unwrap();
+        assert!(forwarded.contains("[[module]]"));
+        assert!(forwarded.contains("id = \"runtime\""));
+        let valid = "[[native.module]]\nid = 'runtime'\nfile = 'crates/horizon-client/src/game.rs'\nname = 'runtime'\nsource = 'src/runtime.rs'\n";
+        for bad in [
+            // escapes the package's src/
+            valid.replace("source = 'src/runtime.rs'", "source = '../escape.rs'"),
+            // unknown field
+            format!("{valid}order = 1\n"),
+            // duplicate module id
+            format!("{valid}{valid}"),
+            format!(
+                "{valid}[[native.module]]\nid='runtime'\nfile='game.rs'\nname='other'\nsource='src/other.rs'\n"
+            ),
+            // not an identifier
+            valid.replace("name = 'runtime'", "name = 'run time'"),
+            // file must stay a plain path
+            valid.replace(
+                "file = 'crates/horizon-client/src/game.rs'",
+                "file = '/abs.rs'",
+            ),
+            // horizon-mixins accepts exactly pub and pub(crate)
+            valid.to_owned() + "visibility = 'public'\n",
+        ] {
+            assert!(
+                Manifest::parse(&format!("{EXAMPLE}{native}{bad}")).is_err(),
+                "accepted: {bad}"
+            );
+        }
+        let public = valid.to_owned() + "visibility = 'pub(crate)'\n";
+        assert!(Manifest::parse(&format!("{EXAMPLE}{native}{public}")).is_ok());
+    }
+
+    #[test]
+    fn properties_are_typed_and_bounded() {
+        let properties = |rows: &str| Manifest::parse(&format!("{EXAMPLE}[properties]\n{rows}"));
+        let manifest = properties("tier = 3\nratio = 0.5\nlabel = 'x'\nfast = true\n").unwrap();
+        assert_eq!(manifest.properties["tier"], Property::Integer(3));
+        assert_eq!(manifest.properties["ratio"], Property::Float(0.5));
+        assert_eq!(manifest.properties["label"], Property::String("x".into()));
+        assert_eq!(manifest.properties["fast"], Property::Boolean(true));
+        let many: String = (0..65).map(|i| format!("k{i} = {i}\n")).collect();
+        let error = properties(&many).unwrap_err();
+        assert!(error.contains("at most 64 keys"), "{error}");
+        assert!(properties(&format!("text = '{}'\n", "a".repeat(8 << 10))).is_err());
+        assert!(properties("list = [1]\n").is_err());
+    }
+
+    #[test]
+    fn dependencies_are_typed_for_content_and_code_mods() {
+        let deps =
+            "[dependencies]\ncreate = '^6.0'\naddon = { version = '^1.2', optional = true }\n";
+        let content = Manifest::parse(&format!("{EXAMPLE}{deps}")).unwrap();
+        assert_eq!(content.dependencies.len(), 2);
+        let native = format!(
+            "[native]\ngame = '26.3'\nhorizon = '{}'\nmixins = '{}'\n",
+            "a".repeat(40),
+            "b".repeat(40)
+        );
+        let text = format!("{EXAMPLE}{deps}{native}");
+        let manifest = Manifest::parse(&text).unwrap();
+        assert!(
+            matches!(&manifest.dependencies["addon"], Dependency::Detailed(details) if details.optional)
+        );
+        assert!(matches!(
+            &manifest.dependencies["create"],
+            Dependency::Version(_)
+        ));
+        for bad in [
+            text.replace("^6.0", "not semver"),
+            text.replace("create =", "\"not-valid\" ="),
+            text.replace("optional = true", "unexpected = true"),
+        ] {
+            assert!(Manifest::parse(&bad).is_err());
+        }
+    }
+
+    #[test]
+    fn a_code_mod_carries_one_bounded_uses_table_and_a_content_mod_none() {
+        let native = format!(
+            "{EXAMPLE}[native]\ngame = '26.3'\nhorizon = '{}'\nmixins = '{}'\n",
+            "a".repeat(40),
+            "b".repeat(40)
+        );
+        let cargo = b"[package]\nname = 'ruby'\n".as_slice();
+        let lib = b"pub fn f() {}\n".as_slice();
+        let table = br#"{"schema":1,"made_for":"x","entries":[]}"#.as_slice();
+        let bytes = Package::write_files(
+            &native,
+            &[
+                ("Cargo.toml", cargo),
+                ("src/lib.rs", lib),
+                (USES_FILE, table),
+            ],
+        )
+        .unwrap();
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        Package::read_zip(&mut zip).unwrap();
+        let mut read = Vec::new();
+        zip.by_name(USES_FILE)
+            .unwrap()
+            .read_to_end(&mut read)
+            .unwrap();
+        assert_eq!(read, table);
+        let large = vec![b' '; MAX_USES as usize + 1];
+        assert!(
+            Package::write_files(
+                &native,
+                &[
+                    ("Cargo.toml", cargo),
+                    ("src/lib.rs", lib),
+                    (USES_FILE, &large)
+                ],
+            )
+            .unwrap_err()
+            .contains(USES_FILE)
+        );
+        // A content mod has no code to scan, so no table either, written or read.
+        assert!(Package::write_files(EXAMPLE, &[(USES_FILE, table)]).is_err());
+        use std::io::Write;
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, bytes) in [(MANIFEST, EXAMPLE.as_bytes()), (USES_FILE, table)] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        let mut archive = zip::ZipArchive::new(zip.finish().unwrap()).unwrap();
+        let error = Package::read_zip(&mut archive)
+            .err()
+            .expect("a content package's uses.json is refused");
+        assert!(error.contains(USES_FILE), "{error}");
+    }
+
+    #[test]
+    fn layout_metadata_round_trips_and_malformed_archives_are_refused() {
+        let layouts = br#"{"ruby":{"ruby::T":"0123456789abcdef"}}"#;
+        let bytes = Package::write_files(EXAMPLE, &[("layouts.json", layouts)]).unwrap();
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        let package = Package::read_zip(&mut zip).unwrap();
+        let changed =
+            crate::layouts::Layouts::read(br#"{"ruby":{"ruby::T":"1123456789abcdef"}}"#.as_slice())
+                .unwrap();
+        assert_eq!(
+            package.layouts.first_difference("ruby", &changed),
+            Some("ruby::T")
+        );
+        assert!(
+            Package::write_files(EXAMPLE, &[("layouts.json", b"{")])
+                .unwrap_err()
+                .contains("layouts.json")
+        );
+    }
+
+    #[test]
+    fn flat_native_archive_round_trips_through_shared_writer() {
+        let manifest = format!(
+            "{EXAMPLE}[native]\ngame = '26.3'\nhorizon = '{}'\nmixins = '{}'\n",
+            "a".repeat(40),
+            "b".repeat(40)
+        );
+        let files: &[(&str, &[u8])] = &[
+            (
+                "Cargo.toml",
+                b"[package]\nname = 'other'\nversion = '2.0.0'\n",
+            ),
+            ("src/lib.rs", b"pub fn hooks() {}"),
+        ];
+        let bytes = Package::write_files(&manifest, files).unwrap();
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        let package = Package::read_zip(&mut zip).unwrap();
+        assert_eq!(package.manifest.id, "ruby");
+        assert_eq!(package.manifest.version, "0.1.0");
+        assert_eq!(package.manifest.native.unwrap().game, "26.3");
+        assert!(
+            Package::write_files(&manifest, &[("Cargo.toml", b""), ("src/../bad.rs", b"")])
+                .is_err()
+        );
+        assert!(
+            Package::write_files(
+                &manifest,
+                &[
+                    ("Cargo.toml", b""),
+                    ("src/lib.rs", b""),
+                    ("src/lib.rs", b"")
+                ]
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn flat_project_packs_only_selected_safe_files() {
+        let root = std::env::temp_dir().join(format!("horizon-flat-pack-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
+        std::fs::create_dir_all(root.join("target/generated")).unwrap();
+        let manifest = format!(
+            "{EXAMPLE}[native]\ngame = '26.3'\nhorizon = '{}'\nmixins = '{}'\n",
+            "a".repeat(40),
+            "b".repeat(40)
+        );
+        std::fs::write(root.join(MANIFEST), manifest).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = 'other'\nversion = '2.0.0'\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn hooks() {}\n").unwrap();
+        let registry_lock = "version = 4\n[[package]]\nname = 'itoa'\nversion = '1.0.18'\n";
+        std::fs::write(root.join("Cargo.lock"), registry_lock).unwrap();
+        std::fs::write(root.join(".git/hooks/pre-commit"), "#!/bin/sh\n").unwrap();
+        std::fs::write(root.join("target/generated/bad.rs"), "#!/bin/sh\n").unwrap();
+        // The SDK the mod tool fetched: the API's own crate, which is never the mod's.
+        let sdk = root.join(".horizon/sdk/api/crates/horizon-mod-api/src");
+        std::fs::create_dir_all(&sdk).unwrap();
+        std::fs::write(sdk.join("lib.rs"), "pub fn api() {}\n").unwrap();
+        std::fs::write(root.join(".horizon/sdk/sdk.json"), "{}").unwrap();
+        let bytes = Package::pack_directory(&root).unwrap();
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        assert_eq!(Package::read_zip(&mut zip).unwrap().manifest.id, "ruby");
+        assert!(zip.by_name("Cargo.toml").is_ok());
+        assert!(zip.by_name("src/lib.rs").is_ok());
+        let mut packed_lock = String::new();
+        std::io::Read::read_to_string(&mut zip.by_name("Cargo.lock").unwrap(), &mut packed_lock)
+            .unwrap();
+        assert_eq!(packed_lock, registry_lock);
+        assert!(zip.by_name(".git/hooks/pre-commit").is_err());
+        assert!(zip.by_name("target/generated/bad.rs").is_err());
+        assert!(
+            zip.file_names_raw()
+                .all(|name| !name.starts_with(b".horizon")),
+            "{:?}",
+            zip.file_names_raw()
+                .map(String::from_utf8_lossy)
+                .collect::<Vec<_>>()
+        );
+        assert!(!source_file(
+            ".horizon/sdk/api/crates/horizon-mod-api/src/lib.rs"
+        ));
+        std::fs::write(root.join("src/lib.rs"), b"MZ executable").unwrap();
+        assert!(
+            Package::pack_directory(&root)
+                .unwrap_err()
+                .contains("unsupported executable")
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn package_kind_requires_matching_source_and_native_declaration() {
+        let root =
+            std::env::temp_dir().join(format!("horizon-package-kind-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(MANIFEST), EXAMPLE).unwrap();
+        assert!(Package::read(&root).is_ok());
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = 'unrelated'\nversion = '7.0.0'\n",
+        )
+        .unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        assert!(Package::read(&root).is_err());
+        let native = format!(
+            "[native]\ngame = '26.3'\nhorizon = '{}'\nmixins = '{}'\n",
+            "a".repeat(40),
+            "b".repeat(40)
+        );
+        std::fs::write(root.join(MANIFEST), format!("{EXAMPLE}{native}")).unwrap();
+        assert_eq!(Package::read(&root).unwrap().manifest.id, "ruby");
+        std::fs::create_dir(root.join("native")).unwrap();
+        assert!(Package::read(&root).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn checks_extra_namespaces() {
+        let with = |list: &str| Manifest::parse(&format!("{EXAMPLE}namespaces = [{list}]\n"));
+        let m = with("\"kaisyn\", \"towns_and_towers\"").unwrap();
+        let owned: Vec<&str> = m.owned_namespaces().collect();
+        assert_eq!(owned, ["ruby", "kaisyn", "towns_and_towers"]);
+        for reserved in ["minecraft", "c", "horizon"] {
+            let e = with(&format!("\"{reserved}\"")).unwrap_err();
+            assert!(e.contains("not a mod's to claim"), "{e}");
+        }
+        assert!(with("\"ruby\"").unwrap_err().contains("twice"));
+        assert!(with("\"a\", \"a\"").unwrap_err().contains("twice"));
+        assert!(with("\"Kaisyn\"").unwrap_err().contains("is not"));
+        assert!(with("\"\"").unwrap_err().contains("is not"));
+    }
+
+    #[test]
+    fn the_mods_screen_fields_are_optional_and_links_must_be_http() {
+        let m = Manifest::parse(EXAMPLE).unwrap();
+        assert!(m.license.is_empty() && m.credits.is_empty());
+        assert!(m.license_url.is_none() && m.homepage.is_none() && m.issues.is_none());
+        let full = format!(
+            "{EXAMPLE}license = \"MIT\"
+credits = \"Alex\"
+homepage = \"https://example.org\"
+issues = \"http://example.org/issues\"
+"
+        );
+        let m = Manifest::parse(&full).unwrap();
+        assert_eq!((m.license.as_str(), m.credits.as_str()), ("MIT", "Alex"));
+        assert_eq!(m.homepage.as_deref(), Some("https://example.org"));
+        for field in ["license_url", "homepage", "issues"] {
+            let e = Manifest::parse(&format!(
+                "{EXAMPLE}{field} = \"file:///etc/passwd\"
+"
+            ))
+            .unwrap_err();
+            assert!(e.contains(field), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_wasm_mod_carries_exactly_its_declared_module() {
+        // A minimal valid shared member: a `dylink.0` section and the three guest exports.
+        let module = wat::parse_str(
+            r#"(module (@custom "dylink.0" "\01\04\00\00\00\00")
+                (func (export "horizon_layout")) (func (export "horizon_in")) (func (export "horizon_hook")))"#,
+        )
+        .unwrap();
+        let text = format!(
+            "{}\n[wasm]\nsha512 = \"{}\"\ntoolchain = \"1.99.1\"\nbuilt_with = \"test\"\n",
+            EXAMPLE.trim_end(),
+            sha512_of(&module)
+        );
+        let bytes = Package::write_files(&text, &[(WASM, &module)]).unwrap();
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
+        assert!(Package::read_zip(&mut zip).unwrap().manifest.wasm.is_some());
+        let error = Package::write_files(&text, &[(WASM, b"\0asm\x02\0\0\0")]).unwrap_err();
+        assert_eq!(error, WasmError::Hash.to_string());
+        assert_eq!(
+            Package::write_files(&text, &[]).unwrap_err(),
+            WasmError::Missing.to_string()
+        );
+        let both = format!(
+            "{text}\n[native]\ngame = \"g\"\nhorizon = \"{0}\"\nmixins = \"{0}\"\n",
+            "a".repeat(40)
+        );
+        assert!(
+            Manifest::parse(&both)
+                .unwrap_err()
+                .contains("a mod is [native] or [wasm], not both; only [native] tables compile game code, so a wasm mod has no mixin, bridge, state or module")
+        );
+    }
+
+    #[test]
+    fn wasm_packages_refuse_unknown_native_fields() {
+        use sha2::{Digest, Sha512};
+        use std::io::Write;
+        let module = b"\0asm\x01\0\0\0";
+        let base = format!(
+            "{EXAMPLE}[wasm]\nsha512='{:x}'\ntoolchain='1.99.1'\n",
+            Sha512::digest(module)
+        );
+        let foreign = "[native]\ngame='26.3'\nhorizon='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'\nmixins='bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'\n[[native.injection]]\nid='non_raw'\ntarget='game::tick'\nkind='HEAD'\nhelper='src/count.rs'\n";
+        let missing_raw = foreign.replace("helper='src/count.rs'\n", "");
+        assert!(
+            Manifest::parse(&format!("{base}{missing_raw}"))
+                .unwrap_err()
+                .contains("a mod is [native] or [wasm], not both")
+        );
+        for unified in [""] {
+            assert!(Manifest::parse(&format!("{base}{unified}")).is_ok());
+            // Build an input archive directly: the public writer rightly refuses its manifest.
+            let text = format!("{base}{foreign}{unified}");
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            for (name, bytes) in [(MANIFEST, text.as_bytes()), (WASM, module.as_slice())] {
+                zip.start_file(name, zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                zip.write_all(bytes).unwrap();
+            }
+            let mut archive = zip::ZipArchive::new(zip.finish().unwrap()).unwrap();
+            let error = Package::read_zip(&mut archive)
+                .err()
+                .expect("unknown native field refused before package classification");
+            assert!(
+                error.contains("a mod is [native] or [wasm], not both"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn content_round_trips_and_executable_files_are_refused() {
+        use std::io::Write;
+        let root = std::env::temp_dir().join(format!("horizon-mods-{}", std::process::id()));
+        let dir = root.join("folder");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(MANIFEST), EXAMPLE).unwrap();
+        let archive = root.join("ruby.hmod");
+        std::fs::write(&archive, Package::write_files(EXAMPLE, &[]).unwrap()).unwrap();
+        assert_eq!(Package::read(&archive).unwrap().manifest.id, "ruby");
+        assert_eq!(Package::read(&dir).unwrap().manifest.id, "ruby");
+        let cases: &[(&str, &[u8])] = &[
+            ("mod.wasm", b""),
+            ("./mod.wasm", b"\0asm"),
+            ("MOD.WASM", b""),
+            ("sub/mod.wasm", b""),
+            ("assets/ruby/CODE.WaSm", b""),
+            ("assets/ruby/model.bin", b"\0asm"),
+            ("assets/ruby/native.bin", b"\x7fELF"),
+            ("assets/ruby/windows.bin", b"MZ"),
+            ("assets/ruby/mac.bin", b"\xcf\xfa\xed\xfe"),
+            ("assets/ruby/script", b"#!/bin/sh"),
+            ("assets/ruby/program.EXE", b""),
+        ];
+        for (name, bytes) in cases {
+            let file = dir.join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, bytes).unwrap();
+            let mut zip = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+            let options = zip::write::SimpleFileOptions::default();
+            zip.start_file(MANIFEST, options).unwrap();
+            zip.write_all(EXAMPLE.as_bytes()).unwrap();
+            zip.start_file(*name, options).unwrap();
+            zip.write_all(bytes).unwrap();
+            zip.finish().unwrap();
+            let error = Package::read(&archive).err().unwrap();
+            // The one place a module may sit is refused for want of `[wasm]`.
+            let expected = if *name == WASM {
+                WasmError::Undeclared.to_string()
+            } else {
+                "unsupported executable file".to_string()
+            };
+            assert!(error.contains(&expected), "{name}: {error}");
+            if name.starts_with("assets/") {
+                let error = Package::read(&dir).err().unwrap();
+                assert!(
+                    error.contains("unsupported executable file"),
+                    "{name}: {error}"
+                );
+            } else if std::fs::symlink_metadata(dir.join(WASM)).is_ok() {
+                // On disk `./mod.wasm` is the top-level module too, and so is `MOD.WASM` where the
+                // filesystem ignores case (Windows, macOS).
+                let undeclared = WasmError::Undeclared.to_string();
+                assert_eq!(
+                    Package::read(&dir).err(),
+                    Some(undeclared),
+                    "unpackaged {name}"
+                );
+            } else {
+                assert!(Package::read(&dir).is_ok(), "unpackaged {name}");
+            }
+            std::fs::remove_file(file).unwrap();
+        }
+        assert!(Package::write_files(EXAMPLE, &[("assets/ruby/model.bin", b"\0asm")]).is_err());
+        // Native bundle sources can start with Rust inner attributes, not a script shebang.
+        assert!(
+            Package::write_files(
+                EXAMPLE,
+                &[("assets/ruby/source.txt", b"#![allow(dead_code)]")]
+            )
+            .is_ok()
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn project_folder_loads_without_packaging_git_hooks() {
+        let root = std::env::temp_dir().join(format!("horizon-mod-git-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .arg(&root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::write(root.join(MANIFEST), EXAMPLE).unwrap();
+        std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
+        std::fs::write(root.join(".git/hooks/pre-commit"), b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                root.join(".git/hooks/pre-commit"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
+        std::fs::create_dir_all(root.join("assets/ruby")).unwrap();
+        std::fs::write(root.join("assets/ruby/icon.png"), b"image").unwrap();
+        assert_eq!(Package::read(&root).unwrap().manifest.id, "ruby");
+        std::fs::write(root.join("assets/ruby/icon.png"), b"\0asm").unwrap();
+        assert!(
+            Package::read(&root)
+                .err()
+                .unwrap()
+                .contains("unsupported executable")
+        );
+        std::fs::remove_file(root.join("assets/ruby/icon.png")).unwrap();
+        std::fs::create_dir_all(root.join("assets/minecraft/lang")).unwrap();
+        std::fs::write(root.join("assets/minecraft/lang/en_us.json"), "{}").unwrap();
+        let package = Package::read(&root).unwrap();
+        assert!(crate::Content::read(&root, &package.manifest).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn structure_nbt_is_data_but_not_an_executable_exception() {
+        let name = "data/ruby/structure/hut.nbt";
+        // An uncompressed, named NBT root containing an empty compound.
+        let nbt = [10u8, 0, 0, 0];
+        assert!(check_file(name, 0o100644, || Ok(std::io::Cursor::new(nbt))).is_ok());
+        assert!(matches!(
+            check_file(name, 0o100755, || Ok(std::io::Cursor::new(nbt))),
+            Err(ContentFileError::Executable(_))
+        ));
+        for header in [b"\x7fELF", b"MZ!!", b"\0asm"] {
+            assert!(matches!(
+                check_file(name, 0o100644, || Ok(std::io::Cursor::new(header))),
+                Err(ContentFileError::Executable(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn archive_links_and_executable_modes_are_refused() {
+        use std::io::Write;
+        let root = std::env::temp_dir().join(format!("horizon-mods-kinds-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("ruby.hmod");
+        for link in [false, true] {
+            let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+            // Made by a Unix tool on every OS: the writer's default on Windows is DOS attributes,
+            // which hold no mode to refuse.
+            let options = zip::write::SimpleFileOptions::default().system(zip::System::Unix);
+            zip.start_file(MANIFEST, options).unwrap();
+            zip.write_all(EXAMPLE.as_bytes()).unwrap();
+            if link {
+                zip.add_symlink("assets/ruby/link", "missing", options)
+                    .unwrap();
+            } else {
+                zip.start_file("assets/ruby/program", options.unix_permissions(0o755))
+                    .unwrap();
+                zip.write_all(b"ordinary bytes").unwrap();
+            }
+            zip.finish().unwrap();
+            let error = Package::read(&path).err().unwrap();
+            assert!(
+                error.contains(if link {
+                    "unsupported file type"
+                } else {
+                    "unsupported executable"
+                }),
+                "{error}"
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folder_links_and_executable_modes_are_refused() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root =
+            std::env::temp_dir().join(format!("horizon-mods-folder-kinds-{}", std::process::id()));
+        let dir = root.join("folder");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(MANIFEST), EXAMPLE).unwrap();
+        std::fs::create_dir_all(dir.join("assets/ruby")).unwrap();
+        let file = dir.join("assets/ruby/program");
+        std::fs::write(&file, b"ordinary bytes").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let error = Package::read(&dir).err().unwrap();
+        assert!(error.contains("unsupported executable"), "{error}");
+        std::fs::remove_file(&file).unwrap();
+        for name in ["assets/ruby/mod.wasm", "assets/ruby/nested/link"] {
+            let link = dir.join(name);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            symlink("missing", &link).unwrap();
+            let error = Package::read(&dir).err().unwrap();
+            assert!(error.contains("unsupported file type"), "{error}");
+            std::fs::remove_file(link).unwrap();
+        }
+        std::fs::remove_dir_all(dir.join("assets")).unwrap();
+        symlink("missing", dir.join("assets")).unwrap();
+        assert!(
+            Package::read(&dir)
+                .err()
+                .unwrap()
+                .contains("unsupported file type")
+        );
+        let link = root.join("linked-folder");
+        symlink(&dir, &link).unwrap();
+        let error = Package::read(&link).err().unwrap();
+        assert!(error.contains("unsupported file type"), "{error}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

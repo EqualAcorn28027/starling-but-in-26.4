@@ -1,3 +1,4 @@
+// game-module-cfg: not(target_os = "android")
 //! A game started without its prepared files (the game build run by hand, not
 //! through a launcher): a window that says where to get them
 //! (`horizon_client::no_resources`) and quits when it is closed. No loader, no
@@ -33,11 +34,12 @@ pub(super) fn show(looked_in: &std::path::Path, settings: &Settings) -> Result<(
                 looked_in.to_path_buf(),
             ))?,
             panorama: Arc::new(horizon_client::gfx::panorama::Faces::colour([0; 4])),
+            source: None,
             splashes: Arc::from(""),
         },
         screen: NoResources::new(looked_in, horizon_hooks::engine::get_the_game()),
         pointer: (0.0, 0.0),
-        api: settings.horizon.effective_api(),
+        api: settings.horizon.api,
         settings: settings.clone(),
         error: None,
     };
@@ -57,9 +59,12 @@ impl Missing {
     fn with_ui<R>(
         &self,
         batch: &mut HudBatch,
-        cursor: (f32, f32),
         f: impl FnOnce(&mut horizon_client::ui_theme::Ui) -> R,
     ) -> R {
+        let cursor = (
+            self.pointer.0 as f32 / batch.scale,
+            self.pointer.1 as f32 / batch.scale,
+        );
         let mut ui = horizon_client::ui_theme::Ui::new(&self.gui.atlas, batch, cursor);
         let result = f(&mut ui);
         ui.finish();
@@ -68,9 +73,7 @@ impl Missing {
 
     fn draw(&mut self) {
         let mut batch = HudBatch::new(self.size(), self.settings.gui_scale_inputs());
-        let cursor = Game::gui_metrics(self.size(), self.settings.gui_scale_inputs())
-            .project(self.pointer.into());
-        self.with_ui(&mut batch, cursor.pixel(), |ui| self.screen.draw(ui));
+        self.with_ui(&mut batch, |ui| self.screen.draw(ui));
         let Some(renderer) = &mut self.renderer else {
             return;
         };
@@ -89,9 +92,7 @@ impl Missing {
 
     fn click(&mut self, event_loop: &ActiveEventLoop) {
         let mut batch = HudBatch::new(self.size(), self.settings.gui_scale_inputs());
-        let cursor = Game::gui_metrics(self.size(), self.settings.gui_scale_inputs())
-            .project(self.pointer.into());
-        match self.with_ui(&mut batch, cursor.input(), |ui| self.screen.click(ui)) {
+        match self.with_ui(&mut batch, |ui| self.screen.click(ui)) {
             Some(Action::Open(address)) => packs::open_uri(address),
             Some(Action::Quit) => event_loop.exit(),
             None => {}
@@ -119,8 +120,6 @@ impl ApplicationHandler for Missing {
                     Some(&self.gui.panorama),
                     None,
                     self.api,
-                    false,
-                    horizon_client::graphics::RayTracingMode::Auto,
                 )?;
                 Ok((window, renderer))
             });

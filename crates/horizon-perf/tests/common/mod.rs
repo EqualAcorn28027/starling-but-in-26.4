@@ -155,7 +155,6 @@ pub fn synthetic_fields() -> Vec<Field> {
                         wall_ms: 10.0,
                         cpu_ms: 9.0,
                         depth: d,
-                        cpu_unmeasured: false,
                     })
                     .collect(),
                 ..Default::default()

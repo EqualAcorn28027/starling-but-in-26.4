@@ -1,42 +1,6 @@
 use super::*;
 
 impl PlayerMotion {
-    /// `Player.tick`'s jump-trigger countdown and `LocalPlayer.aiStep`'s
-    /// creative-flight toggle. `vehicle_jumpable` is vanilla's
-    /// `getVehicle() == null || jumpableVehicle() != null`: a rider only
-    /// toggles flight on a jumpable mount. Returns the jump key last tick,
-    /// whether flight changed, and whether the toggle jumped from the ground
-    /// (the caller runs `jumpFromGround`).
-    pub fn creative_flight_toggle(
-        &mut self,
-        jumping: bool,
-        vehicle_jumpable: bool,
-    ) -> (bool, bool, bool) {
-        if self.jump_trigger_time > 0 {
-            self.jump_trigger_time -= 1;
-        }
-        let was_jumping = std::mem::replace(&mut self.was_jumping, jumping);
-        let flying_before = self.flying;
-        let mut jumped = false;
-        if self.spectator {
-            self.flying = true;
-            self.ground.on_ground = false;
-        } else if self.may_fly && !was_jumping && jumping && !self.was_auto_jump {
-            // `LocalPlayer.aiStep`: mayfly gates the flight toggle, not the
-            // flying state independently supplied by the server's abilities.
-            if self.jump_trigger_time == 0 {
-                self.jump_trigger_time = 7;
-            } else if vehicle_jumpable && !self.swimming {
-                self.flying = !self.flying;
-                if self.flying && self.ground.on_ground {
-                    jumped = true;
-                }
-                self.jump_trigger_time = 0;
-            }
-        }
-        (was_jumping, flying_before != self.flying, jumped)
-    }
-
     /// Explicit identity allocation for deterministic reference replay.
     pub fn with_attribute_identities(
         resources: &MotionResources,
@@ -52,7 +16,9 @@ impl PlayerMotion {
         )
         .map_err(attribute_error)?;
         Ok(Self {
-            random: crate::mobs::entity_random(0, position),
+            random: horizon_core::random::EntityRandom::own(crate::mobs::entity_random(
+                0, position,
+            )),
             health: crate::health::PlayerHealth::new(&resources.health, &mut attributes)?,
             status: crate::effects::StatusFlags::default(),
             impulse: ImpulseContext::default(),
@@ -102,16 +68,12 @@ impl PlayerMotion {
             shift_key_down: false,
             local_crouching: false,
             pose: crate::pose::Pose::Standing,
-            held_pose: false,
             dimensions: crate::pose::Pose::Standing.dimensions(1.0),
             size_answer: None,
             scale: 1.0,
             swimming: false,
             is_passenger: false,
             fire_ticks: -20,
-            silent: false,
-            glowing: false,
-            no_gravity: false,
             air: 300,
             respiration: 0,
             speed: 0.0,
@@ -131,7 +93,6 @@ impl PlayerMotion {
             teleported: false,
             teleported_delta: [false; 3],
             events: Vec::new(),
-            shoulder_removal_pending: false,
             attributes,
             fluids: PlayerFluids::default(),
             in_powder_snow: false,
@@ -139,7 +100,6 @@ impl PlayerMotion {
             ticks_frozen: 0,
             leather_boots: false,
             freeze_immune: false,
-            breathes_under_water: false,
             burn_from_stepping_immune: false,
             old_position: position,
             server_copy: false,
@@ -152,10 +112,7 @@ impl PlayerMotion {
             hurt_log: Vec::new(),
             attack_log: Vec::new(),
             border: None,
-            spawn_protection: None,
             collision_exclusions: Default::default(),
-            collision_reads: None,
-            inside_quiet: None,
         })
     }
 }

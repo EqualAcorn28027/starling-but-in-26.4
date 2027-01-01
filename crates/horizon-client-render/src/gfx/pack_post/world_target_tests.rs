@@ -55,16 +55,14 @@ fn a_pack_without_final_reads_the_replaced_world_colour() {
 #[test]
 fn a_scaled_picture_fills_the_whole_window() {
     let _gpu = crate::gfx::test_gpu::lock();
-    let Some(adapter) = crate::gfx::test_gpu::adapter() else {
+    let instance = crate::gfx::test_gpu::instance();
+    let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
         return;
     };
-    let Some((device, queue)) = crate::gfx::test_gpu::request_device(
-        &adapter,
-        &wgpu::DeviceDescriptor {
-            required_limits: adapter.limits(),
-            ..Default::default()
-        },
-    ) else {
+    let Ok((device, queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_limits: adapter.limits(),
+        ..Default::default()
+    })) else {
         return;
     };
     eprintln!("scaled picture adapter: {:?}", adapter.get_info());
@@ -111,16 +109,14 @@ fn a_scaled_picture_fills_the_whole_window() {
 }
 
 fn replacement(change: Change, final_shader: bool) {
-    let Some(adapter) = crate::gfx::test_gpu::adapter() else {
+    let instance = crate::gfx::test_gpu::instance();
+    let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
         return;
     };
-    let Some((device, queue)) = crate::gfx::test_gpu::request_device(
-        &adapter,
-        &wgpu::DeviceDescriptor {
-            required_limits: adapter.limits(),
-            ..Default::default()
-        },
-    ) else {
+    let Ok((device, queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_limits: adapter.limits(),
+        ..Default::default()
+    })) else {
         return;
     };
     eprintln!("world-target adapter: {:?}", adapter.get_info());
@@ -209,7 +205,6 @@ fn texture(device: &wgpu::Device, [width, height]: [u32; 2], format: T) -> wgpu:
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
-            texture_binding_view_dimension: None,
         })
         .create_view(&Default::default())
 }
@@ -355,7 +350,7 @@ fn render(
         size,
         window,
         &[],
-        &mut |_, _, _, _, _| {},
+        &mut |_, _, _, _| {},
     );
     encoder.copy_texture_to_buffer(
         screen.texture().as_image_copy(),
@@ -403,15 +398,12 @@ fn frame(hud: &HudBatch) -> Frame<'_> {
         bob: glam::Mat4::IDENTITY,
         spin: glam::Mat4::IDENTITY,
         sky: crate::environment::Sky::default(),
-        celestial_visibility: Default::default(),
         distance: 12.0,
         detail_distance: 12.0,
-        world_warp: None,
         depth_far: 1000.0,
         underwater: false,
         cave_culling: false,
         title: true,
-        gui_only: false,
         sky_blocked: false,
         skybox: false,
         end_sky: false,
@@ -424,7 +416,7 @@ fn frame(hud: &HudBatch) -> Frame<'_> {
         outline: Vec::new(),
         outline_after_terrain: false,
         outline_high_contrast: false,
-        look: Default::default(),
+        pvp: Default::default(),
         debug_lines: &[],
         debug_lines_on_top: &[],
         debug_crosshair: &[],
@@ -468,6 +460,7 @@ fn frame(hud: &HudBatch) -> Frame<'_> {
         block_flicker: 0.0,
         boss_darken: 0.0,
         menu_blur: None,
+        menu_blur_cache: false,
         chunk_fade: 0.0,
         post_effects: crate::post_chain::Request::none(),
     }

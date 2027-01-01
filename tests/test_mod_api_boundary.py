@@ -14,7 +14,7 @@ def api_files():
 def fragment_scope(path, scope):
     """Read the generator's restricted use/mod fragments at one lexical scope."""
     stack, lines = [], []
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in path.read_text().splitlines():
         module = re.fullmatch(r"\s*(?:pub(?:\([^)]*\))? )?mod (\w+) \{", line)
         if module:
             stack.append(module[1])
@@ -26,7 +26,7 @@ def fragment_scope(path, scope):
 
 
 def api_source(path):
-    return fragment_scope(path, ()) if path.parent.name == "exports" else path.read_text(encoding="utf-8")
+    return fragment_scope(path, ()) if path.parent.name == "exports" else path.read_text()
 
 
 def api_text():
@@ -35,7 +35,7 @@ def api_text():
 
 def pub_items(path):
     """Names of the top-level `pub` items of a rustfmt-formatted Rust file, `pub use` names included."""
-    text = path.read_text(encoding="utf-8")
+    text = path.read_text()
     declared = re.findall(r"^pub (?:unsafe )?(?:struct|enum|union|trait|type|fn|const|static|mod|macro) (\w+)", text, re.M)
     return set(declared) | use_names(text, path.parent.parent)
 
@@ -71,22 +71,22 @@ def domain_export_collisions(src):
     for path in sorted((src / "exports").glob("*.rs")):
         glob_domains.update(re.findall(r"pub use (\w+)::types::\*;", fragment_scope(path, ())))
     for path in [src / "lib.rs", *sorted((src / "exports").glob("*.rs"))]:
-        text = fragment_scope(path, ()) if path.parent.name == "exports" else path.read_text(encoding="utf-8")
+        text = fragment_scope(path, ()) if path.parent.name == "exports" else path.read_text()
         for domain in re.findall(r"pub use (\w+)::types::\*;", text):
             types = src / domain / "types.rs"
             for name in pub_items(types):
-                domains.setdefault(name, []).append(types.as_posix())
+                domains.setdefault(name, []).append(str(types))
         text = re.sub(r"pub use \w+::types::\*;", "", text)
         text = re.sub(r"pub use (\w+)::types::(\w+);",
                       lambda m: "" if m[1] in glob_domains and m[2] in pub_items(src / m[1] / "types.rs") else m[0], text)
         names = use_names(text, src) - {"*"}
         names |= set(re.findall(r"^pub (?:unsafe )?(?:struct|enum|union|trait|type|fn|const|static|mod) (\w+)", text, re.M))
         for name in names:
-            explicit.setdefault(name, []).append(path.as_posix())
+            explicit.setdefault(name, []).append(str(path))
     for path in sorted((src / "hooks").glob("*.rs")):
-        for name in re.findall(r"^    fn (\w+)\(", path.read_text(encoding="utf-8"), re.M):
+        for name in re.findall(r"^    fn (\w+)\(", path.read_text(), re.M):
             event = "".join(word[:1].upper() + word[1:] for word in name.split("_")) + "Event"
-            explicit.setdefault(event, []).append(path.as_posix() + " (generated event)")
+            explicit.setdefault(event, []).append(str(path) + " (generated event)")
     problems = []
     for name, locations in sorted(domains.items()):
         locations = locations + explicit.get(name, [])
@@ -153,13 +153,12 @@ class ModApiBoundaryTests(unittest.TestCase):
 
     def test_the_game_side_is_reached_only_through_private(self):
         # `built` holds copies under the API's own names, so it is left out.
-        private = re.sub(r"\npub mod built \{.*?\n\}\n", "\n", (API / "__private.rs").read_text(encoding="utf-8"),
-                         flags=re.S)
+        private = re.sub(r"\npub mod built \{.*?\n\}\n", "\n", (API / "__private.rs").read_text(), flags=re.S)
         fragments = sorted((API / "exports").glob("*.rs"))
         private += "\n" + "\n".join(fragment_scope(path, scope) for path in fragments
                                     for scope in [("__private",), ("__private", "game"),
                                                   ("__private", "reload"), ("__private", "wasm_host")])
-        api = (API / "lib.rs").read_text(encoding="utf-8") + "\n" + "\n".join(api_source(p) for p in fragments)
+        api = (API / "lib.rs").read_text() + "\n" + "\n".join(api_source(p) for p in fragments)
         self.assertEqual(game_side_api_names(api, private, API), set(), "a game-side item is re-exported as API")
 
     def test_a_game_side_name_behind_a_types_glob_is_caught(self):
@@ -188,24 +187,30 @@ class ModApiBoundaryTests(unittest.TestCase):
         self.assertEqual(unexplained, [], "move the item into `__private`, or add `// hidden: <why>`")
 
     def test_world_fluid_registration_uses_api_owned_values(self):
-        source = (API / "parts/fluids.rs").read_text(encoding="utf-8")
+        source = (API / "parts/fluids.rs").read_text()
         registrar = source.split("pub trait FluidsRegistrar {", 1)[1].split("\n}", 1)[0]
         # The generator consumes the trait signature as the mod-facing contract.
         self.assertNotIn("horizon_mod_package::", registrar)
         self.assertRegex(api_text(), r"pub struct WorldFluid\b")
 
     def test_fluid_model_collection_uses_api_owned_values(self):
-        source = (ROOT / "crates/horizon-client/src/game/native_hooks/register_fluid_models.rs").read_text(
-            encoding="utf-8")
+        source = (ROOT / "crates/horizon-client/src/game/native_hooks/register_fluid_models.rs").read_text()
         signature = source.split("fn native_register_fluid_models(", 1)[1].split(") {", 1)[0]
         # Collected hook fields are generated directly from this signature.
         self.assertNotIn("horizon_mod_package::", signature)
         self.assertRegex(api_text(), r"pub struct FluidModel\b")
 
+    def test_surfaces_stay_in_area_fragments(self):
+        for name in ["lib.rs", "__private.rs"]:
+            source = (API / name).read_text()
+            self.assertNotRegex(source, r"(?m)^\s*pub(?:\(crate\))? use ")
+            self.assertIn('include!(concat!(env!("OUT_DIR"), "/mod_api_exports_', source)
+        self.assertNotRegex((API / "lib.rs").read_text(), r"(?m)^(?:pub(?:\(crate\))? )?mod \w+;")
+
     def test_unhandled_arms_name_a_non_exhaustive_enum(self):
         text = api_text()
         for path in ROOT.glob("crates/horizon-client*/src/**/*.rs"):
-            for name in re.findall(r'unreachable!\("(\w+): unhandled variant"\)', path.read_text(encoding="utf-8")):
+            for name in re.findall(r'unreachable!\("(\w+): unhandled variant"\)', path.read_text()):
                 self.assertRegex(
                     text,
                     rf"#\[non_exhaustive\]\s*(?:#\[[^\n]*\]\s*)*pub enum {name}\b",

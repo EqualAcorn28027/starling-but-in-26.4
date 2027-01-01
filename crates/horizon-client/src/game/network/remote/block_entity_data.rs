@@ -12,6 +12,20 @@ impl Game<'_> {
         source: BlockEntityDataSource,
         tag: &Tag,
     ) {
+        // Starling: a content mod's machine (kinetics.rs). Its tag is kept as the chunk keeps the
+        // block entities it does not model, for the window to draw what the machine holds.
+        if kind == horizon_client::lan::chunks::MACHINE_ENTITY_TYPE {
+            if let Tag::Compound(fields) = tag
+                && !fields.is_empty()
+            {
+                let mut full = fields.clone();
+                for (k, v) in ["x", "y", "z"].into_iter().zip(pos) {
+                    full.insert(k.into(), Tag::Int(v));
+                }
+                crate::game::spill::put_saved_entity(&mut self.world, pos, Tag::Compound(full));
+            }
+            return;
+        }
         let key = (pos[0], pos[1], pos[2]);
         let Some(name) = self
             .remote
@@ -37,69 +51,30 @@ impl Game<'_> {
             }
             return;
         }
-        let block = self.world.block(pos[0], pos[1], pos[2]);
-        let block_name = &self.res.facts().get(block).name;
-        use horizon_client::block_entity_types::{WATER_CAULDRON, type_for};
-        if block_name.as_ref() == WATER_CAULDRON
-            && type_for(WATER_CAULDRON) == Some(name)
-            && matches!(tag, Tag::Compound(_) | Tag::End)
-            && self.world.is_loaded_at(pos[0], pos[1], pos[2])
-            && !self.world.block_entities.contains_key(&key)
-        {
-            self.world.block_entities.insert(
-                key,
-                BlockEntity::Mod(Box::new(horizon_client::containers::ModBlockEntity::new(
-                    name.to_owned(),
-                    Default::default(),
-                ))),
-            );
-        }
         let Tag::Compound(fields) = tag else {
             return;
         };
         // Only the declared type on one of its valid blocks accepts an update tag.
-        let mut changed = false;
-        if let Some(BlockEntity::Mod(m)) = self.world.block_entities.get_mut(&key)
-            && m.id() == name
-            && horizon_client::block_entity_types::valid(block_name, name) == Some(true)
-        {
-            let before = m.revision();
-            // The shapes it published for its block come beside the mod's fields: a
-            // record, or an empty compound for a clear. Anything else there is the mod's.
-            let shapes_key = horizon_client::containers::SHAPES_KEY.into();
-            let rest;
-            let fields = match fields.get(&shapes_key) {
-                Some(Tag::Compound(shapes))
-                    if shapes.is_empty()
-                        || horizon_client::containers::PublishedShapes::from_tag(shapes)
-                            .is_some() =>
-                {
-                    m.receive_shapes_tag(shapes);
-                    rest = {
-                        let mut rest = fields.clone();
-                        rest.remove(&shapes_key);
-                        rest
-                    };
-                    &rest
+        // Nothing is drawn from it yet, so its section stays as it is.
+        let block = self.world.block(pos[0], pos[1], pos[2]);
+        if let Some(BlockEntity::Mod(m)) = self.world.block_entities.get_mut(&key) {
+            if m.id() == name
+                && horizon_client::block_entity_types::valid(
+                    &self.res.facts().get(block).name,
+                    name,
+                ) == Some(true)
+            {
+                m.merge_update_tag(fields);
+                if source == BlockEntityDataSource::UpdatePacket || !fields.is_empty() {
+                    self.notify_block_entity_data_received(pos, source, fields);
                 }
-                _ => fields,
-            };
-            m.merge_update_tag(fields);
-            changed = m.revision() != before;
-            if source == BlockEntityDataSource::UpdatePacket || !fields.is_empty() {
-                self.notify_block_entity_data_received(pos, source, fields);
             }
-        }
-        if changed {
-            self.world.mark_block_dirty(pos[0], pos[1], pos[2]);
-        }
-        if let Some(BlockEntity::Mod(_)) = self.world.block_entities.get(&key) {
             return;
         }
         let Some(entity) = self.world.block_entities.get(&key) else {
             return;
         };
-        if entity.id() != name || fields.is_empty() && !matches!(entity, BlockEntity::Conduit(_)) {
+        if entity.id() != name || fields.is_empty() {
             return;
         }
         let mut full = fields.clone();

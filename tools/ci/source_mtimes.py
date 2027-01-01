@@ -20,22 +20,6 @@ import subprocess
 import time
 
 
-def load(snapshot):
-    """The last snapshot, or none: a partly restored or damaged one (a cache entry cut short) restores nothing, so
-    every input is dated now and Cargo rebuilds what it must, but the job goes on."""
-    try:
-        previous = json.loads(snapshot.read_text())
-    except FileNotFoundError:
-        return {}
-    except (OSError, ValueError):
-        previous = None
-    if isinstance(previous, dict) and all(isinstance(old, list) and len(old) == 2 and isinstance(old[0], str)
-                                          and isinstance(old[1], int) for old in previous.values()):
-        return previous
-    print(f"::warning::{snapshot.name} is damaged: ignored, every source file is dated now")
-    return {}
-
-
 def restore_and_snapshot(root, snapshot):
     # The object IDs describe the checkout only while its tracked inputs are clean.
     subprocess.run(["git", "diff", "--exit-code", "HEAD", "--"], cwd=root,
@@ -43,24 +27,21 @@ def restore_and_snapshot(root, snapshot):
     entries = subprocess.check_output(
         ["git", "ls-tree", "-r", "-t", "-z", "HEAD"], cwd=root,
     )
-    previous = load(snapshot)
-    root = str(root)
+    previous = json.loads(snapshot.read_text()) if snapshot.exists() else {}
     current = {}
     restored = 0
     for entry in entries.split(b"\0"):
         if not entry:
             continue
-        # Parse mode/kind/oid on bytes (ASCII); only names need decoding.
-        metadata, name = entry.split(b"\t", 1)
+        metadata, name = entry.decode("utf-8").split("\t", 1)
         mode, kind, oid = metadata.split()
         # Do not follow symlinks or enter submodules. Cargo's source files and
         # directory watches live in the checkout, not wherever a link points.
-        if kind == b"commit" or mode == b"120000":
+        if kind == "commit" or mode == "120000":
             continue
-        name = name.decode("utf-8")
-        identity = f"{mode.decode()} {oid.decode()}"
-        path = os.path.join(root, name)
-        stat = os.stat(path)
+        path = root / name
+        identity = f"{mode} {oid}"
+        stat = path.stat()
         old = previous.get(name)
         if old is not None and old[0] == identity:
             mtime = old[1]
@@ -70,11 +51,8 @@ def restore_and_snapshot(root, snapshot):
             # Changed inputs must be newer than its artifacts, not merely new
             # relative to this checkout's start time.
             mtime = time.time_ns()
-        if stat.st_mtime_ns != mtime:
-            os.utime(path, ns=(stat.st_atime_ns, mtime))
-        # Record the mtime just set (or already present) instead of re-statting:
-        # the snapshot only feeds the next run's utime, which requests it again.
-        current[name] = [identity, mtime]
+        os.utime(path, ns=(stat.st_atime_ns, mtime))
+        current[name] = [identity, path.stat().st_mtime_ns]
     snapshot.parent.mkdir(parents=True, exist_ok=True)
     snapshot.write_text(json.dumps(current, sort_keys=True) + "\n")
     print(f"Restored mtimes for {restored} unchanged Git files and trees out of {len(current)}")

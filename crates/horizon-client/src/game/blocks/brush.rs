@@ -37,14 +37,6 @@ fn completion_state(count: i32) -> i32 {
 
 pub(super) type Brushing = HashMap<[i32; 3], BrushState>;
 
-/// Tool source for [`Game::brush_block`]: either the live inventory slot held during item use
-/// or an explicit detached stack (or empty hand) supplied by a mod handle call.
-#[derive(Clone, Copy)]
-pub(super) enum BrushTool<'a> {
-    Slot(usize),
-    Explicit(Option<&'a horizon_client::items::ItemStack>),
-}
-
 impl Game<'_> {
     /// `BrushItem.onUseTick` for a brush used `ticks` ticks so far, the
     /// hand of `slot` acting.
@@ -67,7 +59,7 @@ impl Game<'_> {
         // we cannot trace here, so only the local aim runs the entity test.
         if self.forced_hit.is_none()
             && let Some((eye, _)) = self.aim()
-            && let Some((_, mob, _)) = self.mob_hit_within(self.block_interaction_range())
+            && let Some((_, mob, _)) = self.mob_hit_within(self.block_reach)
         {
             let block = (
                 hit.point[0] - eye[0],
@@ -109,7 +101,7 @@ impl Game<'_> {
         }
         let at = hit.pos.map(|v| f64::from(v) + 0.5);
         self.audio.play(sound, Some(at), 1.0, 1.0);
-        if brushable && self.brush_block(hit.pos, hit.face, BrushTool::Slot(slot), true) {
+        if brushable && self.brush_block(hit.pos, hit.face, slot) {
             self.damage_held(1);
         }
     }
@@ -151,13 +143,7 @@ impl Game<'_> {
     }
 
     /// `BrushableBlockEntity.brush`: whether the block changed (the brush wears).
-    pub(super) fn brush_block(
-        &mut self,
-        pos: [i32; 3],
-        face: [i32; 3],
-        tool: BrushTool<'_>,
-        with_player: bool,
-    ) -> bool {
+    fn brush_block(&mut self, pos: [i32; 3], face: [i32; 3], slot: usize) -> bool {
         let time = self.world.game_time;
         let mut brush = self.brushing.remove(&pos).unwrap_or_default();
         brush.hit_face.get_or_insert(face);
@@ -181,11 +167,11 @@ impl Game<'_> {
             return false;
         }
         brush.cooldown_ends_at = time + 10;
-        self.unpack_brush_loot(pos, with_player);
+        self.unpack_brush_loot(pos);
         let before = completion_state(brush.count);
         brush.count += 1;
         if brush.count >= 10 {
-            self.brushing_completed(pos, brush.hit_face, tool, with_player);
+            self.brushing_completed(pos, brush.hit_face, slot);
             return true;
         }
         self.schedule_brushable_tick(pos);
@@ -199,7 +185,7 @@ impl Game<'_> {
 
     /// `BrushableBlockEntity.unpackLootTable`: the table's roll becomes the
     /// block entity's item.
-    fn unpack_brush_loot(&mut self, pos: [i32; 3], with_player: bool) {
+    fn unpack_brush_loot(&mut self, pos: [i32; 3]) {
         let key = (pos[0], pos[1], pos[2]);
         let Some(BlockEntity::Brushable(b)) = self.world.block_entities.get(&key) else {
             return;
@@ -213,9 +199,7 @@ impl Game<'_> {
             &BlockEntity::Brushable(b.clone()),
             "minecraft:brushable_block",
         );
-        if with_player {
-            self.trigger_loot_table(&table);
-        }
+        self.trigger_loot_table(&table);
         let loot = self.server_loot.get();
         decorated_pot::unpack_loot(
             &mut tag,
@@ -223,30 +207,18 @@ impl Game<'_> {
             &mut self.world.random,
             &mut self.rand_sequences,
             self.level.seed,
-            |_| {},
         );
-        // The roll comes back as the saved tag's item: taken in against this world's prototypes.
-        let mut item = tag.get("item").and_then(save::item_from_nbt);
-        if let Some(stack) = item.as_mut() {
-            self.clean_stack(stack);
-        }
         if let Some(BlockEntity::Brushable(b)) = self.world.block_entities.get_mut(&key) {
             b.loot_table = tag.get("LootTable").cloned();
             b.table_seed_tag = tag.get("LootTableSeed").cloned();
-            b.item = item;
+            b.item = tag.get("item").and_then(save::item_from_nbt);
         }
-        self.world.mark_dirty((pos[0] >> 4, pos[2] >> 4));
+        self.world.modified.insert((pos[0] >> 4, pos[2] >> 4));
     }
 
     /// `BrushableBlockEntity.brushingCompleted`: the item drops out of the
     /// brushed face and the block turns into its sand or gravel.
-    fn brushing_completed(
-        &mut self,
-        pos: [i32; 3],
-        face: Option<[i32; 3]>,
-        tool: BrushTool<'_>,
-        with_player: bool,
-    ) {
+    fn brushing_completed(&mut self, pos: [i32; 3], face: Option<[i32; 3]>, slot: usize) {
         let state = self.world.block(pos[0], pos[1], pos[2]);
         let turns_into = match &*self.res.facts().get(state).name {
             "minecraft:suspicious_sand" => "minecraft:sand",
@@ -268,12 +240,9 @@ impl Game<'_> {
                 f64::from(pos[2] + face[2]) + 0.5,
             ];
             let mut drops = vec![item];
-            let tool = match tool {
-                BrushTool::Slot(slot) => self.stack_in(slot).cloned(),
-                BrushTool::Explicit(stack) => stack.cloned(),
-            };
+            let tool = self.stack_in(slot).cloned();
             let origin = pos.map(|c| f64::from(c) + 0.5);
-            let player = with_player.then(|| self.native_acting_id());
+            let player = Some(self.native_acting_id());
             self.native_use_drops(
                 "",
                 origin,
@@ -342,11 +311,7 @@ impl Game<'_> {
     /// `BrushableBlockRenderer`: reveal the item from the first brushed face.
     pub(super) fn brushable_geometry(&self, camera: glam::DVec3, out: &mut Vec<Vertex>) {
         use horizon_assets::item_model::DisplayContext;
-        for (key, entity) in self
-            .world
-            .block_entities
-            .listed(horizon_client::block_entities::Listed::Brushable)
-        {
+        for (key, entity) in &self.world.block_entities {
             let BlockEntity::Brushable(b) = entity else {
                 continue;
             };

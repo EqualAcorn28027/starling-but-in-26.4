@@ -11,8 +11,7 @@ pub trait Hooks {
         side = "server",
         contract = "collect",
         out = "conditions",
-        context = "registration",
-        neoforge = "RegisterEvent"
+        context = "registration"
     )]
     fn register_load_conditions();
 }

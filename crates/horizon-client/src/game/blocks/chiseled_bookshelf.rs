@@ -76,9 +76,11 @@ impl Game<'_> {
             } else {
                 "minecraft:block.chiseled_bookshelf.insert"
             };
-            let one = self.one_from_hand(&book);
-            self.bookshelf_items(pos)?[slot] = Some(one);
-            self.consume_held_for_transfer();
+            self.bookshelf_items(pos)?[slot] = Some(ItemStack {
+                count: 1,
+                ..book.clone()
+            });
+            self.consume_held();
             self.chiseled_bookshelf_update_state(pos, slot);
             self.audio.play(sound, Some(centre), 1.0, 1.0);
             return Some(Answer::Success);
@@ -86,29 +88,19 @@ impl Game<'_> {
         if !occupied {
             return Some(Answer::Consume);
         }
-        // Quarantine keeps a held book in its slot.
-        let kept = self.bookshelf_items(pos)?[slot].clone();
-        if kept.is_some_and(|book| self.quarantine_holds(&book)) {
-            return Some(Answer::Consume);
-        }
-        // removeBook: the book goes to the inventory, or is dropped. A slot the
-        // state calls occupied but that holds nothing still plays the pickup
-        // and posts `BLOCK_CHANGE`; only `removeItem`'s update needs a book.
         let retrieved = self.bookshelf_items(pos)?[slot].take();
-        if retrieved.is_some() {
-            self.chiseled_bookshelf_update_state(pos, slot);
-        }
+        self.chiseled_bookshelf_update_state(pos, slot);
         let sound = if retrieved
             .as_ref()
-            .is_some_and(|book| &*book.item == "minecraft:enchanted_book")
+            .is_some_and(|s| &*s.item == "minecraft:enchanted_book")
         {
             "minecraft:block.chiseled_bookshelf.pickup.enchanted"
         } else {
             "minecraft:block.chiseled_bookshelf.pickup"
         };
         self.audio.play(sound, Some(centre), 1.0, 1.0);
-        if let Some(book) = retrieved {
-            self.give_or_drop(book);
+        if let Some(retrieved) = retrieved {
+            self.give_or_drop(retrieved);
         }
         self.post_block_game_event("minecraft:block_change", pos, Some(Who::Player), None);
         Some(Answer::Success)
@@ -140,9 +132,8 @@ impl Game<'_> {
     /// `ChiseledBookShelfBlockEntity.updateState`: `slot` becomes the last
     /// one touched, the block state takes the slots' occupancy
     /// (`setBlockAndUpdate`) and `BLOCK_CHANGE` goes out.
-    pub(super) fn chiseled_bookshelf_update_state(&mut self, pos: [i32; 3], slot: usize) {
+    fn chiseled_bookshelf_update_state(&mut self, pos: [i32; 3], slot: usize) {
         let key = (pos[0], pos[1], pos[2]);
-        self.journal_block_entity(key);
         let Some(BlockEntity::ChiseledBookshelf(b)) = self.world.block_entities.get_mut(&key)
         else {
             return;
@@ -164,15 +155,9 @@ impl Game<'_> {
         let Some(new) = registry.id(&state) else {
             return;
         };
-        if self.transactions.is_empty() {
-            let at = BlockPos::new(pos[0], pos[1], pos[2]);
-            self.with_level(|b, level, ticks| {
-                b.set_block(level, ticks, at, new, flags::UPDATE_ALL)
-            });
-        } else {
-            self.journal_set_block(pos, new);
-        }
-        self.world.mark_dirty((pos[0] >> 4, pos[2] >> 4));
+        let at = BlockPos::new(pos[0], pos[1], pos[2]);
+        self.with_level(|b, level, ticks| b.set_block(level, ticks, at, new, flags::UPDATE_ALL));
+        self.world.modified.insert((pos[0] >> 4, pos[2] >> 4));
         self.post_block_game_event("minecraft:block_change", pos, None, Some(new));
     }
 
@@ -203,7 +188,3 @@ impl Game<'_> {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "tests/chiseled_bookshelf_tests.rs"]
-mod tests;

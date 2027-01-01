@@ -42,7 +42,6 @@ impl Menu {
         plan: &MenuPlacement,
         use_max: bool,
         allow_drop: bool,
-        locked: Option<usize>,
         guard: impl Fn() -> bool,
     ) -> Result<PostPlace, Refused> {
         self.touch();
@@ -67,7 +66,7 @@ impl Menu {
         let mut amounts: Vec<i32> = Vec::new();
         {
             let mut account = |stack: &ItemStack, simple: bool| -> Result<(), Refused> {
-                if simple && !usable_for_crafting(env.items, stack) {
+                if simple && !usable_for_crafting(stack) {
                     return Ok(());
                 }
                 let count = i32::try_from(stack.count.min(Self::max_stack(env, stack)))
@@ -91,12 +90,8 @@ impl Menu {
                 }
                 Ok(())
             };
-            for (slot, stack) in self.state.containers[PLAYER][..36].iter().enumerate() {
-                if Some(slot) != locked
-                    && let Some(stack) = stack
-                {
-                    account(stack, true)?;
-                }
+            for stack in self.state.containers[PLAYER][..36].iter().flatten() {
+                account(stack, true)?;
             }
             for stack in self.state.sources.iter().flatten().flatten() {
                 account(stack, true)?;
@@ -130,13 +125,11 @@ impl Menu {
                     })
                 })?;
         let mut next = self.clone();
-        // The container itself must neither supply ingredients nor receive returns.
-        let held = locked.map(|slot| (slot, next.state.containers[PLAYER][slot].take()));
         let dropped = next.state.dropped.len();
         for &slot in &plan.clear {
             if let Some(mut stack) = next.slot(slot).cloned() {
                 next.load_slot(slot, None);
-                next.place_back_except(env, &mut stack, locked);
+                next.place_back(env, &mut stack);
             }
         }
         if !guard() {
@@ -179,9 +172,6 @@ impl Menu {
                 compatible[candidate * ingredients.len() + ingredient]
             });
         if !raw_available {
-            if let Some((slot, stack)) = held {
-                next.state.containers[PLAYER][slot] = stack;
-            }
             if plan.virtual_result.is_some() {
                 next.recompute(env);
             }
@@ -191,7 +181,7 @@ impl Menu {
             self.install_state(next);
             return Ok(PostPlace::Ghost);
         }
-        let mut picker = Picker::new(&amounts, ingredients.len(), |candidate, ingredient| {
+        let mut picker = Picker::new(&mut amounts, ingredients.len(), |candidate, ingredient| {
             limits[candidate * ingredients.len() + ingredient]
         });
         let biggest = picker.try_pick_all(i32::MAX, None);
@@ -240,9 +230,6 @@ impl Menu {
                     ..prototype.clone()
                 }),
             );
-        }
-        if let Some((slot, stack)) = held {
-            next.state.containers[PLAYER][slot] = stack;
         }
         if plan.virtual_result.is_some() {
             next.recompute(env);

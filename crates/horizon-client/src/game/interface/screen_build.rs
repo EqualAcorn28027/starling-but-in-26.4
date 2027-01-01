@@ -1,7 +1,7 @@
 //! A screen's built state (`Screen.init`): made when the screen opens, remade
 //! when the window or the GUI scale resizes it, dropped when it closes.
 //!
-//! Step 1 of arismoko/horizon#903 put the seam in: every screen built `BuildLayout::Empty`,
+//! Step 1 of #903 put the seam in: every screen built `BuildLayout::Empty`,
 //! with the window's rectangle and nothing a screen drew or hit-tested.
 //! Step 2 moves the container screens onto it (`BuildLayout::Container`): the
 //! panel, the book and effect panels beside it, the creative tab rows and
@@ -303,11 +303,6 @@ impl ScreenBuild {
 pub(super) struct ScreenState {
     pub(super) observed: Option<ObservedScreen>,
     pub(super) build: ScreenBuildState,
-    /// Where client mods moved the open container screen's slots (`set_screen_slot`).
-    pub(super) slot_moves: super::screen_slot_moves::ScreenSlotMoves,
-    /// Control ids removed by `screen_init_post` listeners for the current
-    /// in-game screen initialization; cleared on every re-init.
-    pub(super) removed_children: std::collections::HashSet<String>,
 }
 
 /// One frame's `RenderInventoryMobEffects` answer and what it was taken for.
@@ -323,34 +318,12 @@ struct EffectsMemo {
     answer: EffectsLayout,
 }
 
-/// One frame's `screen_room` answer and the screen it was taken for: the
-/// layout's inputs ask it more than once a frame, the hook once.
-#[derive(Clone, Copy, PartialEq)]
-struct RoomMemo {
-    frame: u64,
-    screen: Screen,
-    room: f32,
-}
-
-/// The clickable buttons painted over one screen, in draw order.
-pub(super) struct DrawnScreenWidgets {
-    pub(super) id: &'static str,
-    pub(super) menu: Option<String>,
-    pub(super) menu_generation: Option<u64>,
-    pub(super) rect: [f32; 4],
-    pub(super) widgets: Vec<mod_api::Answered<mod_api::ScreenWidget>>,
-}
-
 /// The open screen's build and what it was made from.
 #[derive(Default)]
 pub(super) struct ScreenBuildState {
     current: Option<ScreenBuild>,
-    pub(super) drawn_widgets: std::cell::RefCell<Option<DrawnScreenWidgets>>,
-    pub(super) widget_render_canceled: std::cell::Cell<bool>,
     /// The frame's effects answer, while this frame asked for one.
     effects: std::cell::Cell<Option<EffectsMemo>>,
-    /// The frame's `screen_room` answer, while this frame asked for one.
-    room: std::cell::Cell<Option<RoomMemo>>,
     #[cfg(test)]
     builds: u32,
 }
@@ -359,16 +332,6 @@ impl ScreenBuildState {
     /// A fresh overlay instance must build even when its kind is unchanged.
     pub(super) fn reopened(&mut self) {
         self.current = None;
-        self.clear_drawn_widgets();
-    }
-
-    pub(super) fn clear_drawn_widgets(&self) {
-        self.drawn_widgets.borrow_mut().take();
-    }
-
-    /// The current build's GUI-scaled size, or `(0.0, 0.0)` when unbuilt.
-    pub(super) fn size(&self) -> (f32, f32) {
-        self.current.as_ref().map_or((0.0, 0.0), |b| b.size)
     }
 
     /// The answer this frame already took for `screen` in `space`, so a
@@ -398,23 +361,6 @@ impl ScreenBuildState {
             screen,
             space,
             answer,
-        }));
-    }
-
-    /// The room the mods asked this frame for `screen`, if they were asked.
-    pub(super) fn room_answer(&self, frame: u64, screen: Screen) -> Option<f32> {
-        self.room
-            .get()
-            .filter(|memo| memo.frame == frame && memo.screen == screen)
-            .map(|memo| memo.room)
-    }
-
-    /// Keeps this frame's room for the layout's other inputs in the same frame.
-    pub(super) fn keep_room_answer(&self, frame: u64, screen: Screen, room: f32) {
-        self.room.set(Some(RoomMemo {
-            frame,
-            screen,
-            room,
         }));
     }
 
@@ -454,11 +400,10 @@ impl ScreenBuildState {
         layout: Option<ScreenLayout>,
     ) {
         if !shown {
-            self.reopened();
+            self.current = None;
             return;
         }
         if self.needs_build(screen, shown, identity, gui) {
-            self.clear_drawn_widgets();
             self.current = Some(ScreenBuild::new(screen, identity, gui, layout));
             #[cfg(test)]
             {
@@ -518,6 +463,14 @@ impl Game<'_> {
         );
         let inputs = self.settings.gui_scale_inputs();
         let gui = GuiSize::new(framebuffer, inputs.requested, inputs.unicode);
+        #[cfg(target_os = "android")]
+        let gui = {
+            let batch = self.interface_batch(framebuffer);
+            GuiSize {
+                size: [batch.width as u32, batch.height as u32],
+                ..gui
+            }
+        };
         (framebuffer, gui)
     }
 
@@ -526,9 +479,6 @@ impl Game<'_> {
     /// and drops it when it closes. A frame that changes neither builds
     /// nothing, so `observe_screen` calls it every frame.
     pub(super) fn build_screen(&mut self) {
-        // The mods' slot moves take effect here, before the layout is compared, so
-        // a frame draws and hit-tests one layout; a closed screen's moves go.
-        self.commit_screen_slots();
         let shown =
             self.screen != Screen::Playing || self.title.is_some() || self.screen_over_playing();
         // Gui.setScreen: KeyMapping.releaseAll, as the screen or overlay opens.
@@ -556,10 +506,7 @@ impl Game<'_> {
         // the exclusion never disagree by a frame.
         let container = (shown && matches!(self.screen, Screen::Inventory | Screen::Creative))
             .then(|| {
-                let batch = horizon_client::hud::HudBatch::new(
-                    framebuffer,
-                    self.settings.gui_scale_inputs(),
-                );
+                let batch = self.interface_batch(framebuffer);
                 self.container_layout_inputs(&batch)
             });
         let container = container.and_then(|inputs| {
@@ -585,15 +532,8 @@ impl Game<'_> {
                                     && old.slot_inputs == inputs.slot_inputs
                             })
                 });
-            (!unchanged).then(|| {
-                self.build_container_layout(
-                    &horizon_client::hud::HudBatch::new(
-                        framebuffer,
-                        self.settings.gui_scale_inputs(),
-                    ),
-                    inputs,
-                )
-            })
+            (!unchanged)
+                .then(|| self.build_container_layout(&self.interface_batch(framebuffer), inputs))
         });
         // The pause menu's inputs can change while it is open: a server's
         // links or a custom-additions dialog arriving. Compare them here and
@@ -753,7 +693,7 @@ mod tests {
     /// `ChatScreen.init` and `InBedChatScreen.init` worked by hand for the
     /// test's 1280x720 window.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources and isolated homes"]
     fn the_chat_box_is_resized_by_the_build_not_the_draw() {
         crate::game::native_entity_refs::tests::with_game(|game| {
             use horizon_client::chat::{ChatAbilities, ChatScreen, ChatVisibility, Commands};
@@ -794,7 +734,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources and isolated homes"]
     fn production_screen_build_geometry() {
         crate::game::native_entity_refs::tests::with_game(|game| {
             game.screen = Screen::Inventory;
@@ -1236,7 +1176,7 @@ mod tests {
     /// then `observe_screen`): the effects hook still fires once, and the next
     /// frame fires it again. A mod's once-per-frame side effect stays once.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn the_effects_answer_is_taken_once_a_frame() {
         use mod_api::{ClientHost, Hooks, ModEntry, ScreenRenderInventoryMobEffectsEvent};
         use std::sync::{
@@ -1297,153 +1237,5 @@ mod tests {
                 assert_eq!(calls.load(Ordering::Relaxed), 2, "and only once");
             });
         });
-    }
-    #[test]
-    #[ignore = "daily"]
-    fn a_mods_room_moves_the_window_and_is_asked_once_a_frame() {
-        use horizon_client::hud::HudBatch;
-        use mod_api::{ClientHost, Hooks, ModEntry, ScreenRoomEvent};
-        use std::sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        };
-
-        struct Panel {
-            calls: Arc<AtomicUsize>,
-            width: Arc<AtomicUsize>,
-        }
-        #[mod_api::__subscriptions]
-        impl Hooks for Panel {
-            fn screen_room(&self, _: &dyn ClientHost, event: &mut ScreenRoomEvent<'_>) {
-                // The query sees the unreserved window, not the prior frame's shifted one.
-                assert_eq!(event.screen.rect[0], 125.0);
-                self.calls.fetch_add(1, Ordering::Relaxed);
-                event.right = event.right.max(self.width.load(Ordering::Relaxed) as f32);
-            }
-        }
-        let calls = Arc::new(AtomicUsize::new(0));
-        let width = Arc::new(AtomicUsize::new(149));
-        let mods: mod_api::Mods = vec![
-            ModEntry::new(
-                "small_panel",
-                Box::new(Panel {
-                    calls: calls.clone(),
-                    width: Arc::new(AtomicUsize::new(80)),
-                }),
-            ),
-            ModEntry::new(
-                "large_panel",
-                Box::new(Panel {
-                    calls: calls.clone(),
-                    width: width.clone(),
-                }),
-            ),
-        ]
-        .into();
-        mod_platform::testing::with_mods(mods, || {
-            crate::game::native_entity_refs::tests::with_client_game(|game| {
-                game.screen = Screen::Inventory;
-                game.container = None;
-                game.craft_size = 2;
-                game.level.recipe_book.open.fill(false);
-                game.settings.gui_scale = 3;
-                game.frames = 11;
-                game.build_screen();
-                let batch = HudBatch::new([1280, 720], game.settings.gui_scale_inputs());
-                assert_eq!(game.inventory_origin(&batch), (51.0, 37.0));
-                assert_eq!(
-                    game.screen_view(&batch, Screen::Inventory).rect,
-                    [51.0, 37.0, 176.0, 166.0]
-                );
-                let slot = game
-                    .built_container(&batch)
-                    .unwrap()
-                    .slots
-                    .iter()
-                    .find(|(id, _)| *id == 0)
-                    .unwrap()
-                    .1;
-                assert_eq!(slot, [58.0, 178.0, 18.0, 18.0]);
-                assert_eq!(game.slot_at(&batch, 59.0, 179.0), Some(0));
-                assert_eq!(game.slot_at(&batch, 133.0, 179.0), Some(4));
-                let builds = game.screen_state.build.builds;
-                assert_eq!(calls.load(Ordering::Relaxed), 2);
-                game.build_screen();
-                assert_eq!(calls.load(Ordering::Relaxed), 2);
-                assert_eq!(game.screen_state.build.builds, builds);
-                game.frames += 1;
-                game.build_screen();
-                assert_eq!(calls.load(Ordering::Relaxed), 4);
-                assert_eq!(game.screen_state.build.builds, builds);
-                width.store(100, Ordering::Relaxed);
-                game.frames += 1;
-                game.build_screen();
-                assert_eq!(game.inventory_origin(&batch), (75.0, 37.0));
-                assert_eq!(game.screen_state.build.builds, builds + 1);
-                assert_eq!(game.slot_at(&batch, 83.0, 179.0), Some(0));
-                assert_eq!(
-                    game.screen_view(&batch, Screen::Inventory).rect,
-                    [75.0, 37.0, 176.0, 166.0]
-                );
-            });
-        });
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn room_preserves_vanilla_thresholds_without_listeners_and_on_fit_refusal() {
-        use horizon_client::{hud::HudBatch, recipe_book::BookType};
-        use mod_api::{ClientHost, Hooks, ModEntry, ScreenRoomEvent};
-        struct Oversized;
-        #[mod_api::__subscriptions]
-        impl Hooks for Oversized {
-            fn screen_room(&self, _: &dyn ClientHost, event: &mut ScreenRoomEvent<'_>) {
-                event.right = event.right.max(1000.0);
-            }
-        }
-        // Both branches use the real game geometry and slots, not room_shift as an oracle.
-        for refuses in [false, true] {
-            let mods: mod_api::Mods = if refuses {
-                vec![ModEntry::new("oversized", Box::new(Oversized))].into()
-            } else {
-                Vec::<ModEntry>::new().into()
-            };
-            mod_platform::testing::with_mods(mods, || {
-                crate::game::native_entity_refs::tests::with_client_game(|game| {
-                    game.screen = Screen::Inventory;
-                    game.container = None;
-                    game.craft_size = 2;
-                    game.settings.gui_scale = 1;
-                    for (width, closed_x, open_x, book_x) in [
-                        (378, 101.0, 101.0, 115.0),
-                        (379, 101.0, 178.0, 30.0),
-                        (380, 102.0, 179.0, 30.0),
-                    ] {
-                        for open in [false, true] {
-                            game.frames += 1;
-                            game.level.recipe_book.open[BookType::Crafting.index()] = open;
-                            let batch =
-                                HudBatch::new([width, 240], game.settings.gui_scale_inputs());
-                            let layout = game.container_layout(&batch);
-                            let x = if open { open_x } else { closed_x };
-                            assert_eq!(layout.origin, (x, 37.0));
-                            assert_eq!(layout.book, open.then_some([book_x, 37.0, 147.0, 166.0]));
-                            assert_eq!(
-                                layout.slots.iter().find(|(id, _)| *id == 0).unwrap().1,
-                                [x + 7.0, 178.0, 18.0, 18.0]
-                            );
-                            assert_eq!(
-                                game.screen_view(&batch, Screen::Inventory).rect,
-                                [x, 37.0, 176.0, 166.0]
-                            );
-                            assert_eq!(
-                                game.slot_at(&batch, x + 8.0, 179.0),
-                                if open && width == 378 { None } else { Some(0) }
-                            );
-                        }
-                    }
-                });
-            });
-        }
     }
 }

@@ -275,11 +275,10 @@ impl Info {
     }
 }
 
-/// One `GameTestBatch`: vanilla's `BatchKey(environment, dimension)`.
+/// One `GameTestBatch`.
 pub(super) struct Batch {
     pub(super) index: i32,
     pub(super) environment: String,
-    pub(super) dim: Dim,
     pub(super) infos: Vec<Info>,
 }
 
@@ -310,9 +309,7 @@ impl RunnerOptions {
     }
 
     /// `/test verify`: `batcher(fromGameTestInfo(100))`, the grid for
-    /// existing tests too, `haltOnError`, `clearBetweenBatches`. The caller
-    /// binds `summary_source` to the command source (see
-    /// `track_and_start_verify`).
+    /// existing tests too, `haltOnError`, `clearBetweenBatches`.
     pub(super) fn verify(grid: Grid) -> Self {
         Self {
             halt_on_error: true,
@@ -334,37 +331,33 @@ struct Tracked {
     failed: bool,
 }
 
-/// `GameTestBatchFactory.fromGameTestInfo(size)`: batches keyed by
-/// `BatchKey(environment, dimension)`, `size` to a batch, so one batch
-/// never mixes dimensions (the environment activates in the batch's
-/// level).
+/// `GameTestBatchFactory.fromGameTestInfo(size)`: one batch per environment
+/// (and dimension), `size` to a batch.
 fn batch_infos(infos: Vec<Info>, size: usize) -> Vec<Batch> {
     let mut batches: Vec<Batch> = Vec::new();
-    let mut counts: Vec<((String, Dim), i32)> = Vec::new();
+    let mut counts: Vec<(String, i32)> = Vec::new();
     for info in infos {
         let env = info.def.environment.clone();
-        let dim = info.dim;
         let open = batches
             .iter_mut()
-            .find(|b| b.environment == env && b.dim == dim && b.infos.len() < size);
+            .find(|b| b.environment == env && b.infos.len() < size);
         if let Some(batch) = open {
             batch.infos.push(info);
             continue;
         }
-        let index = match counts.iter_mut().find(|(k, _)| *k == (env.clone(), dim)) {
+        let index = match counts.iter_mut().find(|(e, _)| *e == env) {
             Some((_, n)) => {
                 *n += 1;
                 *n
             }
             None => {
-                counts.push(((env.clone(), dim), 0));
+                counts.push((env.clone(), 0));
                 0
             }
         };
         batches.push(Batch {
             index,
             environment: env,
-            dim,
             infos: vec![info],
         });
     }
@@ -395,7 +388,6 @@ pub(super) fn verify_batches(infos: &[Info], mut next_id: impl FnMut() -> u32) -
             batches.push(Batch {
                 index: ordinal as i32,
                 environment: info.def.environment.clone(),
-                dim: info.dim,
                 infos: copies,
             });
         }
@@ -597,12 +589,9 @@ impl GameTests {
 }
 
 impl Game<'_> {
-    /// The source `trackAndStartRunner` binds its batch and summary
-    /// displayers to: the command's own source (the issuer, not an `execute
-    /// as` actor), with the player or guest who issued it as the recipient.
-    /// A block or cart source is no command-response recipient, so it
-    /// keeps the console path.
-    fn command_summary_source(&self) -> Option<SummarySource> {
+    /// `TestCommand.trackAndStartRunner`: command summaries retain their
+    /// original source. Test-block actions and verify keep their existing path.
+    pub(super) fn track_and_start_command_runner(&mut self, infos: Vec<Info>, grid: Grid) {
         let mut source = self.command_source.unwrap_or_else(|| self.player_source());
         let recipient = if self.console_broadcast.is_some() {
             None
@@ -616,24 +605,12 @@ impl Game<'_> {
         {
             source.entity = Some(Target::Guest(conn));
         }
-        (source.block.is_none() && source.cart.is_none())
-            .then_some(SummarySource { source, recipient })
-    }
-
-    /// `TestCommand.trackAndStartRunner`: command summaries retain their
-    /// original source. Test-block actions keep their existing path.
-    pub(super) fn track_and_start_command_runner(&mut self, infos: Vec<Info>, grid: Grid) {
         let mut options = RunnerOptions::new(false, Some(grid), true);
-        options.summary_source = self.command_summary_source();
+        // Block/cart output destinations retain the previous path; they are
+        // not player/console command-response recipients in this slice.
+        options.summary_source = (source.block.is_none() && source.cart.is_none())
+            .then_some(SummarySource { source, recipient });
         self.track_and_start_batches(batch_infos(infos, 50), options);
-    }
-
-    /// `TestCommand.verify`'s `trackAndStartRunner`: as a command runner's,
-    /// its summary displayers go to the command source.
-    pub(super) fn track_and_start_verify(&mut self, batches: Vec<Batch>, grid: Grid) {
-        let mut options = RunnerOptions::verify(grid);
-        options.summary_source = self.command_summary_source();
-        self.track_and_start_batches(batches, options);
     }
     // ---- GameTestRunner / GameTestTicker ----
 
@@ -756,12 +733,7 @@ impl Game<'_> {
             return;
         };
         let mut infos = std::mem::take(&mut batch.infos);
-        let (environment, batch_number, batch_dim) =
-            (batch.environment.clone(), batch.index, batch.dim);
-        // The batch's level: its dimension (`BatchKey`), for the
-        // environment's `withLevel` functions. Batches never mix
-        // dimensions (`batch_infos` keys by (environment, dimension);
-        // verify batches are copies of one test).
+        let (environment, batch_number) = (batch.environment.clone(), batch.index);
         // createStructuresForBatch: `StructureSpawner.IN_PLACE`.
         let mut spawned = Vec::new();
         for mut info in infos.drain(..) {
@@ -777,7 +749,7 @@ impl Game<'_> {
         self.end_test_environment();
         match self.test_environment(&environment) {
             Some(definition) => {
-                let activation = self.activate_test_environment(definition, batch_dim);
+                let activation = self.activate_test_environment(definition);
                 self.game_tests.environment = Some(activation);
             }
             None => log::error!("Missing test environment {environment}"),
@@ -1828,9 +1800,6 @@ pub(in crate::game) mod tests {
             None,
         )
         .unwrap();
-        game.reset_entity_residency();
-        game.native_lifecycle
-            .begin_open(mod_api::Authority::IntegratedServer);
         // Match the server fixture this replaces: commands can force this
         // resident column without starting terrain generation.
         game.world.chunks.insert(
@@ -1838,52 +1807,6 @@ pub(in crate::game) mod tests {
             std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
         );
         game
-    }
-
-    /// A game over the prepared resources at `root`, loaded with `role` for both
-    /// the resource load and the game's execution role, borrowing the caller's
-    /// resource slot. The caller declares the slot (as its first local) before
-    /// the returned game, so the loaded resources and the game drop together at
-    /// the end of the caller's scope instead of leaking for the life of the
-    /// test process. Tests that need a different load role than execution role,
-    /// or options tweaked before the game is made, load their resources
-    /// themselves and insert them into the same kind of slot.
-    pub(in crate::game) fn loaded_game<'a>(
-        resources: &'a mut Option<std::sync::Arc<crate::game::Resources>>,
-        root: std::path::PathBuf,
-        role: crate::game::execution_role::ExecutionRole,
-    ) -> Game<'a> {
-        use crate::game::*;
-        let settings = Settings::default();
-        let loaded = load_resources(
-            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            std::time::Instant::now(),
-            false,
-            role,
-            &Progress::new(),
-            &mut |_, _| unreachable!(),
-        )
-        .unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        options.execution_role = role;
-        let res = resources.insert(loaded.resources);
-        Game::new(
-            res,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.to_path_buf(),
-            )),
-            None,
-        )
-        .unwrap()
     }
 
     fn info(block_based: bool, max_ticks: i32, setup_ticks: i32) -> Info {
@@ -2030,7 +1953,7 @@ mod completed_test_coordinate_feedback_tests {
     use std::sync::Arc;
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES and scratch homes/cwd"]
     fn actual_completed_test_retains_player_source_for_coordinate_feedback() {
         let mut resources = None;
         let mut game = tests::server_game(&mut resources);
@@ -2199,7 +2122,7 @@ mod registered_game_test_tests {
         }
     }
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources"]
     fn registered_game_tests_report_pass_failure_and_unknown_in_real_level() {
         crate::game::native_entity_refs::tests::with_game(|game| {
             game.options.dedicated = Some(Vec::new());
@@ -2221,7 +2144,7 @@ mod registered_game_test_tests {
             let mods = vec![mod_api::ModEntry::new("example", hooks)];
             mod_platform::testing::with_mods(mods.into(), || {
                 game.native_register_game_tests(&mut functions);
-                game.snapshot_test_defs().unwrap();
+                game.snapshot_test_defs();
                 let registered = game.test_def("example:passing").unwrap();
                 assert!(registered.callback.is_some());
                 assert_eq!(registered.max_ticks, 100);

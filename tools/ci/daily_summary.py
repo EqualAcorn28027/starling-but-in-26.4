@@ -1,27 +1,30 @@
 #!/usr/bin/env python3
-"""The daily run's summary (.github/workflows/daily.yml): one issue per failing test.
+"""The daily run's summary (.github/workflows/daily.yml): the `daily-green` tag and one issue per failing test.
 
 Reads this run's jobs (names, conclusions and step names from the Actions API, never a log) and the legs' verdict
 files (tools/ci/ignored_tests.py --report: test identity, kind, panic location, policy file), then:
-- a failing test: files `Daily: <crate> <test>` (label `bug`) with its panic location and this run as the first
-  that saw it, or comments on the open one; when its newest issue was closed by a pull request or commit that is not in
-  this run's commit (a fix merged after the commit under test), it comments on that closed issue and leaves it closed
-  instead of filing a new one;
+- every leg green: moves the tag `daily-green` to the commit;
+- a failing test: files `Daily: <crate> <test>` (label `bug`) with its panic location, this run as the first that
+  saw it and the pull requests merged since the last green daily as suspects, or comments on the open one;
 - a leg that failed without a test name (build error, timeout, killed, cancelled, skipped, or a leg with no
   sanitised verdict): one issue per leg, `Daily: <leg> did not complete`, naming the failed steps and, for a shard,
   why each run stopped as its verdict file says (signal or exit status, memory peak and limit, wall time, the tests
-  still running past 60 s; stopped_text);
+  still running past 60 s; stopped_text); a leg whose red asks for an action is titled as that action (ACTIONS:
+  `Daily: update the machine sample for the mod API change`);
 - a test (or leg) green again: closes its open issue with a comment.
 A job it does not know, or an expected leg with no job, is a red leg ("did not report"), never green; so is a
 shard of the matrix (tools/ci/ignored_shards.py, which builds it) with no job of its name. Each comment
 names this run's URL, and none is posted twice for one run (a rerun of failed jobs, or a retry after a partial
 write, completes what is missing). `daily_summary.py --seen SHA` prints a completed real daily run of SHA, if any.
+`daily_summary.py --after JOB RESULT` reports a job that runs after the summary (the SDK's publish, `sdk-publish`) the
+same way: not `success` files or comments on `Daily: JOB did not complete`, naming its failed steps; `success` closes
+it.
 Only a run on refs/heads/main with DRY_RUN=false writes; otherwise it prints what it would do to the job summary.
 Lookups come first and fail the job on any API error (a rate limit included), so a failed lookup never files
 duplicates.
 
 Environment: GITHUB_REPOSITORY, GITHUB_RUN_ID, GITHUB_REF, GITHUB_SERVER_URL, GH_TOKEN, COMMIT, DRY_RUN,
-RESULTS (toJSON(needs)), REPORTS (the downloaded daily-report-* artifacts), GITHUB_STEP_SUMMARY.
+RESULTS (toJSON(needs)), REPORTS (the downloaded daily-report-* artifacts), GITHUB_STEP_SUMMARY, GITHUB_OUTPUT.
 """
 
 import datetime as dt
@@ -37,31 +40,37 @@ from pathlib import Path
 sys.path.append(str(Path(__file__).resolve().parents[2]))
 from tools.ci import ignored_shards  # noqa: E402
 
+TAG = "daily-green"
 LABEL = "bug"
 PREFIX = "Daily: "
 UNFINISHED = " did not complete"
-DISCLOSURE = "> 🤖 Filed by the daily run."
+DISCLOSURE = "> 🤖 Filed by Aria's agent swarm, Dyna, not by Aria."
 # daily.yml's leg jobs (each a called workflow), and the called workflows' own routing jobs, which test nothing.
-LEGS = ("shards", "wasm-mods", "fn-replace-check", "linkage", "windows-runtime-leases")
+LEGS = ("shards", "wasm-mods", "fn-replace-check", "linkage", "windows-runtime-leases", "machine-sample", "sdk")
+# Legs whose red is an action for someone, not a break: their one issue is titled as the action, and says what to do.
+ACTIONS = {
+    "machine-sample": ("update the machine sample for the mod API change",
+                       "arismoko/horizon-machine-sample, at the pin in `tools/ci/check_machine_sample.py`, no longer "
+                       "builds against this commit's mod API. Update the sample for the API change, then move the pin "
+                       "to the updated sample in a pull request here."),
+}
 HELPERS = ("plan", "route", "fresh", "gate")
-# Jobs of a called workflow that the daily run does not use: launcher-windows-check's push and pull-request tests,
-# and the wasm fixture, which needs the vanilla data and runs by dispatch only (wasm-mods.yml).
-NOT_DAILY = ("windows-runtime-leases / test", "wasm-mods / fixture")
+# Jobs of a called workflow that the daily run does not use: launcher-windows-check's push and pull-request tests.
+NOT_DAILY = ("windows-runtime-leases / test",)
+# The one green skip: the SDK build skips when sdk-<sha> already exists, which `sdk / fresh` found (it
+# succeeded). Any other skip of an expected job is red.
+FRESH = "sdk / fresh"
+# The wasm fixture step whose failures its verdict file names test by test.
+FIXTURE_TESTS_STEP = "Run the client tests that load the compiled fixture"
+MERGE = re.compile(r"^Merge pull request #(\d+) from ")
 MAX_PAGES = 100
-# How far back a closed issue's fix is looked for: a fix that merged after the commit under test is hours old.
-FIX_LOOKBACK = dt.timedelta(days=14)
-# What closed an issue: a pull request (its merge commit) or a commit that named it.
-CLOSER = """query($owner: String!, $name: String!, $number: Int!) {
-  repository(owner: $owner, name: $name) { issue(number: $number) {
-    timelineItems(itemTypes: [CLOSED_EVENT], last: 1) { nodes { ... on ClosedEvent {
-      closer { ... on PullRequest { mergeCommit { oid } } ... on Commit { oid } } } } } } }
-}"""
 
 
-def send(url, method, body, what):
-    """One GitHub HTTP call; any HTTP error (a rate limit included) ends the job."""
+def api(method, path, body=None):
+    """One GitHub REST call; any HTTP error (a rate limit included) ends the job."""
     request = urllib.request.Request(
-        url, method=method, data=json.dumps(body).encode() if body is not None else None,
+        f"https://api.github.com/repos/{os.environ['GITHUB_REPOSITORY']}/{path}", method=method,
+        data=json.dumps(body).encode() if body is not None else None,
         headers={"Authorization": f"Bearer {os.environ['GH_TOKEN']}", "Accept": "application/vnd.github+json",
                  "X-GitHub-Api-Version": "2022-11-28"})
     try:
@@ -69,24 +78,9 @@ def send(url, method, body, what):
             return json.load(response) if response.status != 204 else None
     except urllib.error.HTTPError as error:
         remaining = error.headers.get("x-ratelimit-remaining")
-        sys.exit(f"::error::GitHub refused {what}: HTTP {error.code}"
+        sys.exit(f"::error::GitHub refused {method} {path}: HTTP {error.code}"
                  + (" (rate limit exhausted)" if remaining == "0" else "")
                  + "; nothing more is written, so no duplicate issue can follow")
-
-
-def api(method, path, body=None):
-    """One GitHub REST call on this repository."""
-    return send(f"https://api.github.com/repos/{os.environ['GITHUB_REPOSITORY']}/{path}", method, body,
-                f"{method} {path}")
-
-
-def graphql(query, variables):
-    """One GitHub GraphQL query; an error in its answer ends the job like an HTTP error."""
-    answer = send("https://api.github.com/graphql", "POST", {"query": query, "variables": variables}, "a GraphQL query")
-    if answer.get("errors"):
-        sys.exit(f"::error::GitHub refused a GraphQL query: {answer['errors'][0].get('message')}; "
-                 "nothing more is written, so no duplicate issue can follow")
-    return answer["data"]
 
 
 def pages(call, path, key=None):
@@ -112,11 +106,12 @@ def expected_shards():
     """The `shards` leg's matrix jobs the daily run must have, from the matrix's own source
     (tools/ci/ignored_shards.py --matrix --all): every package shard and every daily-rows leg."""
     return [f"shards / ignored-tests-shards ({shard})"
-            for shard in [*ignored_shards.expand(ignored_shards.SHARDS), *(leg for workspace in ignored_shards.WORKSPACES for leg in ignored_shards.daily_rows_leg_names(workspace))]]
+            for shard in [*ignored_shards.expand(ignored_shards.SHARDS), *ignored_shards.DAILY_ROWS_LEGS.values()]]
 
 
-def job_green(job):
-    return job["conclusion"] == "success"
+def job_green(job, fresh_ok):
+    return job["conclusion"] == "success" or (
+        job["conclusion"] == "skipped" and job["name"].startswith("sdk / ") and fresh_ok)
 
 
 def failed_helpers(jobs):
@@ -135,17 +130,20 @@ def failed_steps(job):
 
 
 def report_for(job, reports):
-    """The verdict file a leg job wrote: a shard's names its shard."""
+    """The verdict file a leg job wrote: a shard's names its shard, the fixture's its `needs` variable."""
     name = job["name"]
     for report in reports:
         if any(name.endswith(f"({shard})") for shard in report.get("shards", ())):
+            return report
+        if report.get("needs") and name == "wasm-mods / fixture":
             return report
     return None
 
 
 def known(name):
     """daily.yml's own jobs and its legs' jobs; any other job is one the summary cannot judge."""
-    return (name in ("resolve", "schedule-dispatch") or name.startswith("summary ")
+    return (name in ("resolve", "schedule-dispatch", "sdk-publish-report")
+            or name.startswith(("summary ", "nightly / ", "sdk-publish / "))
             or name.split(" / ", 1)[0] in LEGS and " / " in name)
 
 
@@ -209,12 +207,13 @@ def verdicts(jobs, reports, results):
     A failing test is a dict of package, test, kind, panic, policy and leg; an unfinished leg is (leg, conclusion,
     failed steps, reason). Green means every leg job and every called workflow concluded success."""
     tests, unfinished, passed, green_legs = [], [], set(), set()
+    fresh_ok = any(job["name"] == FRESH and job["conclusion"] == "success" for job in jobs)
     helpers = failed_helpers(jobs)
     for job in leg_jobs(jobs):
         report = report_for(job, reports)
         if report:
             passed |= {(item["package"], item["test"]) for item in report["passed"]}
-        if job_green(job):
+        if job_green(job, fresh_ok):
             green_legs.add(job["name"])
             continue
         if job["conclusion"] == "skipped" and job["name"].split(" / ", 1)[0] in helpers:
@@ -232,6 +231,8 @@ def verdicts(jobs, reports, results):
                           if report["incomplete"] else
                           "failed tests whose names are withheld" if problems else "failed outside its tests")
                 unfinished.append((job["name"], job["conclusion"], steps, reason))
+        elif job["name"] == "wasm-mods / fixture" and steps == [FIXTURE_TESTS_STEP] and by_name:
+            tests += by_name
         else:
             unfinished.append((job["name"], job["conclusion"], steps, "failed at the steps named"))
     for job in jobs:
@@ -257,8 +258,26 @@ def verdicts(jobs, reports, results):
             unfinished.append((leg, result, [], "did not complete, and no job or test of it says why"))
         elif result == "success" and not accounted:
             green_legs.add(leg)  # a whole leg that reported and passed closes its leg-level issue
+    green = (all(results.get(leg, {}).get("result") == "success" for leg in LEGS)
+             and all(job_green(job, fresh_ok) for job in leg_jobs(jobs)) and not tests and not unfinished)
     failing = {(item["package"], item["test"]) for item in tests}
-    return tests, unfinished, passed - failing, green_legs
+    return tests, unfinished, passed - failing, green_legs, green
+
+
+def suspects(commit, git):
+    """The pull requests merged since the last green daily (`daily-green..commit`), or None with no green daily yet."""
+    if git("rev-parse", "--verify", "--quiet", f"refs/tags/{TAG}^{{commit}}") is None:
+        return None
+    log = git("log", "--merges", "--format=%s", f"refs/tags/{TAG}..{commit}") or ""
+    return sorted({int(found[1]) for line in log.splitlines() if (found := MERGE.match(line))})
+
+
+def suspect_line(numbers, commit):
+    if numbers is None:
+        return f"Suspects: no daily run has been green yet, so every merge before `{commit[:9]}` is a suspect."
+    if not numbers:
+        return f"Suspects: no pull request merged between `{TAG}` and `{commit[:9]}` (a direct push or an older break)."
+    return f"Suspects, merged since the last green daily (`{TAG}`..`{commit[:9]}`): " + ", ".join(f"#{n}" for n in numbers)
 
 
 def test_title(item):
@@ -266,7 +285,8 @@ def test_title(item):
 
 
 def leg_title(leg):
-    return f"{PREFIX}{leg}{UNFINISHED}"
+    action = ACTIONS.get(leg.split(" / ", 1)[0])
+    return f"{PREFIX}{action[0]}" if action else f"{PREFIX}{leg}{UNFINISHED}"
 
 
 def detail(item):
@@ -282,45 +302,18 @@ def detail(item):
 
 def leg_detail(leg, conclusion, steps, reason):
     named_steps = ", ".join(f"`{step}`" for step in steps) or "none recorded"
-    return f"Leg `{leg}` ended `{conclusion}`: {reason}. Failed steps: {named_steps}."
+    action = ACTIONS.get(leg.split(" / ", 1)[0])
+    return ((f"{action[1]}\n\n" if action else "")
+            + f"Leg `{leg}` ended `{conclusion}`: {reason}. Failed steps: {named_steps}.")
 
 
-def fixes_after(commit, titles, call, query, contains=None):
-    """title -> (number, fix) for each red title with no open issue whose newest closed issue was closed by a pull
-    request or commit `fix` that `commit` does not contain: the fix merged after the commit this run tested.
-    `contains(fix, commit)` answers True/False, or None when git cannot say; that is not evidence about the fix."""
-    contains = contains or contains_fix
-    if not titles:
-        return {}
-    since = (dt.datetime.now(dt.timezone.utc) - FIX_LOOKBACK).date().isoformat()
-    newest = {}
-    for issue in pages(call, f"issues?state=closed&labels={LABEL}&since={since}"):
-        if "pull_request" not in issue and issue["title"] in titles:
-            newest[issue["title"]] = max(newest.get(issue["title"], 0), issue["number"])
-    owner, name = os.environ["GITHUB_REPOSITORY"].split("/")
-    fixes = {}
-    for title, number in sorted(newest.items()):
-        nodes = query(CLOSER, {"owner": owner, "name": name, "number": number})["repository"]["issue"][
-            "timelineItems"]["nodes"]
-        closer = (nodes[-1].get("closer") if nodes else None) or {}
-        fix = (closer.get("mergeCommit") or {}).get("oid") or closer.get("oid")
-        if not fix:
-            continue
-        answer = contains(fix, commit)
-        if answer is None:
-            sys.exit(f"::error::git could not say whether `{commit[:9]}` contains the fix `{fix[:9]}`; nothing more "
-                     "is written, so a regression issue is never skipped on a git error")
-        # A commit the checkout does not hold is not in `commit` either: the checkout holds all of its history.
-        if not answer:
-            fixes[title] = (number, fix)
-    return fixes
-
-
-def plan(commit, run_url, tests, unfinished, passed, green_legs, open_issues, fixes=None):
-    """Every write this run makes, in order: ("create", title, body) / ("comment", number, title, body)
-    / ("close", number, title, body). `fixes` (fixes_after) holds the closed issues whose fix this commit predates."""
-    fixes = fixes or {}
+def plan(commit, run_url, tests, unfinished, passed, green_legs, green, open_issues, numbers):
+    """Every write this run makes, in order: ("tag", sha) / ("create", title, body) / ("comment", number, title, body)
+    / ("close", number, title, body)."""
     actions = []
+    if green:
+        actions.append(("tag", commit))
+    line = suspect_line(numbers, commit)
     reds = [(test_title(item), detail(item)) for item in tests]
     reds += [(leg_title(leg), leg_detail(leg, conclusion, steps, reason)) for leg, conclusion, steps, reason in unfinished]
     filed = set()
@@ -330,22 +323,20 @@ def plan(commit, run_url, tests, unfinished, passed, green_legs, open_issues, fi
         filed.add(title)
         if title in open_issues:
             actions.append(("comment", open_issues[title], title,
-                            f"🤖 Agent: {red_marks(run_url)[1]} on `{commit[:9]}`.\n\n{text}\n"))
-        elif title in fixes:
-            number, fix = fixes[title]
-            actions.append(("comment", number, title,
-                            f"🤖 Agent: {red_marks(run_url)[1]} on `{commit[:9]}`, which predates the fix `{fix[:9]}`"
-                            f" that closed this issue; it stays closed.\n\n{text}\n"))
+                            f"🤖 Agent: {red_marks(run_url)[1]} on `{commit[:9]}`.\n\n{text}\n\n{line}\n"))
         else:
             actions.append(("create", title,
                             f"{DISCLOSURE}\n\n{text}\n\n{red_marks(run_url)[0]} on `{commit[:9]}`.\n\n"
-                            f"This issue gets a comment from each later daily run that still sees it and is "
+                            f"{line}\n\nThis issue gets a comment from each later daily run that still sees it and is "
                             "closed by the first that does not.\n"))
     for title, number in sorted(open_issues.items()):
         if title in filed:
             continue
         rest = title[len(PREFIX):]
-        if rest.endswith(UNFINISHED):
+        acted = [leg for leg, (action, _) in ACTIONS.items() if action == rest]
+        if acted:
+            back = acted[0] in green_legs or any(name.startswith(f"{acted[0]} / ") for name in green_legs)
+        elif rest.endswith(UNFINISHED):
             back = rest[:-len(UNFINISHED)] in green_legs
         else:
             package, _, test = rest.partition(" ")
@@ -359,11 +350,15 @@ def plan(commit, run_url, tests, unfinished, passed, green_legs, open_issues, fi
 def render(actions, writes):
     lead = "## Daily summary" + ("" if writes else " (dry run: nothing written)")
     lines = [lead, ""]
+    if any(action[0] == "tag" for action in actions):
+        lines.append("Every leg is green: then publish the nightly of this commit (release.yml, kind nightly).")
     if not actions:
         lines.append("Nothing to do: no leg is red and no open daily issue went green.")
     for action in actions:
-        verb = {"create": "File", "comment": "Comment on", "close": "Close"}[action[0]]
-        if action[0] == "create":
+        verb = {"tag": "Move", "create": "File", "comment": "Comment on", "close": "Close"}[action[0]]
+        if action[0] == "tag":
+            lines.append(f"- {verb} `{TAG}` to `{action[1]}`")
+        elif action[0] == "create":
             lines += [f"- {verb} **{action[1]}**", "", "  " + action[2].strip().replace("\n", "\n  "), ""]
         else:
             lines += [f"- {verb} #{action[1]} **{action[2]}**", "", "  " + action[3].strip().replace("\n", "\n  "), ""]
@@ -389,7 +384,13 @@ def already_said(number, marks, call):
 
 def apply(actions, call, run_url):
     for action in actions:
-        if action[0] == "create":
+        if action[0] == "tag":
+            # Force-update the one tag; create it the first time.
+            if any(ref["ref"] == f"refs/tags/{TAG}" for ref in call("GET", f"git/matching-refs/tags/{TAG}")):
+                call("PATCH", f"git/refs/tags/{TAG}", {"sha": action[1], "force": True})
+            else:
+                call("POST", "git/refs", {"ref": f"refs/tags/{TAG}", "sha": action[1]})
+        elif action[0] == "create":
             call("POST", "issues", {"title": action[1], "body": action[2], "labels": [LABEL]})
         elif action[0] == "comment":
             if not already_said(action[1], red_marks(run_url), call):
@@ -400,35 +401,62 @@ def apply(actions, call, run_url):
             call("PATCH", f"issues/{action[1]}", {"state": "closed", "state_reason": "completed"})
 
 
-def contains_fix(fix, commit):
-    """True when `commit` already holds `fix`; False when it does not; None when git could not answer.
-    `git merge-base --is-ancestor` exits 0 for an ancestor, 1 for a non-ancestor and 128+ for an error."""
-    result = subprocess.run(["git", "merge-base", "--is-ancestor", fix, commit], capture_output=True, text=True)
-    if result.returncode == 0:
-        return True
-    return False if result.returncode == 1 else None
+def git(*args):
+    result = subprocess.run(["git", *args], capture_output=True, text=True)
+    return result.stdout.strip() if result.returncode == 0 else None
 
 
-def main(call=api, run_git=contains_fix, query=graphql):
+def main(call=api, run_git=git):
     env = os.environ
     commit = env["COMMIT"]
     # Only main writes, whatever the input says: a branch's run is always a dry run.
     writes = env.get("GITHUB_REF") == "refs/heads/main" and env.get("DRY_RUN") == "false"
     run_url = f"{env.get('GITHUB_SERVER_URL', 'https://github.com')}/{env['GITHUB_REPOSITORY']}/actions/runs/{env['GITHUB_RUN_ID']}"
-    reports = [json.loads(path.read_text(encoding="utf-8")) for path in sorted(Path(env["REPORTS"]).glob("*/*.json"))] \
+    reports = [json.loads(path.read_text()) for path in sorted(Path(env["REPORTS"]).glob("*/*.json"))] \
         if Path(env.get("REPORTS", "")).is_dir() else []
     jobs = pages(call, f"actions/runs/{env['GITHUB_RUN_ID']}/jobs?filter=latest", "jobs")
-    tests, unfinished, passed, green_legs = verdicts(jobs, reports, json.loads(env["RESULTS"]))
+    tests, unfinished, passed, green_legs, green = verdicts(jobs, reports, json.loads(env["RESULTS"]))
     open_issues = {issue["title"]: issue["number"]
                    for issue in pages(call, f"issues?state=open&labels={LABEL}")
                    if "pull_request" not in issue and issue["title"].startswith(PREFIX)}
-    reds = {test_title(item) for item in tests} | {leg_title(leg) for leg, *_ in unfinished}
-    fixes = fixes_after(commit, reds - open_issues.keys(), call, query, run_git)
-    actions = plan(commit, run_url, tests, unfinished, passed, green_legs, open_issues, fixes)
+    numbers = suspects(commit, run_git) if tests or unfinished else []
+    actions = plan(commit, run_url, tests, unfinished, passed, green_legs, green, open_issues, numbers)
     text = render(actions, writes)
     print(text)
     if env.get("GITHUB_STEP_SUMMARY"):
-        with open(env["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+        with open(env["GITHUB_STEP_SUMMARY"], "a") as summary:
+            summary.write(text)
+    if env.get("GITHUB_OUTPUT"):
+        with open(env["GITHUB_OUTPUT"], "a") as out:
+            out.write(f"green={str(green).lower()}\n")
+    if writes:
+        apply(actions, call, run_url)
+    return 0
+
+
+def after(name, result, call=api, run_git=git):
+    """Reports the job `name` that ran after the summary, which concluded `result` (`needs.<name>.result`): one
+    issue for it while it fails, closed by its next success. Writes only where the summary would."""
+    env = os.environ
+    writes = env.get("GITHUB_REF") == "refs/heads/main" and env.get("DRY_RUN") == "false"
+    run_url = f"{env.get('GITHUB_SERVER_URL', 'https://github.com')}/{env['GITHUB_REPOSITORY']}/actions/runs/{env['GITHUB_RUN_ID']}"
+    commit = env["COMMIT"]
+    open_issues = {issue["title"]: issue["number"]
+                   for issue in pages(call, f"issues?state=open&labels={LABEL}")
+                   if "pull_request" not in issue and issue["title"] == leg_title(name)}
+    if result == "success":
+        actions = plan(commit, run_url, [], [], set(), {name}, False, open_issues, [])
+    else:
+        jobs = pages(call, f"actions/runs/{env['GITHUB_RUN_ID']}/jobs?filter=latest", "jobs")
+        steps = [f"{job['name']}: {step}" for job in jobs if job["name"].startswith(f"{name} / ")
+                 for step in failed_steps(job)]
+        unfinished = [(name, result, steps, "nothing was published, so no Nightly follows")]
+        actions = plan(commit, run_url, [], unfinished, set(), set(), False, open_issues,
+                       suspects(commit, run_git))
+    text = render(actions, writes)
+    print(text)
+    if env.get("GITHUB_STEP_SUMMARY"):
+        with open(env["GITHUB_STEP_SUMMARY"], "a") as summary:
             summary.write(text)
     if writes:
         apply(actions, call, run_url)
@@ -453,4 +481,6 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["--seen"]:
         print(seen(sys.argv[2]))
         sys.exit(0)
+    if sys.argv[1:2] == ["--after"]:
+        sys.exit(after(sys.argv[2], sys.argv[3]))
     sys.exit(main())

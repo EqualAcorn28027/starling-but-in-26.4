@@ -4,6 +4,7 @@
 pub mod content;
 pub mod dependencies;
 pub mod enabled;
+pub mod fetch;
 pub mod game_identity;
 #[cfg(all(
     feature = "runtime-process",
@@ -15,8 +16,6 @@ pub mod icon;
 pub mod index;
 pub mod install_lock;
 pub mod internals;
-#[cfg(all(windows, feature = "junction"))]
-pub mod junction;
 pub mod layouts;
 #[cfg(all(
     feature = "runtime-process",
@@ -36,8 +35,6 @@ pub mod packages;
 pub mod runtime;
 #[cfg(feature = "runtime-process")]
 pub mod runtime_leases;
-#[cfg(feature = "scan")]
-pub mod scan;
 pub mod sdk;
 pub mod selection;
 
@@ -48,4 +45,4 @@ pub use manifest::{Capability, Manifest, Package, find};
 #[cfg(feature = "prebuilt")]
 pub use mod_surface;
 /// The SDK's build-pinned data files and their common header.
-pub use mod_surface::build_data;
+pub use point_shape::build_data;

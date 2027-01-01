@@ -1,4 +1,4 @@
-//! `LivingRef` line of sight, random teleport and the box of a pose (arismoko/horizon#944):
+//! `LivingRef` line of sight, random teleport and the box of a pose (#944):
 //! the engine's own clip and `randomTeleport` paths, for players and mobs
 //! alike.
 use super::{Game, commands::Target};
@@ -93,7 +93,7 @@ impl Game<'_> {
                 Some([dims.0, dims.1, dims.2].map(|v| f64::from(v as f32 * scale)))
             }
             Target::Dragon(id) => {
-                self.dragon.get(id)?;
+                self.dragon.as_ref().filter(|d| d.id == id)?;
                 // EntityTypes.ENDER_DRAGON: scalable(16, 8), default eye
                 // height 8 * 0.85. Dragons are not in the ordinary mob table.
                 let scale = self.native_target_attribute(
@@ -157,7 +157,6 @@ impl Game<'_> {
                         &w,
                         at,
                         avoid,
-                        true,
                         &mut events,
                     );
                     teleported = moved.then_some((from, m.position));
@@ -170,12 +169,6 @@ impl Game<'_> {
                 if let Some((from, to)) = teleported {
                     let (from, to) = ([from.x, from.y, from.z], [to.x, to.y, to.z]);
                     self.entity_section_moved(id, Some(from), to);
-                    // `Entity.teleport` walks no distance: no STEP from where
-                    // it was (as `/tp` does through `place_teleport_in_level`).
-                    if let Some(m) = self.mobs.iter().find(|m| m.id == id && !m.removed) {
-                        let at = m.position;
-                        self.sculk_mob_teleported(id, at);
-                    }
                 }
                 moved
             }
@@ -192,7 +185,7 @@ pub(in crate::game) mod tests {
     use mod_api::PathType;
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources"]
     fn pose_regression_dying_avatar_is_fixed() {
         with_game(|game| {
             let ty = game
@@ -212,7 +205,7 @@ pub(in crate::game) mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources"]
     fn pose_regression_sleeping_stand() {
         with_game(|game| {
             game.armor_stands
@@ -230,7 +223,7 @@ pub(in crate::game) mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources"]
     fn pose_regression_dragon_dimensions() {
         with_game(|game| {
             let mut dragon = super::super::dragon::Dragon::new(Vec3::ZERO, 0.0, 0);
@@ -263,7 +256,7 @@ pub(in crate::game) mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources"]
     fn pose_regression_scaled_stand() {
         with_game(|game| {
             game.armor_stands
@@ -296,7 +289,7 @@ pub(in crate::game) mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources"]
     fn pose_regression_scaled_digging_warden_is_fixed() {
         with_game(|game| {
             let ty = game
@@ -349,7 +342,7 @@ pub(in crate::game) mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn line_of_sight_follows_the_blocks_between() {
         with_game(|game| {
             floor_and_zombies(game);
@@ -376,7 +369,7 @@ pub(in crate::game) mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn random_teleport_drops_to_the_ground_and_honours_the_avoid_tag() {
         crate::game::entity::taken_pass_tests::in_both_dimensions(|game, balance| {
             floor_and_zombies(game);
@@ -419,7 +412,7 @@ pub(in crate::game) mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn dimensions_follow_the_pose_asked() {
         use super::super::lan::LanSettings;
         use horizon_client::lan::{Joined, NetConfig, PlayerSender, guest::Guest, hub::HubConfig};
@@ -454,7 +447,6 @@ pub(in crate::game) mod tests {
                 max_players: 2,
                 integrated: true,
                 levels: game.level_shapes,
-                level_seeds: game.levels.runtime.seeds(),
             };
             game.lan_host(settings, net, config).unwrap();
             let (tx, _rx) = std::sync::mpsc::channel();
@@ -522,7 +514,7 @@ pub(in crate::game) mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn camel_sitting_is_lower_even_while_standing() {
         with_game(|game| {
             floor_and_zombies(game);
@@ -558,7 +550,7 @@ pub(in crate::game) mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn goat_long_jump_scales_the_box_by_seven_tenths() {
         with_game(|game| {
             floor_and_zombies(game);
@@ -583,7 +575,7 @@ pub(in crate::game) mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn warden_digging_answers_low_in_every_pose() {
         with_game(|game| {
             floor_and_zombies(game);
@@ -614,7 +606,7 @@ pub(in crate::game) mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn villager_sleeping_answers_the_sleeping_box() {
         with_game(|game| {
             floor_and_zombies(game);
@@ -649,7 +641,7 @@ pub(in crate::game) mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn no_action_time_and_pathfinding_malus_reach_the_mob() {
         with_game(|game| {
             floor_and_zombies(game);

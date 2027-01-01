@@ -10,29 +10,19 @@ use mod_api::{
 };
 
 impl Game<'_> {
-    /// A parsed native command with the level, position, rotation and effective entity it
-    /// executes as: after `execute in/at/positioned/as/rotated/facing`, or the console's
-    /// overworld spawn corner.
+    /// A parsed native command with the level and position it executes at: after `execute
+    /// in/at/positioned`, or the console's overworld spawn corner.
     pub(super) fn native_invocation(
-        &mut self,
+        &self,
         literals: Vec<String>,
         arguments: Vec<CommandArgument>,
     ) -> CommandInvocation {
-        let mut invocation = CommandInvocation::new(
+        CommandInvocation::new(
             literals,
             arguments,
             self.native_level_key(),
             self.source_position(),
         )
-        .with_rotation(self.source_rotation());
-        if let Some(target) = self.source_entity() {
-            if let Some(player) = self.native_command_player_target(target) {
-                invocation = invocation.with_player(player);
-            } else if let Some(entity) = self.native_command_entity_target(target) {
-                invocation = invocation.with_entity(entity);
-            }
-        }
-        invocation
     }
 
     /// `ServerPlayer.getGameProfile`: the name `player_name` reads, and the properties the
@@ -209,7 +199,7 @@ mod tests {
     /// The issue's case: a console `execute in minecraft:the_nether` reaches the mod with the
     /// nether as its level; without it, the console's overworld and spawn corner.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn a_console_command_executes_in_the_level_execute_in_names() {
         use std::sync::{Arc, Mutex};
         type Heard = Arc<Mutex<Vec<(mod_api::CommandSource, CommandInvocation)>>>;
@@ -262,7 +252,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn a_profile_keeps_its_login_properties() {
         super::super::native_guest_turn_tests::with_guests(|game| {
             let stored = horizon_protocol::packets::login::Property {

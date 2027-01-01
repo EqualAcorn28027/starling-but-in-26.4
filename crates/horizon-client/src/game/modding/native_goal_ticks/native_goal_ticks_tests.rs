@@ -2,7 +2,7 @@
 //! priorities and interruption, per-mob state and random streams, the read
 //! view, `set_target`, and the no-mod-goals fast path.
 //!
-//! The `zombie` fixture is shared with the behavior tests (arismoko/horizon#824).
+//! The `zombie` fixture is shared with the behavior tests (#824).
 use super::super::creatures;
 use super::super::native_entity_refs::tests::with_game;
 use horizon_client::mobs::{self, Mob, goals::Cx};
@@ -86,24 +86,11 @@ impl EntityPart for ZombieGoals {
     }
 }
 
-/// How often the husk's part was asked for its goals (`a_screens_entity_registers_no_mod_goals`).
-static ASKED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-/// A part on the husk that only counts its `register_goals` calls.
-struct Asked;
-#[mod_api::horizon_part]
-impl EntityPart for Asked {
-    fn register_goals(&self, _: &mut GoalRegistrar<'_>) {
-        ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
 struct Mod;
 #[mod_api::__subscriptions]
 impl Hooks for Mod {
     fn register(&self, r: &mut dyn Registrar, _cx: &RegistrationContext) {
         r.entity_part("minecraft:zombie", ZombieGoals);
-        r.entity_part("minecraft:husk", Asked);
     }
 }
 
@@ -147,7 +134,7 @@ fn tick_goals(game: &mut super::super::Game<'_>, index: usize) {
 
 /// The same tick with a player view lent, as a server's mob tick lends a
 /// guest's, and the identity captured beside it — what a goal resolves
-/// (arismoko/horizon#1077): the real guest's uuid and entity id, never a scan per read. A
+/// (#1077): the real guest's uuid and entity id, never a scan per read. A
 /// lent view with no identity is a fake player's: nothing resolves.
 fn tick_goals_as(
     game: &mut super::super::Game<'_>,
@@ -199,7 +186,7 @@ fn calls(id: u32) -> Vec<&'static str> {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources"]
 fn goals_register_after_the_species_own_and_only_on_their_type() {
     EVENTS.lock().unwrap().clear();
     let mut bare = Vec::new();
@@ -234,7 +221,7 @@ fn goals_register_after_the_species_own_and_only_on_their_type() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources"]
 fn two_mobs_keep_independent_state_and_random_streams() {
     EVENTS.lock().unwrap().clear();
     install_game_mods();
@@ -273,7 +260,7 @@ fn two_mobs_keep_independent_state_and_random_streams() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources"]
 fn reads_answer_the_tick_view_and_refuse_what_it_lacks() {
     EVENTS.lock().unwrap().clear();
     READS.lock().unwrap().clear();
@@ -301,7 +288,7 @@ fn reads_answer_the_tick_view_and_refuse_what_it_lacks() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources"]
 fn a_higher_priority_goal_interrupts_a_running_mod_goal() {
     EVENTS.lock().unwrap().clear();
     install_game_mods();
@@ -344,7 +331,7 @@ fn a_higher_priority_goal_interrupts_a_running_mod_goal() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources"]
 fn set_target_follows_the_write_rules() {
     use horizon_client::mobs::Who;
     struct SetTarget;
@@ -400,7 +387,7 @@ fn set_target_follows_the_write_rules() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources"]
 fn mobs_without_mod_goals_tick_as_before() {
     EVENTS.lock().unwrap().clear();
     with_game(|game| {
@@ -418,7 +405,7 @@ fn mobs_without_mod_goals_tick_as_before() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources"]
 fn the_host_answers_without_panicking() {
     /// Reads a block, a tag, the neighbour as a living and the day time
     /// through `cx.host()`, reporting what came back.
@@ -440,7 +427,7 @@ fn the_host_answers_without_panicking() {
             let stone = host.block_state_id("minecraft:stone");
             let tagged = host.entity_type_in_tag("minecraft:zombie", "minecraft:undead");
             // The time of day through the level handle, the canonical route
-            // since the Host rebuild (arismoko/horizon#1158): the handle's own backend read
+            // since the Host rebuild (#1158): the handle's own backend read
             // forwards through the view to the real backend.
             let day_time = host
                 .level("minecraft:overworld")
@@ -562,9 +549,7 @@ fn view_player(at: [f64; 3]) -> horizon_client::mobs::PlayerView {
         ),
         eye: [at[0], at[1] + 1.62, at[2]],
         alive: true,
-        health: 20.0,
         invulnerable: false,
-        entity_invulnerable: false,
         creative: false,
         sneaking: false,
         swimming: false,
@@ -578,18 +563,14 @@ fn view_player(at: [f64; 3]) -> horizon_client::mobs::PlayerView {
         armor_cover: 0.0,
         invisible: false,
         spectator: false,
-        hidden: false,
-        on_climbable: false,
         gold_armor: false,
         hurt_by: None,
         last_hurt: None,
-        team: None,
         velocity: Vec3::ZERO,
         yaw: 0.0,
         sprinting: false,
         riding: false,
         hero: false,
-        knockback_resistance: 0.0,
         effects: Vec::new(),
         uuid: [1, 2, 3, 4],
         allies: Default::default(),
@@ -603,7 +584,7 @@ fn view_player(at: [f64; 3]) -> horizon_client::mobs::PlayerView {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources"]
 fn a_client_copy_registers_no_mod_goals() {
     install_game_mods();
     with_game(|game| {
@@ -638,35 +619,7 @@ fn a_client_copy_registers_no_mod_goals() {
 }
 
 #[test]
-#[ignore = "daily"]
-fn a_screens_entity_registers_no_mod_goals() {
-    install_game_mods();
-    let asked = || ASKED.load(std::sync::atomic::Ordering::Relaxed);
-    super::super::native_entity_refs::tests::with_client_game(|game| {
-        let kind = game.res.mob_types().get("minecraft:husk").unwrap().clone();
-        // The authoritative construction asks the part…
-        let _ = Mob::new(90, kind, Vec3::new(0.5, 65.0, 0.5), 0.0);
-        let before = asked();
-        assert!(before >= 1, "the part is installed");
-        // …a screen drawing the type, by type and from saved data, does not.
-        let look = mod_api::GuiEntityLook::At([50.0, 40.0]);
-        let view = mod_api::GuiEntityView::new([26.0, 8.0, 75.0, 78.0], 30.0, 0.0625, look);
-        let mut data = horizon_core::nbt::Compound::new();
-        data.insert("IsBaby".into(), horizon_core::nbt::Tag::Byte(1));
-        for entity in [
-            mod_api::GuiEntity::kind("minecraft:husk"),
-            mod_api::GuiEntity::with_data("minecraft:husk", data),
-        ] {
-            let mut batch = horizon_client::hud::HudBatch::scratch([320, 240]);
-            assert_eq!(game.native_draw_entity(&mut batch, &entity, view), Ok(()));
-            assert!(!batch.vertices.is_empty());
-        }
-        assert_eq!(asked(), before, "a GUI draw runs no register_goals");
-    });
-}
-
-#[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources"]
 fn a_goal_jump_goes_through_the_jump_control_input() {
     struct Jumper;
     impl Goal for Jumper {
@@ -718,7 +671,7 @@ fn a_goal_jump_goes_through_the_jump_control_input() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources"]
 fn set_target_refuses_what_the_write_handle_refuses() {
     use horizon_client::mobs::Who;
     /// What the `SetTarget` goal's call returned.
@@ -828,7 +781,7 @@ fn set_target_refuses_what_the_write_handle_refuses() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources"]
 fn move_and_look_inputs_pass_the_navigation_boundary() {
     /// The `move_to` answers, and what the look control ended up wanting.
     static RESULTS: Mutex<Vec<(bool, bool, Option<[f64; 3]>)>> = Mutex::new(Vec::new());
@@ -893,7 +846,7 @@ fn move_and_look_inputs_pass_the_navigation_boundary() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources"]
 fn the_player_the_tick_sees_resolves_by_its_captured_identity() {
     /// What each read of the tick's player found: by uuid, by id (and where
     /// it stands), and whether it narrows to a mob handle.
@@ -965,7 +918,7 @@ fn the_player_the_tick_sees_resolves_by_its_captured_identity() {
 }
 
 /// What one mod-goal tick costs against a plain engine goal, in nanoseconds:
-/// printed once for the PR body (arismoko/horizon#1077). Run with `--ignored --nocapture`.
+/// printed once for the PR body (#1077). Run with `--ignored --nocapture`.
 #[test]
 #[ignore = "cost probe"]
 fn mod_goal_tick_cost() {
@@ -1062,7 +1015,7 @@ impl Hooks for GoalsAndFinalize {
 /// attached when the mob was made (`part_goals::attach`, whose copies carry
 /// no goal and name themselves `ModGoal`) is still the mob's own afterwards.
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources"]
 fn a_finalize_spawn_listener_keeps_the_mod_goals() {
     // The mods install before the game opens: a game that opens resolves
     // the parts of whatever is installed, and the worker block metadata
@@ -1089,123 +1042,6 @@ fn a_finalize_spawn_listener_keeps_the_mod_goals() {
         assert!(
             m.ai.goals.entries().any(|(_, name, _)| name == "Counter"),
             "the mod goal survives the lend"
-        );
-    });
-}
-
-/// A mod goal can read its mob's velocity (`delta_movement`), replace it
-/// (`set_delta_movement`), add to it (`add_delta_movement`), move the mob on
-/// the same tick, and non-finite inputs or sums refuse unchanged without
-/// forcing `needs_sync`.
-#[test]
-#[ignore = "daily"]
-fn goal_delta_movement_reads_sets_adds_moves_and_refuses_non_finite() {
-    #[derive(Default)]
-    struct LeapCheck {
-        leaped: bool,
-    }
-    impl Goal for LeapCheck {
-        fn flags(&self) -> GoalFlags {
-            GoalFlags::JUMP.union(GoalFlags::MOVE)
-        }
-        fn name(&self) -> &'static str {
-            "LeapCheck"
-        }
-        fn can_use(&mut self, _cx: &mut GoalContext<'_>) -> bool {
-            !self.leaped
-        }
-        fn can_continue(&mut self, _cx: &mut GoalContext<'_>) -> bool {
-            false
-        }
-        fn start(&mut self, cx: &mut GoalContext<'_>) {
-            self.leaped = true;
-            assert_eq!(cx.delta_movement(), [0.0, 0.0, 0.0]);
-
-            // Non-finite set calls refuse and leave velocity unchanged.
-            assert!(!cx.set_delta_movement([f64::NAN, 0.0, 0.0]));
-            assert!(!cx.set_delta_movement([0.0, f64::INFINITY, 0.0]));
-            assert!(!cx.set_delta_movement([0.0, 0.0, f64::NEG_INFINITY]));
-            assert_eq!(cx.delta_movement(), [0.0, 0.0, 0.0]);
-
-            // Non-finite add calls refuse and leave velocity unchanged.
-            assert!(!cx.add_delta_movement([f64::NAN, 0.0, 0.0]));
-            assert!(!cx.add_delta_movement([0.0, f64::INFINITY, 0.0]));
-            assert!(!cx.add_delta_movement([0.0, 0.0, f64::NEG_INFINITY]));
-            assert_eq!(cx.delta_movement(), [0.0, 0.0, 0.0]);
-
-            // Finite delta whose resulting sum overflows to infinity refuses unchanged.
-            assert!(cx.set_delta_movement([f64::MAX, 0.0, 0.0]));
-            assert_eq!(cx.delta_movement(), [f64::MAX, 0.0, 0.0]);
-            assert!(!cx.add_delta_movement([f64::MAX, 0.0, 0.0]));
-            assert_eq!(cx.delta_movement(), [f64::MAX, 0.0, 0.0]);
-
-            // Leap velocity set + add are immediately visible via delta_movement.
-            assert!(cx.set_delta_movement([0.4, 0.4, 0.0]));
-            assert_eq!(cx.delta_movement(), [0.4, 0.4, 0.0]);
-            assert!(cx.add_delta_movement([0.1, 0.0, 0.0]));
-            assert_eq!(cx.delta_movement(), [0.5, 0.4, 0.0]);
-        }
-    }
-    struct Leapers;
-    #[mod_api::horizon_part]
-    impl EntityPart for Leapers {
-        fn register_goals(&self, goals: &mut GoalRegistrar<'_>) {
-            goals.add_goal(4, LeapCheck::default());
-        }
-    }
-    struct LeapMod;
-    #[mod_api::__subscriptions]
-    impl Hooks for LeapMod {
-        fn register(&self, r: &mut dyn Registrar, _cx: &RegistrationContext) {
-            r.entity_part("minecraft:zombie", Leapers);
-        }
-    }
-
-    mod_platform::__private::install(vec![ModEntry::new("leapers", Box::new(LeapMod))].into());
-    crate::game::api_values::install_parts(&[ModEntry::new("leapers", Box::new(LeapMod))]).unwrap();
-    with_game(|game| {
-        game.options.dedicated = Some(Vec::new());
-        for (x, z) in (-1..=1).flat_map(|x| (-1..=1).map(move |z| (x, z))) {
-            let mut chunk = crate::chunk::Chunk::empty(x, z);
-            chunk.lit = true;
-            game.world.chunks.insert((x, z), std::sync::Arc::new(chunk));
-        }
-        let stone = game
-            .pack
-            .assets
-            .registry
-            .default_state("minecraft:stone")
-            .unwrap();
-        for x in 0..16 {
-            for z in 0..16 {
-                game.world.set(x, 64, z, stone).unwrap();
-            }
-        }
-        zombie(game, 85, [3.5, 65.0, 3.5]);
-        game.mobs[0].ai.goals.clear();
-        mobs::part_goals::attach(&mut game.mobs[0]);
-        game.mobs[0].needs_sync = false;
-
-        // Running the goal alone writes velocity immediately without forcing needs_sync.
-        tick_goals(game, 0);
-        assert_eq!(game.mobs[0].velocity, Vec3::new(0.5, 0.4, 0.0));
-        assert!(
-            !game.mobs[0].needs_sync,
-            "GoalContext velocity writes do not force needs_sync"
-        );
-
-        // Ticking the mob moves it forward and upward from the leap velocity.
-        game.world.game_time += 1;
-        game.tick_mobs().unwrap();
-        assert!(
-            game.mobs[0].position.x > 3.5,
-            "mob moved forward along +x after leap: {:?}",
-            game.mobs[0].position
-        );
-        assert!(
-            game.mobs[0].position.y > 65.0,
-            "mob rose above the floor after leap: {:?}",
-            game.mobs[0].position
         );
     });
 }

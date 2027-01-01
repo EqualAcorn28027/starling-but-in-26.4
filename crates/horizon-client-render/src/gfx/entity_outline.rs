@@ -32,9 +32,6 @@ pub(super) struct EntityOutline {
     /// The silhouettes posed on the GPU: first vertex in the entity buffer, quads.
     posed: (u32, u32),
     targets: Option<Targets>,
-    /// The size its targets had no room at (#13624): not tried again there until no entity
-    /// glows.
-    no_room: Option<[u32; 2]>,
 }
 
 impl EntityOutline {
@@ -166,7 +163,6 @@ impl EntityOutline {
             quads: 0,
             posed: (0, 0),
             targets: None,
-            no_room: None,
         }
     }
 
@@ -197,30 +193,14 @@ impl EntityOutline {
         self.posed = posed;
         if self.quads == 0 && posed.1 == 0 {
             self.targets = None;
-            self.no_room = None;
             return;
         }
         let vertices = silhouettes.len() as u64;
         if vertices > self.capacity {
-            // Without the room for more (#13624) the old buffer stays and this frame outlines
-            // only the silhouettes posed on the GPU.
-            let capacity = vertices.next_power_of_two();
-            match super::frame_targets::made(device, super::frame_targets::Kind::Outline, || {
-                Self::vertex_buffer(device, capacity)
-            }) {
-                Some(buffer) => {
-                    self.capacity = capacity;
-                    self.vertices = buffer;
-                }
-                None => {
-                    self.quads = 0;
-                    if posed.1 == 0 {
-                        return;
-                    }
-                }
-            }
+            self.capacity = vertices.next_power_of_two();
+            self.vertices = Self::vertex_buffer(device, self.capacity);
         }
-        if self.quads > 0 {
+        if !silhouettes.is_empty() {
             uploads.buffer(
                 encoder,
                 &self.vertices,
@@ -228,19 +208,9 @@ impl EntityOutline {
                 bytemuck::cast_slice(silhouettes),
             );
         }
-        if self.targets.as_ref().is_some_and(|t| t.size == size) || self.no_room == Some(size) {
+        if self.targets.as_ref().is_some_and(|t| t.size == size) {
             return;
         }
-        // Without the room for them the outline is left out (`draw`); the old ones go first.
-        self.targets = None;
-        self.targets =
-            super::frame_targets::made(device, super::frame_targets::Kind::Outline, || {
-                self.targets_at(device, size)
-            });
-        self.no_room = self.targets.is_none().then_some(size);
-    }
-
-    fn targets_at(&self, device: &wgpu::Device, size: [u32; 2]) -> Targets {
         let texture = |label| {
             device
                 .create_texture(&wgpu::TextureDescriptor {
@@ -257,7 +227,6 @@ impl EntityOutline {
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                         | wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
-                    texture_binding_view_dimension: None,
                 })
                 .create_view(&Default::default())
         };
@@ -285,12 +254,12 @@ impl EntityOutline {
             group(&outline, &self.bilinear),
             group(&swap, &self.nearest),
         ];
-        Targets {
+        self.targets = Some(Targets {
             size,
             outline,
             swap,
             groups,
-        }
+        });
     }
 
     /// `LevelRenderer.executeOutline`, the post chain and `blitEntityOutline` onto `frame`.

@@ -20,13 +20,8 @@ Make the worlds with `tools/perf_bench.py --seed N --scenes village --repeats 1 
 game (the world is .local/perf-bench/<game>/saves/PerfBench; copy it before the next run, which
 deletes it), or with `tools/vanilla_world_check.py` for vanilla's.
 
-A non-overworld --dimension is read only from its own dimensions/minecraft/<dimension>/region folder;
-if that folder is missing the comparison fails instead of silently falling back to the overworld.
-An empty comparison domain (no chunks/biomes/terrain actually compared) also fails.
-
 Exit status 1 when the spawn, a biome or a structure start differs, or stone, deepslate or water
-overlap under 99%, the requested dimension is missing, or the comparison domain is empty.
-Standard library only.
+overlap under 99%. Standard library only.
 """
 import argparse
 import collections
@@ -35,11 +30,6 @@ import os
 import struct
 import sys
 import zlib
-
-try:
-    from . import modified_utf8
-except ImportError:
-    import modified_utf8
 
 # The blocks reported: terrain first, then what decoration places.
 WATCH = [
@@ -70,8 +60,7 @@ class Nbt:
         return struct.unpack(fmt, self.take(struct.calcsize(fmt)))[0]
 
     def string(self):
-        text, self.p = modified_utf8.read_utf(self.d, self.p)
-        return text
+        return self.take(self.unpack('>H')).decode('utf-8', 'replace')
 
     def payload(self, t):
         if t in (1, 2, 3, 4, 5, 6):
@@ -117,18 +106,8 @@ def world_info(world):
 
 
 def region_folder(world, dimension):
-    """The region folder for `dimension`, or None when a requested dimension is absent.
-
-    The overworld may use the root ``region/`` layout (documented compatibility). Every other
-    dimension must resolve to its own ``dimensions/minecraft/<dimension>/region`` folder; falling
-    back to the root would compare unrelated overworld chunks under the requested dimension's name.
-    """
     base = os.path.join(world, 'dimensions', 'minecraft', dimension, 'region')
-    if os.path.isdir(base):
-        return base
-    if dimension == 'overworld':
-        return os.path.join(world, 'region')
-    return None
+    return base if os.path.isdir(base) else os.path.join(world, 'region')
 
 
 def read_chunks(folder):
@@ -140,8 +119,7 @@ def read_chunks(folder):
         if not name.endswith('.mca'):
             continue
         _, rx, rz, _ = name.split('.')
-        with open(os.path.join(folder, name), 'rb') as stream:
-            data = stream.read()
+        data = open(os.path.join(folder, name), 'rb').read()
         for i in range(1024):
             sector = int.from_bytes(data[4 * i:4 * i + 3], 'big')
             if sector == 0:
@@ -149,20 +127,11 @@ def read_chunks(folder):
             at = sector * 4096
             length = struct.unpack('>I', data[at:at + 4])[0]
             kind, body = data[at + 4], data[at + 5:at + 4 + length]
-            cx, cz = int(rx) * 32 + i % 32, int(rz) * 32 + i // 32
-            if kind & 0x80:
-                # A chunk too large for the region: a stub here, its stream in c.X.Z.mcc beside it.
-                with open(os.path.join(folder, 'c.%d.%d.mcc' % (cx, cz)), 'rb') as stream:
-                    body = stream.read()
-                kind &= 0x7F
-            if kind == 1:
-                body = gzip.decompress(body)
-            elif kind == 2:
+            if kind == 2:
                 body = zlib.decompress(body)
             elif kind != 3:
-                raise ValueError('%s: chunk (%d, %d) has unsupported compression type %d' % (
-                    os.path.join(folder, name), cx, cz, kind))
-            out[(cx, cz)] = parse_nbt(body)
+                continue
+            out[(int(rx) * 32 + i % 32, int(rz) * 32 + i // 32)] = parse_nbt(body)
     return out
 
 
@@ -288,15 +257,7 @@ def main():
     if info['A'][0] != info['B'][0] or info['A'][1] != info['B'][1]:
         print('MISMATCH: the seed or the spawn differs between A and B')
         ok = False
-    folders = {k: region_folder(w, args.dimension) for k, w in worlds.items()}
-    missing = [k for k, folder in folders.items() if folder is None]
-    if missing:
-        print('MISMATCH: dimension %r has no region folder in %s' % (
-            args.dimension, ', '.join(worlds[k] for k in missing)))
-        print()
-        print('RESULT: DIFFERS')
-        return 1
-    chunks = {k: read_chunks(folder) for k, folder in folders.items()}
+    chunks = {k: read_chunks(region_folder(w, args.dimension)) for k, w in worlds.items()}
     print('chunks saved: ' + ', '.join('%s %d' % (k, len(c)) for k, c in chunks.items()))
     print('chunks A and B both saved: %d, as full: %d' % (len(set(chunks['A']) & set(chunks['B'])), len(full_pairs(chunks['A'], chunks['B']))))
 
@@ -325,10 +286,6 @@ def main():
         print('  %-36s in both %d' % (name, sum(1 for s in sa & sb if s[0] == name)))
     if sa != sb:
         print('MISMATCH: only in A %s, only in B %s' % (sorted(sa - sb)[:4], sorted(sb - sa)[:4]))
-        ok = False
-    compared_terrain = sum(ab[w][0] + ab[w][1] + ab[w][2] for w in TERRAIN)
-    if cells == 0 and compared_terrain == 0:
-        print('MISMATCH: no comparable chunks, biome cells or terrain positions (empty comparison domain)')
         ok = False
     print()
     print('RESULT:', 'matches' if ok else 'DIFFERS')

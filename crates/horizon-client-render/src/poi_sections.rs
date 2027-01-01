@@ -19,9 +19,7 @@ pub type SectionPois<T> = Arc<[(u16, T)]>;
 
 struct Cached<T> {
     section: Weak<Section>,
-    /// `None` when the section was listed and has no POIs: remembering that
-    /// costs no allocation, unlike an empty `Arc` per slot.
-    pois: Option<SectionPois<T>>,
+    pois: SectionPois<T>,
 }
 /// Cached POI lists by chunk column `(chunk x, chunk z)`, each by section
 /// index: a search through a column looks it up once.
@@ -90,24 +88,21 @@ fn list<'a, T: Copy>(
     len: &mut usize,
     section: &Arc<Section>,
     kind: &mut impl FnMut(u32) -> Option<T>,
-) -> &'a Option<SectionPois<T>> {
+) -> &'a SectionPois<T> {
     let fresh = slot
         .as_ref()
         .is_some_and(|c| c.section.as_ptr() == Arc::as_ptr(section));
     if !fresh {
-        let pois: Option<SectionPois<T>> = if section.blocks.maybe_has(|v| kind(v).is_some()) {
+        let pois: SectionPois<T> = if section.blocks.maybe_has(|v| kind(v).is_some()) {
             let mut states = [0u32; 4096];
             section.unpack(&mut states);
-            Some(
-                states
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, &state)| kind(state).map(|poi| (i as u16, poi)))
-                    .collect::<SectionPois<T>>(),
-            )
-            .filter(|pois| !pois.is_empty())
+            states
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &state)| kind(state).map(|poi| (i as u16, poi)))
+                .collect()
         } else {
-            None
+            Arc::from([])
         };
         *len += usize::from(slot.is_none());
         *slot = Some(Cached {
@@ -131,11 +126,7 @@ impl<T: Copy> PoiSections<T> {
         let mut lists = self.sections.lock().unwrap_or_else(|e| e.into_inner());
         let s = usize::try_from(key.1).expect("a section index");
         let (column, len) = lists.column((key.0, key.2), s);
-        match list(&mut column[s], len, section, &mut kind) {
-            Some(pois) => pois.clone(),
-            // Not retained: a listed section without POIs keeps no `Arc`.
-            None => Arc::from([]),
-        }
+        list(&mut column[s], len, section, &mut kind).clone()
     }
 
     /// The POIs of `chunk` from block Y `y0` to `y1`, its first section at
@@ -158,7 +149,8 @@ impl<T: Copy> PoiSections<T> {
         let mut lists = self.sections.lock().unwrap_or_else(|e| e.into_inner());
         let (slots, len) = lists.column((chunk.x, chunk.z), last as usize);
         for s in first as usize..=last as usize {
-            if let Some(pois) = list(&mut slots[s], len, &chunk.sections[s], &mut kind) {
+            let pois = list(&mut slots[s], len, &chunk.sections[s], &mut kind);
+            if !pois.is_empty() {
                 out.push((min_y + s as i32 * 16, pois.clone()));
             }
         }

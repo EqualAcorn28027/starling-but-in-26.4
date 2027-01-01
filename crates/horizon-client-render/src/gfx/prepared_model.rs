@@ -9,8 +9,7 @@ pub struct PreparedModelVertex {
     pub pos: [f32; 4],
     pub uv: [f32; 4],
     pub normal: [f32; 4],
-    /// x is 1 when the face takes the instance tint; y is the face emission level;
-    /// z is the bitwise-inverted packed ABGR baked face colour (0 means opaque white).
+    /// x is 1 when the face takes the instance tint; y is the face emission level.
     pub flags: [u32; 4],
 }
 
@@ -111,10 +110,10 @@ pub struct PreparedModelDraw {
 /// The CPU entity pipelines a prepared draw is ordered against.
 pub struct EntityRangePass<'a> {
     pub pipeline: &'a wgpu::RenderPipeline,
-    pub group: &'a wgpu::BindGroup,
-    pub core_models: Option<&'a super::core_models::World>,
+    pub hdr_pipeline: &'a wgpu::RenderPipeline,
     pub vertices: &'a wgpu::Buffer,
     pub indices: &'a wgpu::Buffer,
+    pub hdr: bool,
 }
 
 /// One slice of the ordinary entity stream, then the instanced copies at its end.
@@ -193,7 +192,7 @@ pub fn fill_instance_ranges(
     }
 }
 
-/// Draw entity ranges and prepared runs in stream order.
+/// Draw entity ranges and prepared runs in stream order. An HDR mark follows its color draw.
 pub fn draw_ordered<'a>(
     pass: &mut wgpu::RenderPass<'a>,
     entities: &EntityRangePass<'a>,
@@ -204,19 +203,13 @@ pub fn draw_ordered<'a>(
 ) {
     for span in ranges {
         if span.end / 4 > span.start / 4 {
+            let (first, last) = (span.start / 4 * 6, span.end / 4 * 6);
+            pass.set_pipeline(entities.pipeline);
             pass.set_vertex_buffer(0, entities.vertices.slice(..));
             pass.set_index_buffer(entities.indices.slice(..), wgpu::IndexFormat::Uint32);
-            if let Some(core) = entities.core_models {
-                core.draw_range(
-                    pass,
-                    entities.pipeline,
-                    entities.group,
-                    span.start / 4..span.end / 4,
-                );
-                pass.set_bind_group(0, entities.group, &[]);
-            } else {
-                let (first, last) = (span.start / 4 * 6, span.end / 4 * 6);
-                pass.set_pipeline(entities.pipeline);
+            pass.draw_indexed(first..last, 0, 0..1);
+            if entities.hdr {
+                pass.set_pipeline(entities.hdr_pipeline);
                 pass.draw_indexed(first..last, 0, 0..1);
             }
         }
@@ -232,10 +225,12 @@ pub fn draw_ordered<'a>(
         let Ok(range) = models.indices(draw.generation, draw.slot) else {
             continue;
         };
-        models.draw_run(pass, instances, range, run);
+        models.draw_run(pass, false, instances, range, run);
+        if entities.hdr {
+            models.draw_run(pass, true, instances, range, run);
+        }
     }
     pass.set_pipeline(entities.pipeline);
-    pass.set_bind_group(0, entities.group, &[]);
     pass.set_vertex_buffer(0, entities.vertices.slice(..));
     pass.set_index_buffer(entities.indices.slice(..), wgpu::IndexFormat::Uint32);
 }
@@ -265,6 +260,7 @@ pub struct PreparedModels {
     indices: wgpu::Buffer,
     ranges: Vec<Option<(u32, u32)>>,
     pipeline: wgpu::RenderPipeline,
+    hdr_pipeline: wgpu::RenderPipeline,
 }
 
 impl PreparedModels {
@@ -385,6 +381,22 @@ impl PreparedModels {
             "fs_entity",
             wgpu::ColorWrites::ALL,
         );
+        // Bias 0, the same as the CPU entity mark (`hdr_mark_pipeline`). The colour
+        // pass writes depth at bias 128, so this mark fails the depth test and the
+        // world keeps no scene gain. A bias of 128 here made instanced copies brighter
+        // in scRGB than the CPU route.
+        let hdr_pipeline = make(
+            "Prepared model HDR mark",
+            wgpu::BlendState::REPLACE,
+            false,
+            wgpu::DepthBiasState {
+                constant: 0,
+                slope_scale: 0.0,
+                clamp: 0.0,
+            },
+            "fs_hdr_mark",
+            wgpu::ColorWrites::ALPHA,
+        );
         let scope_error = checks.pop().map(|error| error.to_string());
         copy_after_scope(scope_error.clone(), || {
             map_bytes(&vertex_buffer, bytemuck::cast_slice(vertices))
@@ -398,13 +410,15 @@ impl PreparedModels {
             indices: index_buffer,
             ranges,
             pipeline,
+            hdr_pipeline,
         })
     }
 
-    /// Draw `run.count` copies starting at `run.first`.
+    /// Draw `run.count` copies starting at `run.first`. `hdr` is the alpha mark, not a second mesh.
     pub fn draw_run<'a>(
         &'a self,
         pass: &mut wgpu::RenderPass<'a>,
+        hdr: bool,
         instance: &'a wgpu::Buffer,
         range: (u32, u32),
         run: InstanceRun,
@@ -412,7 +426,11 @@ impl PreparedModels {
         if run.count == 0 {
             return;
         }
-        pass.set_pipeline(&self.pipeline);
+        pass.set_pipeline(if hdr {
+            &self.hdr_pipeline
+        } else {
+            &self.pipeline
+        });
         pass.set_vertex_buffer(0, self.vertices.slice(..));
         pass.set_vertex_buffer(1, instance.slice(..));
         pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
@@ -423,16 +441,18 @@ impl PreparedModels {
         );
     }
 
-    /// Draw one copy from `instance` at `instance_index`.
+    /// Draw one copy from `instance` at `instance_index`. `hdr` is the alpha mark, not a second mesh.
     pub fn draw_at<'a>(
         &'a self,
         pass: &mut wgpu::RenderPass<'a>,
+        hdr: bool,
         instance: &'a wgpu::Buffer,
         range: (u32, u32),
         instance_index: u32,
     ) {
         self.draw_run(
             pass,
+            hdr,
             instance,
             range,
             InstanceRun {
@@ -442,14 +462,15 @@ impl PreparedModels {
         );
     }
 
-    /// Draw the first copy.
+    /// Draw the first copy. `hdr` selects the alpha mark; it is a second pass, not a different mesh.
     pub fn draw<'a>(
         &'a self,
         pass: &mut wgpu::RenderPass<'a>,
+        hdr: bool,
         instance: &'a wgpu::Buffer,
         range: (u32, u32),
     ) {
-        self.draw_at(pass, instance, range, 0);
+        self.draw_at(pass, hdr, instance, range, 0);
     }
 }
 
@@ -729,7 +750,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs software Vulkan"]
     fn oversized_prepared_upload_returns_an_error() {
         let _gpu = crate::gfx::test_gpu::lock();
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();

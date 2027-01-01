@@ -59,7 +59,6 @@ struct Player {
     position: [f64; 3],
     mode: String,
     alive: bool,
-    uuid: [i32; 4],
 }
 impl Player {
     fn block(&self) -> [i32; 3] {
@@ -86,7 +85,7 @@ struct World<'a> {
     no_ticking: HashSet<(i32, i32)>,
     villages: Vec<[i32; 3]>,
     pois: Vec<[i32; 3]>,
-    players: Vec<Player>,
+    player: Option<Player>,
     clock: i64,
     inhabited: i64,
     moon: f32,
@@ -202,7 +201,7 @@ impl PatrolLevel for World<'_> {
         self.dimension.id == "minecraft:overworld" && self.darken < 4
     }
     fn patrol_players(&self) -> Vec<([i32; 3], bool)> {
-        self.players
+        self.player
             .iter()
             .map(|p| (p.block(), p.mode == "spectator"))
             .collect()
@@ -265,14 +264,15 @@ impl RaidLevel for World<'_> {
                 && self.s.facts.is_air(self.state(x, y, z))
     }
     fn players(&self) -> Vec<RaidPlayer> {
-        self.players
-            .iter()
+        self.player
+            .as_ref()
             .map(|p| RaidPlayer {
-                uuid: horizon_client::lan::playerdata::ints_uuid(p.uuid),
+                uuid: horizon_client::lan::playerdata::ints_uuid(PLAYER_UUID),
                 position: p.position,
                 block: p.block(),
                 alive: p.alive,
             })
+            .into_iter()
             .collect()
     }
 }
@@ -336,17 +336,14 @@ fn kind_of(t: raid::RaiderType) -> &'static str {
     t.entity()
 }
 
-/// Player `pi`'s UUID ints, as the oracle's `new UUID(0x1234, 0x5678 + pi)`.
-fn player_uuid(pi: usize) -> [i32; 4] {
-    [0, 0x1234, 0, 0x5678 + pi as i32]
-}
+const PLAYER_UUID: [i32; 4] = [0, 0x1234, 0, 0x5678];
 
 /// `ClientboundSoundPacket`: positions travel as eighths of a block.
 fn packet_coord(v: f64) -> f64 {
     f64::from(((v * 8.0) as i32) as f32 / 8.0)
 }
 
-fn raid_state(raids: &Raids, first: Option<u128>) -> String {
+fn raid_state(raids: &Raids, player_in: &dyn Fn(i32) -> bool) -> String {
     let mut s = String::new();
     for id in raids.ids() {
         let r = &raids.map[&id];
@@ -377,8 +374,7 @@ fn raid_state(raids: &Raids, first: Option<u128>) -> String {
             bits32(r.bar.progress),
             name,
             i32::from(r.bar.visible),
-            // The oracle's trailing bit: p0 in the bar's player set.
-            i32::from(first.is_some_and(|u| r.bar.players.contains(&u))),
+            i32::from(r.bar.player && player_in(id)),
         );
     }
     for id in raids.ids() {
@@ -568,10 +564,7 @@ pub fn main() -> horizon_client::Result<()> {
         let dimension_id = get("dim", "minecraft:overworld");
         let dimension =
             DimensionFacts::of_builtin_level(LevelKey::builtin_or_overworld(&dimension_id));
-        let mut players = Vec::new();
-        for pi in 0usize.. {
-            let key = format!("p{pi}");
-            let Some(p) = c.get(key.as_str()) else { break };
+        let player = c.get("p0").map(|p| {
             let mut parts = p.split('/');
             let v: Vec<f64> = parts
                 .next()
@@ -579,13 +572,12 @@ pub fn main() -> horizon_client::Result<()> {
                 .split(',')
                 .map(|n| n.parse().unwrap_or(0.0))
                 .collect();
-            players.push(Player {
+            Player {
                 position: [v[0], v[1], v[2]],
                 mode: parts.next().unwrap_or("survival").to_owned(),
                 alive: true,
-                uuid: player_uuid(pi),
-            });
-        }
+            }
+        });
         let mut world = World {
             s: &shared,
             blocks,
@@ -601,7 +593,7 @@ pub fn main() -> horizon_client::Result<()> {
             no_ticking: chunks("noticking"),
             villages: triples("vil"),
             pois: triples("poi"),
-            players,
+            player,
             clock: get("clock", "200000").parse()?,
             inhabited: get("inhabited", "0").parse()?,
             moon: get("moon", "0.0").parse()?,
@@ -711,10 +703,8 @@ pub fn main() -> horizon_client::Result<()> {
                             if raiders[i].patrol_leader {
                                 r.remove_leader(raiders[i].wave);
                             }
-                            if a.len() > 1
-                                && let Some(p) = world.players.first()
-                            {
-                                r.add_hero(p.uuid);
+                            if a.len() > 1 && world.player.is_some() {
+                                r.add_hero(PLAYER_UUID);
                             }
                             r.remove_from_raid(raiders[i].health, false, after);
                         }
@@ -727,7 +717,7 @@ pub fn main() -> horizon_client::Result<()> {
                 match a[0] {
                     "omen" => {
                         let v = ints(a[2]);
-                        let p = world.players.first_mut().ok_or("omen needs p0")?;
+                        let p = world.player.as_mut().ok_or("omen needs p0")?;
                         p.position = [
                             f64::from(v[0]) + 0.5,
                             f64::from(v[1]),
@@ -758,7 +748,7 @@ pub fn main() -> horizon_client::Result<()> {
                         }
                     }
                     "setomen" | "stop" => {
-                        let at = world.players.first().map(Player::block).unwrap_or_default();
+                        let at = world.player.as_ref().map(Player::block).unwrap_or_default();
                         if let Some(id) = raid_at(&raids, at)
                             && let Some(r) = raids.get_mut(id)
                         {
@@ -769,18 +759,15 @@ pub fn main() -> horizon_client::Result<()> {
                             }
                         }
                     }
-                    // pmove:<pos> (p0) or pmove:<player>:<pos>, likewise pdead/palive.
                     "pmove" => {
-                        let pi = if a.len() > 2 { idx(1) } else { 0 };
-                        let at = if a.len() > 2 { a[2] } else { a[1] };
-                        let v: Vec<f64> = at.split(',').map(|n| n.parse().unwrap_or(0.0)).collect();
-                        if let Some(p) = world.players.get_mut(pi) {
+                        let v: Vec<f64> =
+                            a[1].split(',').map(|n| n.parse().unwrap_or(0.0)).collect();
+                        if let Some(p) = world.player.as_mut() {
                             p.position = [v[0], v[1], v[2]];
                         }
                     }
                     "pdead" | "palive" => {
-                        let pi = if a.len() > 1 { idx(1) } else { 0 };
-                        if let Some(p) = world.players.get_mut(pi) {
+                        if let Some(p) = world.player.as_mut() {
                             p.alive = a[0] == "palive";
                         }
                     }
@@ -834,10 +821,8 @@ pub fn main() -> horizon_client::Result<()> {
                                 if raiders[i].patrol_leader {
                                     r.remove_leader(raiders[i].wave);
                                 }
-                                if a.len() > 2
-                                    && let Some(p) = world.players.first()
-                                {
-                                    r.add_hero(p.uuid);
+                                if a.len() > 2 && world.player.is_some() {
+                                    r.add_hero(PLAYER_UUID);
                                 }
                                 r.remove_from_raid(raiders[i].health, false, after);
                             }
@@ -988,15 +973,8 @@ pub fn main() -> horizon_client::Result<()> {
                         log.extend(lines);
                     }
                     Action::Horn { pos, seed } => {
-                        // playSound, per recipient: within 64 blocks of the
-                        // wave spawn, or in the bar's player set (each
-                        // player's own membership, not the first player's).
-                        for (pi, p) in world.players.iter().enumerate() {
-                            let in_raid = raids.get(id).is_some_and(|r| {
-                                r.bar
-                                    .players
-                                    .contains(&horizon_client::lan::playerdata::ints_uuid(p.uuid))
-                            });
+                        if let Some(p) = world.player.as_ref() {
+                            let in_raid = raids.get(id).is_some_and(|r| r.bar.player);
                             let (rx, rz) = (f64::from(pos[0]) + 0.5, f64::from(pos[2]) + 0.5);
                             let (px, py, pz) = (p.position[0], p.position[1], p.position[2]);
                             let d = ((rx - px) * (rx - px) + (rz - pz) * (rz - pz)).sqrt();
@@ -1004,7 +982,7 @@ pub fn main() -> horizon_client::Result<()> {
                             let z = pz + 13.0 / d * (rz - pz);
                             if d <= 64.0 || in_raid {
                                 log.push(format!(
-                                    "horn {pi} {seed} {} {} {}",
+                                    "horn {seed} {} {} {}",
                                     bits64(packet_coord(x)),
                                     bits64(packet_coord(py)),
                                     bits64(packet_coord(z))
@@ -1020,7 +998,8 @@ pub fn main() -> horizon_client::Result<()> {
                     }
                     Action::Victory { heroes, amplifier } => {
                         for h in heroes {
-                            if let Some(p) = world.players.iter().find(|p| p.uuid == h)
+                            if h == PLAYER_UUID
+                                && let Some(p) = world.player.as_ref()
                                 && p.mode != "spectator"
                             {
                                 log.push(format!(
@@ -1054,11 +1033,7 @@ pub fn main() -> horizon_client::Result<()> {
                     }
                 }
             });
-            let first = world
-                .players
-                .first()
-                .map(|p| horizon_client::lan::playerdata::ints_uuid(p.uuid));
-            let state = raid_state(&raids, first);
+            let state = raid_state(&raids, &|_| true);
             let key: String = state
                 .split(" ; ")
                 .filter(|p| {

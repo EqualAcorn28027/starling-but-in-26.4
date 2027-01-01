@@ -326,82 +326,24 @@ impl Game<'_> {
     }
 
     /// The bucket item that picks `fluid` up (`Fluid.getBucket`), `minecraft:water_bucket` for
-    /// water and flowing water, or the declared bucket for a registered mod world or tank-only
-    /// fluid. None for `minecraft:empty`, for an unregistered fluid, for a missing item, or for
-    /// one of the game's own buckets that would not keep the fluid.
+    /// water and flowing water. None for `minecraft:empty`, whose bucket is air, and for a name
+    /// no fluid has.
     pub(super) fn fluid_bucket(&self, fluid: &str) -> Option<mod_api::ItemKey> {
-        if let Some(kind) = fluid_kind(fluid) {
-            if let Some(bucket) = horizon_world::level::fluid_bucket(kind) {
-                return mod_api::__private::item_key(bucket);
-            }
-            if let FluidKind::Mod(m) | FluidKind::ModFlowing(m) = kind {
-                let look = horizon_client::mod_content::fluid_look(&m.get().id)?;
-                return self.mod_declared_bucket(look.bucket_item.as_deref()?);
-            }
-            return None;
-        }
-        let id = horizon_client::command::args::normalized(fluid);
-        mod_api::__private::fluid_key(&id)?;
-        let look = horizon_client::mod_content::fluid_look(&id)?;
-        self.mod_declared_bucket(look.bucket_item.as_deref()?)
-    }
-
-    fn mod_declared_bucket(&self, item: &str) -> Option<mod_api::ItemKey> {
-        if item == "minecraft:bucket" || horizon_client::items::bucket_contents(item).is_some() {
-            return None;
-        }
-        mod_api::__private::item_key(item)
-    }
-
-    /// The fluid a game-registered bucket item holds (`BucketItem.content`): `minecraft:water`
-    /// for `minecraft:water_bucket`, `minecraft:lava` for `minecraft:lava_bucket`, and a mod
-    /// fluid's source id for its generated or uniquely declared bucket. None for the empty
-    /// bucket, mob buckets, non-bucket items, and ambiguous declarations.
-    pub(super) fn bucket_fluid(&self, item: mod_api::ItemKey) -> Option<mod_api::FluidKey> {
-        let id = mod_api::__private::item_key_id(item)?;
-        let fluid = match id {
-            "minecraft:water_bucket" => "minecraft:water",
-            "minecraft:lava_bucket" => "minecraft:lava",
-            _ => {
-                if let Some(fluid) = horizon_world::fluid::mod_fluid_of_bucket(id) {
-                    return mod_api::__private::fluid_key(&fluid.get().id);
-                }
-                self.mod_declared_bucket(id)?;
-                return horizon_client::mod_content::declared_bucket_fluid(
-                    id,
-                    mod_api::__private::fluid_key,
-                );
-            }
-        };
-        mod_api::__private::fluid_key(fluid)
+        mod_api::__private::item_key(horizon_world::level::fluid_bucket(fluid_kind(fluid)?)?)
     }
 
     /// The sound event a bucket plays as it picks `fluid` up (`Fluid.getPickupSound`),
-    /// `minecraft:item.bucket.fill_lava` for lava and flowing lava, and
-    /// `minecraft:item.bucket.fill` for water, mod world fluids and tank-only fluids with a
-    /// bucket. None for `minecraft:empty`, for a tank-only fluid without a bucket, and for a
-    /// name no fluid has.
+    /// `minecraft:item.bucket.fill_lava` for lava and flowing lava. None for
+    /// `minecraft:empty`, which has none, and for a name no fluid has.
     pub(super) fn fluid_pickup_sound(&self, fluid: &str) -> Option<&'static str> {
-        fluid_kind(fluid)
-            .and_then(horizon_world::level::fluid_pickup_sound)
-            .or_else(|| {
-                self.fluid_bucket(fluid)
-                    .map(|_| "minecraft:item.bucket.fill")
-            })
+        horizon_world::level::fluid_pickup_sound(fluid_kind(fluid)?)
     }
 
     /// The sound event a bucket plays as it empties `fluid` (`BucketItem.playEmptySound`),
-    /// `minecraft:item.bucket.empty_lava` for lava and flowing lava, and
-    /// `minecraft:item.bucket.empty` for water, mod world fluids and tank-only fluids with a
-    /// bucket. None for `minecraft:empty`, for a tank-only fluid without a bucket, and for a
-    /// name no fluid has.
+    /// `minecraft:item.bucket.empty_lava` for lava and flowing lava. None for
+    /// `minecraft:empty`, for a tank-only fluid and for a name no fluid has.
     pub(super) fn fluid_empty_sound(&self, fluid: &str) -> Option<&'static str> {
-        fluid_kind(fluid)
-            .and_then(horizon_world::level::fluid_empty_sound)
-            .or_else(|| {
-                self.fluid_bucket(fluid)
-                    .map(|_| "minecraft:item.bucket.empty")
-            })
+        horizon_world::level::fluid_empty_sound(fluid_kind(fluid)?)
     }
 
     /// Read a loaded block in a server tick hook, without loading a chunk.
@@ -602,7 +544,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn recipes_of_type_answers_vanilla_types_from_the_live_table() {
         with_game(|game| {
             let smelting = game.recipes_of_type("minecraft:smelting");
@@ -633,35 +575,8 @@ mod tests {
         });
     }
 
-    /// Every type that has recipes is listed once, by type and never by serializer, and so is a
-    /// mod's registered type with no recipe yet.
     #[test]
-    #[ignore = "daily"]
-    fn recipe_types_list_each_type_with_recipes_or_a_serializer() {
-        mod_platform::testing::with_recipe_types(&["typesprobe:grinding"], || {
-            with_game(|game| {
-                let types = game.recipe_types();
-                for kind in [
-                    "minecraft:blasting",
-                    "minecraft:campfire_cooking",
-                    "minecraft:crafting",
-                    "minecraft:smelting",
-                    "minecraft:smithing",
-                    "minecraft:smoking",
-                    "minecraft:stonecutting",
-                    "typesprobe:grinding",
-                ] {
-                    assert!(types.iter().any(|t| t == kind), "{kind}: {types:?}");
-                }
-                assert!(!types.iter().any(|t| t == "minecraft:crafting_shaped"));
-                assert!(types.is_sorted());
-                assert!(types.windows(2).all(|pair| pair[0] != pair[1]));
-            })
-        });
-    }
-
-    #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn tag_and_fluid_reads_follow_vanilla_and_load_nothing() {
         with_game(|game| {
             let dir =
@@ -874,7 +789,10 @@ mod tests {
                 );
                 assert_eq!(host.block_state_id("minecraft:oak_slab[bad=true]"), None);
 
-                let wrapped = super::super::mod_api_host::LevelTicks::new(&*host, ticks);
+                let wrapped = super::super::mod_api_host::LevelTicks {
+                    level: &*host,
+                    ticks,
+                };
                 assert_eq!(
                     wrapped.block_state_id("minecraft:oak_slab[waterlogged=true]"),
                     parsed
@@ -929,15 +847,14 @@ mod tests {
             });
             {
                 use mod_api::LevelHost;
-                let hit = super::super::native_hooks::HitLevel::new(
-                    horizon_client::health::DamageLevel::of(
+                let hit =
+                    super::super::native_hooks::HitLevel(horizon_client::health::DamageLevel::of(
                         &mut game.world,
                         game.pack.assets.registry,
                         Some(world_items!(game)),
                         Some(&game.pack.block_registries),
                         &game.damage_hooks,
-                    ),
-                );
+                    ));
                 assert_eq!(
                     hit.block_state_id("minecraft:oak_slab[waterlogged=true]"),
                     parsed
@@ -968,15 +885,14 @@ mod tests {
             }
             {
                 use mod_api::LevelHost;
-                let hit = super::super::native_hooks::HitLevel::new(
-                    horizon_client::health::DamageLevel::of(
+                let hit =
+                    super::super::native_hooks::HitLevel(horizon_client::health::DamageLevel::of(
                         &mut game.world,
                         game.pack.assets.registry,
                         None,
                         None,
                         &game.damage_hooks,
-                    ),
-                );
+                    ));
                 assert_eq!(hit.block_state_id("minecraft:stone"), None);
                 assert_eq!(
                     hit.block_state_default(mod_platform::__private::part_tests::block_key(
@@ -1013,7 +929,7 @@ mod tests {
     /// Sources and their flowing forms are one fluid, the empty fluid has no bucket and no
     /// pickup sound, and a name no fluid has answers nothing, through a mod's `Host`.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn fluid_sameness_buckets_and_bucket_sounds_follow_vanilla() {
         with_game(|game| {
             let host: &dyn mod_api::Host = game;
@@ -1036,25 +952,6 @@ mod tests {
             );
             assert_eq!(host.fluid_bucket("minecraft:empty"), None);
             assert_eq!(host.fluid_bucket("nope:missing"), None);
-
-            assert_eq!(
-                host.bucket_fluid(mod_api::__private::item_key("minecraft:water_bucket").unwrap())
-                    .and_then(mod_api::__private::fluid_id),
-                Some("minecraft:water")
-            );
-            assert_eq!(
-                host.bucket_fluid(mod_api::__private::item_key("minecraft:lava_bucket").unwrap())
-                    .and_then(mod_api::__private::fluid_id),
-                Some("minecraft:lava")
-            );
-            assert_eq!(
-                host.bucket_fluid(mod_api::__private::item_key("minecraft:bucket").unwrap()),
-                None
-            );
-            assert_eq!(
-                host.bucket_fluid(mod_api::__private::item_key("minecraft:cod_bucket").unwrap()),
-                None
-            );
 
             assert_eq!(
                 host.fluid_pickup_sound("minecraft:water"),

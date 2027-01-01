@@ -1,4 +1,4 @@
-//! A committed mod tank survives a complete world save, close and reopen (arismoko/horizon#2412): the
+//! A committed mod tank survives a complete world save, close and reopen (#2412): the
 //! create-mekanism capability audit's undetermined persistence row. The tanks are the game's
 //! own (`native_block_entity_fluids`), filled through `LevelRef::capability(FLUIDS)` in a
 //! committed transaction; an aborted transaction's insert must not reach the disk.
@@ -105,7 +105,7 @@ fn contents(
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_committed_mod_tank_survives_a_world_save_close_and_reopen() {
     if run_fresh_cases(
         "game::machines::tank_reopen_tests::a_committed_mod_tank_survives_a_world_save_close_and_reopen",

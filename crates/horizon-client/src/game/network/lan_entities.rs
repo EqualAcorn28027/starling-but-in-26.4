@@ -8,7 +8,7 @@ use horizon_client::lan::{
     entity::{EntityState, Riding, States},
     playerdata::ints_uuid,
 };
-use horizon_protocol::entity_data::{Value, encode_optional_unsigned_int, serializer};
+use horizon_protocol::entity_data::{Value, serializer};
 use {horizon_core::nbt::Tag, horizon_world::registry::BlockStateId};
 
 /// Allocate once: a native summon may need its id before the tracking tick.
@@ -181,18 +181,9 @@ impl Game<'_> {
         for &(vehicle, guest) in guests {
             riding.add(vehicle as i32, guest);
         }
-        let mut vehicles: Vec<u32> = self
-            .persist
-            .passenger_slots
-            .keys()
-            .copied()
-            .chain(self.mobs.iter().filter_map(|m| m.extra.mount))
-            .collect();
-        vehicles.sort_unstable();
-        vehicles.dedup();
-        for vehicle in vehicles {
-            for rider in self.ordered_live_passengers(vehicle) {
-                riding.add(vehicle as i32, rider as i32);
+        for m in self.mobs.iter().filter(|m| !m.removed) {
+            if let Some(vehicle) = m.extra.mount {
+                riding.add(vehicle as i32, m.id as i32);
             }
         }
         for (&vehicle, pass) in &mut riding.passengers {
@@ -212,33 +203,6 @@ impl Game<'_> {
                 let d = pass.remove(pos);
                 pass.insert(0, d);
             }
-        }
-    }
-
-    /// Resident general entity rows, as Horizon clients track them: position,
-    /// rotation, velocity, and `Entity.DATA_CUSTOM_NAME` /
-    /// `DATA_CUSTOM_NAME_VISIBLE`.
-    pub(super) fn lan_general_states(&self, out: &mut States, after: u32) {
-        if self.resident_entities.general.rows.is_empty() {
-            return;
-        }
-        let catalog = crate::game::general::general_type_catalog();
-        for row in self
-            .resident_entities
-            .general
-            .rows
-            .iter()
-            .filter(|r| r.id > after)
-        {
-            let kind = catalog.key(row.type_slot);
-            let e = out.add(row.id as i32, ints_uuid(row.uuid), kind);
-            e.position = [row.position.x, row.position.y, row.position.z];
-            e.yaw = row.rotation[0];
-            e.pitch = row.rotation[1];
-            e.head_yaw = row.rotation[0];
-            e.velocity = [row.velocity.x, row.velocity.y, row.velocity.z];
-            e.general = true;
-            general_row_meta(row, &mut e.meta, &mut e.defaults);
         }
     }
 
@@ -364,22 +328,7 @@ impl Game<'_> {
                 _ => {}
             }
         });
-        // A stand nobody has had a `&mut` to since its state was built has the state it had: the
-        // lists hand out no `&mut` without `Joined::touch`, which sets `sync_dirty`.
-        // A test sets `VERIFY_STAND_STATES` to rebuild each clean stand too and check it against
-        // the kept state.
-        let verify = VERIFY_STAND_STATES.load(std::sync::atomic::Ordering::Relaxed);
-        let mut rebuilt = false;
         for a in self.armor_stands.iter().filter(|a| a.id > after) {
-            if !a.sync_dirty
-                && !verify
-                && let Some(kept) = self.stand_states.get(&a.id)
-            {
-                let e = out.add(kept.id, kept.uuid, &kept.kind);
-                e.clone_from(kept);
-                continue;
-            }
-            rebuilt = true;
             let p = a.position;
             let attributes = self.stand_attributes(&a.live);
             let e = add_state(
@@ -391,7 +340,6 @@ impl Game<'_> {
                 a.on_ground,
             );
             e.head_yaw = a.yaw;
-            e.pitch = a.pitch;
             e.velocity = [a.velocity.x, a.velocity.y, a.velocity.z];
             let mut flags = 0i8;
             if a.fire_ticks > 0 {
@@ -454,27 +402,6 @@ impl Game<'_> {
                 }
             }
             e.attributes = attributes;
-            if verify
-                && !a.sync_dirty
-                && let Some(kept) = self.stand_states.get(&a.id)
-            {
-                assert_eq!(&*e, kept, "stand {} kept state", a.id);
-            }
-            self.stand_states.insert(a.id, e.clone());
-        }
-        if rebuilt {
-            // The states of stands that were built; the dirt they carried is told.
-            self.armor_stands.for_each_quiet(|a| {
-                if a.id > after {
-                    a.sync_dirty = false;
-                }
-            });
-        }
-        // Also when every stand was a clean hit: stands that were removed leave their states.
-        if self.stand_states.len() > self.armor_stands.len() + 64 {
-            let live: std::collections::HashSet<u32> =
-                self.armor_stands.iter().map(|a| a.id).collect();
-            self.stand_states.retain(|id, _| live.contains(id));
         }
         for f in self.item_frames.iter().filter(|f| f.id > after) {
             // ItemFrame.getAddEntityPacket: the block it hangs in and its direction.
@@ -610,26 +537,7 @@ impl Game<'_> {
                     .as_mut()
                     .and_then(|host| host.hub.stack(&Some(item)));
             }
-            // Interaction.DATA_WIDTH (8), DATA_HEIGHT (9) and DATA_RESPONSE
-            // (10): sent only when they differ from the defaults a client
-            // starts with, which are the values it returns to.
-            if let Some(i) = o.interaction {
-                if i.width != 1.0 {
-                    e.meta.push((8, serializer::FLOAT, Value::Float(i.width)));
-                }
-                if i.height != 1.0 {
-                    e.meta.push((9, serializer::FLOAT, Value::Float(i.height)));
-                }
-                if i.response {
-                    e.meta.push((10, serializer::BOOLEAN, Value::Bool(true)));
-                }
-                e.defaults.push((8, serializer::FLOAT, Value::Float(1.0)));
-                e.defaults.push((9, serializer::FLOAT, Value::Float(1.0)));
-                e.defaults
-                    .push((10, serializer::BOOLEAN, Value::Bool(false)));
-            }
         }
-        self.lan_general_states(out, after);
         // Only this level's displays: the others are kept for their own level's pass.
         KEPT_DISPLAYS.with(|kept| {
             let mut kept = kept.borrow_mut();
@@ -686,29 +594,6 @@ impl Game<'_> {
             item
         })
     }
-}
-
-/// `Entity.DATA_CUSTOM_NAME` (index 2) and `DATA_CUSTOM_NAME_VISIBLE` (index 3)
-/// for a general entity row, plus their defaults when cleared or hidden.
-fn general_row_meta(
-    row: &super::general::GeneralRow,
-    meta: &mut Vec<(u8, i32, Value)>,
-    defaults: &mut Vec<(u8, i32, Value)>,
-) {
-    if let Some(name) = &row.custom_name {
-        meta.push((
-            2,
-            serializer::OPTIONAL_COMPONENT,
-            Value::OptText(Some(horizon_client::scoreboard::component_tag(
-                &name.component(),
-            ))),
-        ));
-    }
-    if row.custom_name_visible {
-        meta.push((3, serializer::BOOLEAN, Value::Bool(true)));
-    }
-    defaults.push((2, serializer::OPTIONAL_COMPONENT, Value::OptText(None)));
-    defaults.push((3, serializer::BOOLEAN, Value::Bool(false)));
 }
 
 /// A display's synched data as [`Game::lan_display_data`] built it from
@@ -793,10 +678,6 @@ impl Game<'_> {
             _ => return None,
         };
         e.meta = display_data(tag, false);
-        // Entity.setGlowingTag: a nonliving display sends its NBT glow on shared flag 6.
-        if horizon_client::entity_nbt::flag(tag, "Glowing") {
-            e.meta.insert(0, (0, serializer::BYTE, Value::Byte(0x40)));
-        }
         e.meta.extend(meta);
         e.defaults = display_data(&empty, true);
         e.defaults.extend(defaults);
@@ -809,11 +690,8 @@ impl Game<'_> {
     /// `ClientSuggestionProvider.getSelectedEntities` suggests).
     pub(super) fn lan_entity_uuids(&mut self, states: &mut States) {
         // A bare state is never paired: its UUID is never read.
-        states.resolve_uuids(|id| ints_uuid(self.uuid_for(id)));
-        if self.persist.forced_meta.is_empty() {
-            return;
-        }
         for e in states.as_mut_slice().iter_mut().filter(|e| !e.bare) {
+            e.uuid = ints_uuid(self.uuid_for(e.id as u32));
             if let Some(bits) = self.persist.forced_meta.get(&(e.id as u32)) {
                 e.forced_meta = *bits;
             }
@@ -873,23 +751,6 @@ impl Game<'_> {
     /// Primed TNT, falling blocks, projectiles, tridents, firework rockets and
     /// end crystals, as guests track them.
     fn lan_projectile_states(&mut self, out: &mut States, after: u32) {
-        // Cloud particles resolve against the game (block sprite/state, item
-        // layers); do it before the host borrow below is taken.
-        let cloud_particles: Vec<(
-            u32,
-            horizon_client::particles::ParticleOptions,
-            Option<horizon_world::registry::BlockStateId>,
-        )> = self
-            .breath_clouds
-            .iter()
-            .filter(|b| b.id > after)
-            .filter_map(|b| {
-                b.potion
-                    .as_ref()
-                    .map(|p| (b.id, self.resolved_cloud_particle(p, b.at)))
-            })
-            .map(|(id, (options, state))| (id, options, state))
-            .collect();
         let Some(host) = self.lan.as_mut() else {
             return;
         };
@@ -906,11 +767,14 @@ impl Game<'_> {
         for b in self.bolts.iter().filter(|b| b.id > after) {
             add_state(out, b.id, "minecraft:lightning_bolt", b.at, 0.0, false);
         }
-        let default_tnt_state = self.pack.assets.registry.default_state("minecraft:tnt");
         for t in self.tnts.iter().filter(|t| t.id > after) {
             let e = add_state(out, t.id, "minecraft:tnt", at(t.position), 0.0, t.on_ground);
             e.velocity = at(t.velocity);
-            super::tnt_sync::tnt_meta(e, t.fuse, t.block_state, default_tnt_state);
+            // PrimedTnt.DATA_FUSE_ID, 80 by default; requiresPrecisePosition
+            // while it touches a block.
+            if t.fuse != 80 {
+                e.meta.push((8, serializer::INT, Value::Int(t.fuse)));
+            }
             e.precise = t.on_ground;
         }
         for f in self.falling.iter().filter(|f| f.id > after) {
@@ -945,9 +809,6 @@ impl Game<'_> {
             e.pitch = p.pitch;
             e.velocity = at(p.velocity);
             e.needs_sync = p.needs_sync;
-            // AbstractHurtingProjectile.accelerationPower, which goes to the
-            // clients bundled with the velocity (a breeze's deflection halves it).
-            e.acceleration_power = p.acceleration_power();
             // Projectile.getAddEntityPacket: the owner's id.
             e.data = data;
             let uuid = e.uuid;
@@ -961,8 +822,6 @@ impl Game<'_> {
             if p.air_supply != 300 {
                 e.meta.push((1, serializer::INT, Value::Int(p.air_supply)));
             }
-            // A throwable's stack that is not its kind's plain item.
-            let thrown_as_other = p.thrown_stack_differs_from_default();
             match &p.kind {
                 K::Arrow { critical, .. } => {
                     let a = p.arrow.as_deref();
@@ -981,11 +840,11 @@ impl Game<'_> {
                 }
                 // ThrownTrident.ID_LOYALTY (none for a mob's) and ID_FOIL, on
                 // AbstractArrow's flags.
-                K::Trident { critical } => {
+                K::Trident => {
                     let a = p.arrow.as_deref();
                     push_arrow_meta(
                         &mut e.meta,
-                        *critical,
+                        false,
                         a.is_some_and(|a| a.no_physics),
                         0,
                         a.is_some_and(|a| a.in_ground) || p.stuck,
@@ -1008,18 +867,6 @@ impl Game<'_> {
                         serializer::ITEM_STACK,
                         Value::Item(hub.stack(&Some((**stack).clone()))),
                     ));
-                }
-                // ThrowableItemProjectile.DATA_ITEM_STACK of a snowball, an
-                // egg, an ender pearl, an experience bottle or a mod's
-                // thrown type: the stack it was thrown as, which its break
-                // crumbs and its drawing read (a blue egg, a replaced
-                // pearl, another `item_model`). Its kind's plain item is
-                // the client's default and is not sent.
-                K::Snowball | K::Egg | K::EnderPearl | K::ExperienceBottle | K::Thrown(_)
-                    if thrown_as_other =>
-                {
-                    e.meta
-                        .push((8, serializer::ITEM_STACK, Value::Item(hub.stack(&p.item))));
                 }
                 // Fireball.DATA_ITEM_STACK: the item it is drawn as, which a
                 // guest has no other way of learning. A plain fire charge is
@@ -1060,8 +907,8 @@ impl Game<'_> {
                             joined.meta.push((11, serializer::INT, Value::Int(color)));
                         }
                     }
-                    K::Trident { critical } => {
-                        push_arrow_meta(&mut joined.meta, *critical, a.no_physics, 0, false);
+                    K::Trident => {
+                        push_arrow_meta(&mut joined.meta, false, a.no_physics, 0, false);
                         if a.pickup_item.has_any_enchantments() {
                             joined
                                 .meta
@@ -1088,24 +935,10 @@ impl Game<'_> {
                 ));
             }
         }
-        // EyeOfEnder.DATA_ITEM_STACK: the stack it was thrown from, sent when
-        // it isn't the plain eye (the default).
-        for (id, position, velocity, stack) in
-            self.end.eyes_tracked().filter(|(id, ..)| *id > after)
-        {
+        // EyeOfEnder: its item is the plain eye (DATA_ITEM_STACK's default).
+        for (id, position, velocity) in self.end.eyes_tracked().filter(|(id, ..)| *id > after) {
             let e = add_state(out, id, "minecraft:eye_of_ender", position, 0.0, false);
             e.velocity = velocity;
-            if &*stack.item != "minecraft:ender_eye"
-                || stack.count != 1
-                || stack.damage != 0
-                || stack.extra.is_some()
-            {
-                e.meta.push((
-                    8,
-                    serializer::ITEM_STACK,
-                    Value::Item(hub.stack(&Some(stack.clone()))),
-                ));
-            }
         }
         for t in self.tridents.iter().filter(|t| t.id > after) {
             let data = match t.guest.and_then(|conn| hub.guest(conn)) {
@@ -1126,7 +959,7 @@ impl Game<'_> {
             // Projectile.getAddEntityPacket: the owner's id, the guest's that
             // threw it.
             e.data = data;
-            push_arrow_meta(&mut e.meta, t.critical, t.no_physics, 0, t.in_ground);
+            push_arrow_meta(&mut e.meta, false, t.no_physics, 0, t.in_ground);
             // Entity.DATA_SHARED_FLAGS_ID: FLAG_ONFIRE.
             if t.fire_ticks > 0 {
                 e.meta.push((0, serializer::BYTE, Value::Byte(1)));
@@ -1170,20 +1003,11 @@ impl Game<'_> {
             if r.attached
                 && let Some(player) = boosted
             {
-                // DATA_ATTACHED_TO_TARGET: the entity id plus one, wrapping
-                // as Java's OPTIONAL_UNSIGNED_INT codec does.
-                e.meta.push((
-                    9,
-                    serializer::OPTIONAL_UNSIGNED_INT,
-                    Value::Id(encode_optional_unsigned_int(Some(player))),
-                ));
+                e.meta
+                    .push((9, serializer::OPTIONAL_UNSIGNED_INT, Value::Id(player + 1)));
             }
             if r.angled {
                 e.meta.push((10, serializer::BOOLEAN, Value::Bool(true)));
-            }
-            // Entity.DATA_SHARED_FLAGS_ID: FLAG_ONFIRE while the rocket burns.
-            if r.fire_ticks > 0 {
-                e.meta.push((0, serializer::BYTE, Value::Byte(1)));
             }
         }
         for c in self.crystals.iter().filter(|c| c.id > after) {
@@ -1223,10 +1047,7 @@ impl Game<'_> {
             // through `network_particle` would drop it and leave the client
             // on the default white particle.
             let particle = match &b.potion {
-                Some(_) => cloud_particles
-                    .iter()
-                    .find(|(id, _, _)| *id == b.id)
-                    .and_then(|(_, options, state)| hub.particle(options, *state)),
+                Some(p) => hub.particle(&p.particle(), None),
                 None => breath.clone(),
             };
             let e = add_state(out, b.id, "minecraft:area_effect_cloud", b.at, 0.0, false);
@@ -1280,7 +1101,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources"]
     fn tracking_ids_preserve_all_family_interleaving() {
         crate::game::native_entity_refs::tests::with_game(|game| {
             for (kind, nbt) in [
@@ -1354,7 +1175,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources"]
     fn tracking_ids_refuse_bound_zero_owners() {
         for kind in ["minecraft:falling_block", "minecraft:arrow"] {
             crate::game::native_entity_refs::tests::with_game(|game| {
@@ -1386,7 +1207,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources"]
     fn tracking_ids_only_number_the_spawn_buffer_during_a_taken_pass() {
         macro_rules! check {
             ($kind:expr, $nbt:expr, $game:ident, $list:expr) => {
@@ -1456,7 +1277,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources"]
     fn late_dragon_ids_reserve_parts_before_crystals() {
         crate::game::native_entity_refs::tests::with_game(|game| {
             game.summon_with_nbt("minecraft:ender_dragon", [1.0, 70.0, 1.0], "{}")
@@ -1485,163 +1306,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
-    fn glowing_display_metadata_reaches_the_model_silhouettes() {
-        use crate::game::native_entity_refs::tests::with_client_game;
-        use horizon_client::block_entity_render::{END_GATEWAY_LAYER, END_PORTAL_LAYER};
-        use horizon_protocol::{
-            item::Stack,
-            packets::play::{self, Clientbound as C},
-        };
-
-        with_client_game(|game| {
-            let (client, _server) = horizon_protocol::connection::Pipe::pair();
-            game.connect_local(client, "display-glow-test").unwrap();
-            let builtin = game.remote.as_ref().unwrap().builtin.clone();
-            let types = builtin.get("minecraft:entity_type").unwrap();
-            let planks = builtin
-                .get("minecraft:item")
-                .unwrap()
-                .id("minecraft:oak_planks")
-                .unwrap();
-            let uuid = 1;
-            let id = 42;
-            let member = "00000000-0000-0000-0000-000000000001";
-            let camera = glam::DVec3::new(0.0, 70.0, 0.0);
-            let team = "red_team";
-            let override_color = 0xff12_3456_u32 as i32;
-            game.score.board.add_team(team).color = Some("red".into());
-
-            for (kind, contents, end_cube) in [
-                (
-                    "minecraft:item_display",
-                    r#"item:{id:"minecraft:oak_planks",count:1}"#,
-                    None,
-                ),
-                (
-                    "minecraft:block_display",
-                    r#"block_state:{id:"minecraft:oak_planks"}"#,
-                    None,
-                ),
-                (
-                    "minecraft:block_display",
-                    r#"block_state:{id:"minecraft:end_portal"}"#,
-                    Some((END_PORTAL_LAYER, [0.4375, 0.625])),
-                ),
-                (
-                    "minecraft:block_display",
-                    r#"block_state:{id:"minecraft:end_gateway"}"#,
-                    Some((END_GATEWAY_LAYER, [0.25, 0.75])),
-                ),
-                ("minecraft:text_display", r#"text:{text:"Glow"}"#, None),
-            ] {
-                game.handle_packet(C::AddEntity(play::AddEntity {
-                    id,
-                    uuid,
-                    kind: types.id(kind).unwrap(),
-                    position: [0.0, 70.0, -4.0],
-                    velocity: [0.0; 3],
-                    pitch: 0,
-                    yaw: 0,
-                    head_yaw: 0,
-                    data: 0,
-                }))
-                .unwrap();
-                let mut tracked = EntityState {
-                    id,
-                    kind: kind.into(),
-                    ..Default::default()
-                };
-                let transform = if end_cube.is_some() {
-                    ",transformation:{translation:[0.5f,0.25f,0.5f],scale:[2f,0.5f,1f],left_rotation:[0f,0f,0f,1f],right_rotation:[0f,0f,0f,1f]}"
-                } else {
-                    ""
-                };
-                let tag = horizon_client::command::snbt::parse_fully(&format!(
-                    "{{Glowing:1b,glow_color_override:{override_color},{contents}{transform}}}"
-                ))
-                .unwrap();
-                let stack = game.lan_display_data_kept(id as u32, &tag, &mut tracked);
-                if let Some(stack) = stack {
-                    let (_, _, value) =
-                        tracked.meta.iter_mut().find(|entry| entry.0 == 23).unwrap();
-                    *value = Value::Item(Some(Stack::new(planks, stack.count as i32)));
-                }
-                let send = |game: &mut Game<'_>, values| {
-                    game.handle_packet(C::SetEntityData(play::SetEntityData { id, values }))
-                        .unwrap();
-                };
-                let draw = |game: &mut Game<'_>, visible: bool, color: Option<u32>| {
-                    game.glowing_vertices.borrow_mut().clear();
-                    let mut model = Vec::new();
-                    game.block_item_display_geometry(camera, 0.0, &mut model);
-                    game.text_display_geometry(camera, 0.0, &mut model, &mut Vec::new());
-                    assert_eq!(model.is_empty(), !visible, "{contents}");
-                    if let Some((layer, y)) = end_cube.filter(|_| visible) {
-                        assert_eq!(model.len(), 24, "{contents} should draw six faces");
-                        assert!(model.iter().all(|v| v.layer == layer));
-                        for (axis, planes) in [[0.5, 2.5], y, [-3.5, -2.5]].into_iter().enumerate()
-                        {
-                            for coordinate in planes {
-                                assert!(
-                                    model
-                                        .as_chunks::<4>()
-                                        .0
-                                        .iter()
-                                        .any(|face| face.iter().all(|v| v.pos[axis] == coordinate)),
-                                    "{contents} is missing its face at axis {axis}, {coordinate}"
-                                );
-                            }
-                        }
-                    }
-                    let outline = game.glowing_vertices.borrow();
-                    if let Some(color) = color.filter(|_| kind != "minecraft:text_display") {
-                        assert_eq!(outline.len(), model.len(), "{kind}");
-                        for (outline, model) in outline.iter().zip(&model) {
-                            assert_eq!(outline.color, color, "{kind}");
-                            assert_eq!(
-                                (outline.pos, outline.uv, outline.layer),
-                                (model.pos, model.uv, model.layer)
-                            );
-                        }
-                    } else {
-                        assert!(outline.is_empty(), "{kind} should draw no silhouette");
-                    }
-                };
-
-                game.score.board.add_to_team(member, team);
-                send(game, tracked.meta);
-                game.tick_text_displays();
-                assert!(game.tracked_entity_glowing(id as u32), "{kind}");
-                draw(game, true, Some(0xff56_3412));
-                // Resetting metadata takes effect before another display tick.
-                send(game, vec![(22, serializer::INT, Value::Int(-1))]);
-                draw(game, true, Some(0xff55_55ff));
-                game.score.board.remove_from_team(member);
-                draw(game, true, Some(0xffff_ffff));
-                send(game, vec![(22, serializer::INT, Value::Int(0))]);
-                draw(game, true, Some(0xff00_0000));
-                send(game, vec![(17, serializer::FLOAT, Value::Float(0.0))]);
-                draw(game, false, None);
-                send(game, vec![(17, serializer::FLOAT, Value::Float(1.0))]);
-                draw(game, true, Some(0xff00_0000));
-                send(
-                    game,
-                    vec![
-                        (22, serializer::INT, Value::Int(override_color)),
-                        (0, serializer::BYTE, Value::Byte(0)),
-                    ],
-                );
-                assert!(!game.tracked_entity_glowing(id as u32), "{kind}");
-                draw(game, true, None);
-                game.handle_packet(C::RemoveEntities(play::RemoveEntities { ids: vec![id] }))
-                    .unwrap();
-            }
-        });
-    }
-
-    #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn kept_display_data_is_what_a_build_gives() {
         crate::game::native_entity_refs::tests::with_game(|game| {
             let snbt = |s: &str| horizon_client::command::snbt::parse_fully(s).unwrap();
@@ -1813,179 +1478,5 @@ mod vehicle_meta_tests {
         );
         vehicle_meta(&mut e, 4, -1, 3.0);
         assert_eq!(e.meta.len(), 3);
-    }
-}
-
-/// Set by a test: every clean stand is rebuilt too and compared with its kept state.
-pub(crate) static VERIFY_STAND_STATES: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-#[cfg(test)]
-mod interaction_meta_tests {
-    //! A server `minecraft:interaction`'s box and response reach a guest as
-    //! `Interaction`'s synched data, sent only when they differ from the
-    //! defaults a client starts with (`Interaction.defineSynchedData`).
-    use super::*;
-
-    /// The values a client starts with, which the tracker sends whenever a
-    /// value it saw is left out again.
-    fn defaults() -> Vec<(u8, i32, Value)> {
-        vec![
-            (8, serializer::FLOAT, Value::Float(1.0)),
-            (9, serializer::FLOAT, Value::Float(1.0)),
-            (10, serializer::BOOLEAN, Value::Bool(false)),
-        ]
-    }
-
-    fn interaction(
-        id: u32,
-        width: f32,
-        height: f32,
-        response: bool,
-    ) -> crate::game::commands::OtherEntity {
-        crate::game::commands::OtherEntity {
-            attachment_lifetime: Default::default(),
-            join: Default::default(),
-            id,
-            kind: "minecraft:interaction".into(),
-            position: horizon_core::geometry::Vec3::new(4.5, 70.0, 4.5),
-            yaw: 0.0,
-            pitch: 0.0,
-            item_transformation: None,
-            interaction: Some(crate::game::interactions::InteractionState {
-                width,
-                height,
-                response,
-                attack: None,
-                interaction: None,
-            }),
-            knot_check: None,
-            eye: None,
-        }
-    }
-
-    /// What the tracker holds for `id`: the synched values it sends and the
-    /// defaults it falls back to (`ServerEntity.getNonDefaultValues`).
-    fn tracked(game: &mut Game<'_>, id: u32) -> (Vec<(u8, i32, Value)>, Vec<(u8, i32, Value)>) {
-        fn data(list: &[(u8, i32, Value)]) -> Vec<(u8, i32, Value)> {
-            // `Interaction`'s DATA_WIDTH (8), DATA_HEIGHT (9), DATA_RESPONSE (10).
-            list.iter()
-                .filter(|(index, _, _)| (8..=10).contains(index))
-                .cloned()
-                .collect()
-        }
-        let mut states = States::default();
-        game.lan_object_states(&mut states, false, 0);
-        let e = states
-            .as_slice()
-            .iter()
-            .find(|e| e.id == id as i32)
-            .expect("the interaction is tracked");
-        (data(&e.meta), data(&e.defaults))
-    }
-
-    #[test]
-    fn an_interactions_box_and_response_reach_guests_with_their_defaults() {
-        if std::env::var_os("HORIZON_TEST_RESOURCES").is_none() {
-            return;
-        }
-        // A LAN host: `lan_object_states` tracks nothing without one.
-        crate::game::native_guest_turn_tests::with_guests(|game| {
-            game.others.push(interaction(900, 2.5, 1.5, true));
-            game.others.push(interaction(901, 1.0, 1.0, false));
-            assert_eq!(
-                tracked(game, 900),
-                (
-                    vec![
-                        (8, serializer::FLOAT, Value::Float(2.5)),
-                        (9, serializer::FLOAT, Value::Float(1.5)),
-                        (10, serializer::BOOLEAN, Value::Bool(true)),
-                    ],
-                    defaults(),
-                ),
-                "a box and a response a client cannot guess, over the defaults they return to"
-            );
-            assert_eq!(
-                tracked(game, 901),
-                (Vec::new(), defaults()),
-                "an interaction at its defaults sends none of them"
-            );
-        });
-    }
-
-    #[test]
-    fn general_row_custom_name_and_visibility_sync_round_trip() {
-        use crate::game::general::GeneralRow;
-        use crate::game::remote_objects::apply_general_row_data_entry;
-        use horizon_client::text::Text;
-        use horizon_core::geometry::Vec3;
-
-        let make_row = |id| GeneralRow {
-            id,
-            uuid: [id as i32, 0, 0, 1],
-            join: horizon_client::join_seq::JoinSeq::UNJOINED,
-            type_slot: 0,
-            position: Vec3::ZERO,
-            previous: Vec3::ZERO,
-            velocity: Vec3::ZERO,
-            rotation: [0.0, 0.0],
-            previous_rotation: [0.0, 0.0],
-            age: 0,
-            dimensions_override: None,
-            render_bounds_override: None,
-            fall_distance: 0.0,
-            payload_version: 1,
-            payload_bytes: Vec::new(),
-            custom_name: None,
-            custom_name_visible: false,
-            mount: None,
-            vehicle_order: 0,
-            boarding_cooldown: 0,
-            attachment_lifetime: Default::default(),
-            base: Default::default(),
-        };
-
-        let styled = Text::colored("Clank", 0xFFAA00);
-        let mut server_named = make_row(10);
-        server_named.custom_name = Some(styled.clone());
-        server_named.custom_name_visible = true;
-
-        let (mut meta, mut defaults) = (Vec::new(), Vec::new());
-        super::general_row_meta(&server_named, &mut meta, &mut defaults);
-        assert!(meta.contains(&(
-            2,
-            serializer::OPTIONAL_COMPONENT,
-            Value::OptText(Some(horizon_client::scoreboard::component_tag(
-                &styled.component()
-            )))
-        )));
-        assert!(meta.contains(&(3, serializer::BOOLEAN, Value::Bool(true))));
-        assert!(defaults.contains(&(2, serializer::OPTIONAL_COMPONENT, Value::OptText(None))));
-        assert!(defaults.contains(&(3, serializer::BOOLEAN, Value::Bool(false))));
-
-        let mut client_named = make_row(10);
-        for (index, _, value) in &meta {
-            apply_general_row_data_entry(&mut client_named, *index, value);
-        }
-        assert_eq!(client_named.custom_name.as_ref(), Some(&styled));
-        assert!(client_named.custom_name_visible);
-
-        // Clearing via defaults resets both fields on the client.
-        for (index, _, value) in &defaults {
-            apply_general_row_data_entry(&mut client_named, *index, value);
-        }
-        assert_eq!(client_named.custom_name, None);
-        assert!(!client_named.custom_name_visible);
-
-        // An unnamed row emits neither DATA_CUSTOM_NAME nor DATA_CUSTOM_NAME_VISIBLE.
-        let server_unnamed = make_row(11);
-        let mut unnamed_meta = Vec::new();
-        super::general_row_meta(&server_unnamed, &mut unnamed_meta, &mut Vec::new());
-        assert!(unnamed_meta.is_empty(), "{unnamed_meta:?}");
-        let mut client_unnamed = make_row(11);
-        for (index, _, value) in &unnamed_meta {
-            apply_general_row_data_entry(&mut client_unnamed, *index, value);
-        }
-        assert_eq!(client_unnamed.custom_name, None);
-        assert!(!client_unnamed.custom_name_visible);
     }
 }

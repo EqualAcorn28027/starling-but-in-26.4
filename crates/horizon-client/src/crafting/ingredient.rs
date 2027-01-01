@@ -9,12 +9,11 @@ use super::native_hooks::native_ingredient;
 use super::{ItemStack, Items};
 use crate::native_stack_hooks::ingredient_test as native_ingredient_test;
 use display::display_stacks;
-use horizon_core::identifier::parse_or_keep;
 use horizon_world::native_load_context::LoadContext;
 use mod_api::__private::{WalkedIngredient, dedup_keep_order, resolved_items};
 pub use mod_api::item::crafting::{IngredientRule, Shape};
 use serde_json::Value;
-use std::{collections::HashSet, sync::Arc};
+use std::collections::HashSet;
 /// Where `Ingredient::resolve` leaves the hook's answer inside the occurrence
 /// it resolved. Written and read only here; the loads that own the sources
 /// never send or save it.
@@ -36,25 +35,8 @@ fn is_custom(kind: &str) -> bool {
 /// A set of accepted items (expanded from an item, list or tag), and the
 /// items in its `HolderSet` order, with built-in component and display rules.
 #[derive(Clone, Debug)]
-pub struct Ingredient(Arc<IngredientData>);
-
-impl std::ops::Deref for Ingredient {
-    type Target = IngredientData;
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl std::ops::DerefMut for Ingredient {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        Arc::make_mut(&mut self.0)
-    }
-}
-
-/// Cells, recipe snapshots and displays share one resolved ingredient.
-/// Editing a copy during construction detaches only that occurrence.
-#[derive(Clone, Debug)]
-pub struct IngredientData {
+// exhaustive: the game builds it with a literal; mods only read it
+pub struct Ingredient {
     /// Full candidate set; a non-simple predicate tests each concrete stack.
     pub items: HashSet<String>,
     /// Default-stack display/simple-match order; may be empty for non-simple kinds.
@@ -65,7 +47,7 @@ pub struct IngredientData {
     /// NeoForge's shapes, with their children parsed: matching a concrete
     /// stack asks each child its own `test` (a mod's kind among them),
     /// as on NeoForge — the flat list above only names items.
-    pub children: Option<(Shape, Vec<Ingredient>)>,
+    pub children: Option<(Shape, Vec<Self>)>,
     /// Built-in predicate evaluated against the concrete stack.
     pub rule: Option<IngredientRule>,
     /// Validated decoded component predicate, shared by all candidate checks.
@@ -79,22 +61,9 @@ pub struct IngredientData {
         std::sync::Arc<std::collections::HashMap<String, horizon_core::nbt::Compound>>,
 }
 impl Ingredient {
-    pub fn new(data: IngredientData) -> Self {
-        Self(Arc::new(data))
-    }
-
-    /// `Ingredient.CODEC` and `ItemStackTemplate.CODEC`: bind direct item
-    /// references before ingredient set operations can hide them.
-    pub fn validate_recipe(value: &Value, items: &Items, recipe: &str) -> Result<(), String> {
-        components::validate_recipe(value, items, true).map_err(|why| {
-            format!(
-                "recipe {}: {why}",
-                horizon_items::recipe_sources::source_path(recipe)
-            )
-        })
-    }
-    pub(super) fn validate_projection(value: &Value, items: &Items) -> Result<(), String> {
-        components::validate_recipe(value, items, false)
+    /// Reject malformed component patches before any part of a recipe is published.
+    pub fn validate_recipe(value: &Value, items: &Items, recipe: &str) -> bool {
+        components::validate_recipe(value, items, recipe)
     }
     /// Decode built-in rules and materialize display stacks at a load boundary.
     pub fn prepare_components(&mut self, items: &Items) -> Option<()> {
@@ -147,7 +116,7 @@ impl Ingredient {
 
     /// The items of a list, in order.
     pub fn of(items: Vec<String>) -> Self {
-        Self::new(IngredientData {
+        Self {
             items: items.iter().cloned().collect(),
             order: items,
             custom: None,
@@ -157,7 +126,7 @@ impl Ingredient {
             display: None,
             shown: None,
             component_defaults: Default::default(),
-        })
+        }
     }
     /// Asks the `ingredient` hook once for each mod kind in `v`, nested ones
     /// included, and leaves each answer with its occurrence for `parse`: the
@@ -283,9 +252,7 @@ impl Ingredient {
         // A mod's own kind: `resolve` asked the hook once at load and left
         // the item list it matches with the occurrence; one no load
         // resolved fails the file.
-        // `Item.CODEC` reads an id through `Identifier.parse`; one it refuses is kept as
-        // written, since whether a malformed id loads is the load's question.
-        let walked = WalkedIngredient::walk_resolved(
+        let walked = WalkedIngredient::walk(
             v,
             &items.item_tag_order,
             &|tag| {
@@ -308,7 +275,6 @@ impl Ingredient {
             },
             &resolved_items,
             &components::json_patch,
-            &|id| Some(parse_or_keep(id)),
         );
         let Some(walked) = walked else {
             log::error!("recipes: invalid ingredient (unresolved tag or malformed input): {v}");
@@ -342,7 +308,7 @@ impl Ingredient {
             Some(display) => Some(display_stacks(display, items)?),
             None => None,
         };
-        let mut ingredient = Self::new(IngredientData {
+        let mut ingredient = Self {
             items: walked.set,
             order: walked.order,
             custom: walked.custom,
@@ -352,7 +318,7 @@ impl Ingredient {
             display: walked.display,
             component_defaults: items.component_defaults.clone(),
             children,
-        });
+        };
         ingredient.prepare_components(items)?;
         let order: Vec<String> = match &ingredient.children {
             Some((Shape::Difference, kids)) => ingredient

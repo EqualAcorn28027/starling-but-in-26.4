@@ -1,13 +1,6 @@
-//! 3D skin layers (off by default): the player's outer skin layer drawn as
-//! its own pixels, each opaque texel extruded out of the model as a small
-//! slab (`threeDSkinLayers` in horizon-extras.txt, Options → Skin Customization).
-//!
-//! Vanilla draws the outer layer as one box inflated by 0.25 px, so a hat,
-//! jacket, sleeves and trousers read as a flat skin over the body. Here each
-//! texel of those boxes that the skin paints becomes a slab one texel deep:
-//! the face pushed out along the box's normal, its sides filled in where the
-//! neighbouring texel is transparent. Hair, hoods and hems then have a
-//! silhouette of their own, and the gaps between painted texels stay open.
+//! 3D skin layers (off by default) fill the space between the player's base
+//! model and the second skin layer. Painted texels span both surfaces, while
+//! transparent texels leave openings with visible edges.
 //!
 //! The geometry is built once per (skin texture, slim/wide) from the decoded
 //! 64×64 RGBA skin and cached by the game; the model tree, part names and the
@@ -30,46 +23,61 @@ pub const OUTER_PARTS: [&str; 6] = [
 /// many texels a side, wide and legacy skins alike.
 pub const SIZE: usize = 64;
 
-/// How far a texel is pushed out, in model units (1 = 1/16 block = one skin
-/// texel): the depth the 3D Skin Layers mod uses by default.
-pub const DEPTH: f32 = 1.0;
-
 /// A texel this transparent is not drawn at all (`alpha` of 0–255); the ones
 /// just above it stay, so a tinted glass-like layer keeps its translucency.
 const ALPHA_CUTOFF: u8 = 8;
 
-/// `model` with every outer-layer part replaced by its extruded geometry,
-/// or `None` when the model has no outer layer to extrude.
-pub fn extrude(model: &Part, skin: &[u8], size: usize, depth: f32) -> Option<Part> {
+/// Thickness in model pixels, including a small overlap with the body so
+/// coplanar faces cannot leave cracks where the layers meet.
+const MIN_THICKNESS: f32 = 1.0;
+const BODY_OVERLAP: f32 = 1.0 / 1024.0;
+
+/// Fill the player's outer parts down to the corresponding faces of the body.
+pub fn extrude(model: &Part, skin: &[u8], size: usize) -> Option<Part> {
     if skin.len() < size * size * 4 {
         return None;
     }
     let mut changed = false;
     let mut out = model.clone();
-    explode(&mut out, skin, size, depth, &mut changed);
+    explode(&mut out, skin, size, &mut changed);
     changed.then_some(out)
 }
 
-fn explode(part: &mut Part, skin: &[u8], size: usize, depth: f32, changed: &mut bool) {
-    if OUTER_PARTS.contains(&part.name.as_str()) {
-        let mut polygons = Vec::with_capacity(part.polygons.len() * 8);
-        for polygon in &part.polygons {
-            polygons.extend(extrude_polygon(polygon, skin, size, depth, changed));
-        }
-        part.polygons = polygons;
-    }
+fn explode(part: &mut Part, skin: &[u8], size: usize, changed: &mut bool) {
+    // In the player model, each overlay is an untransformed child of its body
+    // part. Their faces share the same coordinate system and animation.
     for child in &mut part.children {
-        explode(child, skin, size, depth, changed);
+        if OUTER_PARTS.contains(&child.name.as_str())
+            && child.pose == [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
+        {
+            child.polygons = child
+                .polygons
+                .iter()
+                .flat_map(|outer| {
+                    match part
+                        .polygons
+                        .iter()
+                        .find(|inner| inner.normal == outer.normal)
+                    {
+                        Some(inner) => {
+                            extrude_polygon(outer, inner, &child.polygons, skin, size, changed)
+                        }
+                        None => vec![outer.clone()],
+                    }
+                })
+                .collect();
+        }
+        explode(child, skin, size, changed);
     }
 }
 
-/// The slabs a face's texels make, or the face itself when it cannot be read
-/// as a texel grid (a model whose UVs are not an axis-aligned rectangle).
+/// One shell face, or the original face if it has no usable texel grid.
 fn extrude_polygon(
     polygon: &Polygon,
+    inner: &Polygon,
+    outer_faces: &[Polygon],
     skin: &[u8],
     size: usize,
-    depth: f32,
     changed: &mut bool,
 ) -> Vec<Polygon> {
     let (u0, u1, v0, v1) = polygon
@@ -101,6 +109,33 @@ fn extrude_polygon(
     let span_u = (u1 - u0).max(f32::EPSILON);
     let span_v = (v1 - v0).max(f32::EPSILON);
     let at = |u: f32, v: f32| a + (b - a) * ((u - u0) / span_u) + (c - a) * ((v - v0) / span_v);
+    // Project along the face normal. Shrinking the tangents toward the inner
+    // corners would turn every pixel into a wedge.
+    let depth = (a - position(&inner.vertices[0])).dot(n);
+    if depth <= f32::EPSILON {
+        return vec![polygon.clone()];
+    }
+    let inward = -n * (depth + BODY_OVERLAP).max(MIN_THICKNESS);
+    let axes = [du, dv];
+    let inner_bounds = axes.map(|axis| {
+        inner
+            .vertices
+            .iter()
+            .map(|v| position(v).dot(axis))
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(min, max), value| {
+                (min.min(value), max.max(value))
+            })
+    });
+    let facings = [-du, du, -dv, dv];
+    let adjacent = facings.map(|facing| {
+        outer_faces.iter().find(|face| {
+            glam::Vec3::from_array(face.normal).dot(facing) > 0.999
+                && face
+                    .vertices
+                    .iter()
+                    .any(|v| (position(v) - a).dot(n).abs() < 1e-4)
+        })
+    });
     let base_u = (u0 * size as f32).round() as i32;
     let base_v = (v0 * size as f32).round() as i32;
     let opaque = |i: i32, j: i32| {
@@ -111,7 +146,6 @@ fn extrude_polygon(
         let y = (base_v + j) as usize;
         x < size && y < size && skin[(y * size + x) * 4 + 3] > ALPHA_CUTOFF
     };
-    let wound = winding(polygon);
     let mut out = Vec::with_capacity((texels_u * texels_v) as usize);
     let step = 1.0 / size as f32;
     for j in 0..texels_v {
@@ -123,79 +157,86 @@ fn extrude_polygon(
             let (ub, vb) = (ua + step, va + step);
             let (p00, p10) = (at(ua, va), at(ub, va));
             let (p11, p01) = (at(ub, vb), at(ua, vb));
-            let lift = n * depth;
-            out.push(quad(
-                [p00 + lift, p10 + lift, p11 + lift, p01 + lift],
-                [(ua, va), (ub, va), (ub, vb), (ua, vb)],
-                polygon.normal,
-                wound,
-            ));
-            // Sides only where the neighbour is not painted: the ones between
-            // two texels would be hidden inside the layer and cost fill rate.
-            let (uc, vc) = ((ua + ub) * 0.5, (va + vb) * 0.5);
+            let uv = ((ua + ub) * 0.5, (va + vb) * 0.5);
+            out.push(quad([p00, p10, p11, p01], uv, polygon.normal));
+            // Shared sides between painted texels are inside the shell.
             let sides = [
-                ((i - 1, j), -du, [p00, p01]),
-                ((i + 1, j), du, [p10, p11]),
-                ((i, j - 1), -dv, [p01, p11]),
-                ((i, j + 1), dv, [p00, p10]),
+                ((i - 1, j), [p00, p01]),
+                ((i + 1, j), [p10, p11]),
+                ((i, j - 1), [p00, p10]),
+                ((i, j + 1), [p01, p11]),
             ];
-            for ((ni, nj), normal, [s0, s1]) in sides {
+            for (side, ((ni, nj), [s0, s1])) in sides.into_iter().enumerate() {
                 if opaque(ni, nj) {
                     continue;
                 }
-                let normal = normal.normalize_or_zero().to_array();
-                let uv = (uc, vc);
+                // At a box edge an opaque perpendicular texel already
+                // covers this wall. Omit it to avoid coplanar faces.
+                let boundary = ni < 0 || nj < 0 || ni >= texels_u || nj >= texels_v;
+                if boundary
+                    && adjacent[side]
+                        .is_some_and(|face| solid_at(face, (s0 + s1 + inward) * 0.5, skin, size))
+                {
+                    continue;
+                }
                 out.push(quad(
-                    [s0, s1, s1 + lift, s0 + lift],
-                    [uv, uv, uv, uv],
-                    normal,
-                    wound,
+                    [s0, s1, s1 + inward, s0 + inward],
+                    uv,
+                    facings[side].to_array(),
+                ));
+            }
+            // Only texels that overhang the body have a visible reverse
+            // face. Filling it closes the piece when viewed from the inside.
+            if axes
+                .iter()
+                .zip(inner_bounds)
+                .any(|(axis, (min, max))| p00.dot(*axis) < min || p11.dot(*axis) > max)
+            {
+                out.push(quad(
+                    [p00 + inward, p10 + inward, p11 + inward, p01 + inward],
+                    uv,
+                    (-n).to_array(),
                 ));
             }
         }
-    }
-    if out.is_empty() {
-        // A layer the skin leaves blank on this face: nothing to draw there.
-        *changed = true;
-        return out;
     }
     *changed = true;
     out
 }
 
-/// Which way a quad is wound against its stored normal: the sign of
-/// `(v1 - v0) x (v2 - v1)` along it. `entity.wgsl` lights back-facing pixels
-/// with the negated normal, so the slabs must wind like the face they came from.
-fn winding(polygon: &Polygon) -> f32 {
-    let p = |k: usize| {
-        let v = polygon.vertices[k];
-        glam::Vec3::new(v[0], v[1], v[2])
+fn solid_at(face: &Polygon, p: glam::Vec3, skin: &[u8], size: usize) -> bool {
+    let [a, b, _, d] = face.vertices;
+    let ab = position(&b) - position(&a);
+    let ad = position(&d) - position(&a);
+    let offset = p - position(&a);
+    let s = offset.dot(ab) / ab.length_squared();
+    let t = offset.dot(ad) / ad.length_squared();
+    if !(0.0..1.0).contains(&s)
+        || !(0.0..1.0).contains(&t)
+        || (offset - ab * s - ad * t).length_squared() > 1e-8
+    {
+        return false;
+    }
+    let texel = |axis: usize| {
+        ((a[axis] + (b[axis] - a[axis]) * s + (d[axis] - a[axis]) * t) * size as f32).floor()
+            as usize
     };
-    let geometric = (p(1) - p(0)).cross(p(2) - p(1));
-    geometric
-        .dot(glam::Vec3::from_array(polygon.normal))
-        .signum()
+    let (x, y) = (texel(3), texel(4));
+    x < size && y < size && skin[(y * size + x) * 4 + 3] == 255
 }
 
-/// A quad with `normal`, its corners reversed when needed to wind as `wound`.
-fn quad(positions: [glam::Vec3; 4], uvs: [(f32, f32); 4], normal: [f32; 3], wound: f32) -> Polygon {
-    let mut polygon = Polygon {
+fn quad(mut positions: [glam::Vec3; 4], uv: (f32, f32), normal: [f32; 3]) -> Polygon {
+    let winding = (positions[1] - positions[0]).cross(positions[2] - positions[0]);
+    if winding.dot(glam::Vec3::from_array(normal)) < 0.0 {
+        positions.swap(1, 3);
+    }
+    Polygon {
         normal,
         vertices: std::array::from_fn(|k| {
-            [
-                positions[k].x,
-                positions[k].y,
-                positions[k].z,
-                uvs[k].0,
-                uvs[k].1,
-            ]
+            [positions[k].x, positions[k].y, positions[k].z, uv.0, uv.1]
         }),
         cull_back: false,
-    };
-    if winding(&polygon) != wound {
-        polygon.vertices.reverse();
     }
-    polygon
 }
 
 fn corner(polygon: &Polygon, u: f32, v: f32) -> Option<glam::Vec3> {
@@ -203,7 +244,11 @@ fn corner(polygon: &Polygon, u: f32, v: f32) -> Option<glam::Vec3> {
         .vertices
         .iter()
         .find(|a| (a[3] - u).abs() < 1e-4 && (a[4] - v).abs() < 1e-4)
-        .map(|a| glam::Vec3::new(a[0], a[1], a[2]))
+        .map(position)
+}
+
+fn position(v: &[f32; 5]) -> glam::Vec3 {
+    glam::Vec3::new(v[0], v[1], v[2])
 }
 
 #[cfg(test)]
@@ -225,97 +270,137 @@ mod tests {
     }
 
     fn skin(alpha: [u8; 4]) -> Vec<u8> {
-        let mut skin = vec![0; 64 * 64 * 4];
+        let mut skin = vec![0; 4 * 4 * 4];
         for (i, a) in alpha.iter().enumerate() {
             skin[i * 4 + 3] = *a;
         }
         skin
     }
 
-    #[test]
-    fn one_slab_and_four_sides_for_a_single_painted_texel() {
-        let model = Part {
-            name: "hat".into(),
-            pose: [0.0; 9],
-            polygons: vec![face()],
-            children: Vec::new(),
-        };
-        let out = extrude(&model, &skin([255, 0, 0, 0]), 64, 1.0).expect("a hat");
-        // One face plus four skirts.
-        assert_eq!(out.polygons.len(), 5);
-        let top = out.polygons[0].vertices;
-        for v in top {
-            assert!(v[2] > 1.4, "the slab is pushed out: {v:?}");
+    fn head() -> Part {
+        let mut body_face = face();
+        for v in &mut body_face.vertices {
+            v[0] *= 0.75;
+            v[1] *= 0.75;
+            v[2] = 0.25;
         }
+        let pose = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        Part {
+            name: "head".into(),
+            pose,
+            polygons: vec![body_face],
+            children: vec![Part {
+                name: "hat".into(),
+                pose,
+                polygons: vec![face()],
+                children: Vec::new(),
+            }],
+        }
+    }
+
+    #[test]
+    fn painted_texel_forms_a_square_solid_joined_to_the_body() {
+        let model = head();
+        let out = extrude(&model, &skin([255, 0, 0, 0]), 4).expect("a hat");
+        assert_eq!(out.polygons[0].vertices, model.polygons[0].vertices);
+        let polygons = &out.children[0].polygons;
+        assert_eq!(polygons.len(), 6);
+        let underside = &polygons[5];
+        assert_eq!(underside.normal, [0.0, 0.0, -1.0]);
+        assert!(
+            underside
+                .vertices
+                .iter()
+                .all(|v| v[2] == -0.5 && v[3..] == [0.125, 0.125])
+        );
+        for v in polygons[0].vertices {
+            assert_eq!(v[2], 0.5);
+            assert_eq!(v[3..], [0.125, 0.125]);
+        }
+        for polygon in &polygons[1..5] {
+            let [a, b, c, _] = polygon.vertices.map(|v| position(&v));
+            assert!(
+                (b - a)
+                    .cross(c - a)
+                    .dot(glam::Vec3::from_array(polygon.normal))
+                    > 0.0
+            );
+            assert_eq!(polygon.vertices.iter().filter(|v| v[2] == -0.5).count(), 2);
+            assert_eq!(polygon.vertices.iter().filter(|v| v[2] == 0.5).count(), 2);
+        }
+        // Every wall is square: the corners on both surfaces have identical
+        // tangential coordinates, even though the body underneath is narrower.
+        for polygon in &polygons[1..5] {
+            for outer in polygon.vertices.iter().filter(|v| v[2] == 0.5) {
+                assert!(
+                    polygon
+                        .vertices
+                        .iter()
+                        .any(|inner| { inner[2] == -0.5 && inner[..2] == outer[..2] })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn texel_inside_the_body_footprint_has_no_hidden_cap() {
+        let mut model = head();
+        // The outer face covers four texels per edge. Cell (1, 1) falls
+        // wholly inside the smaller body face.
+        for v in &mut model.children[0].polygons[0].vertices {
+            v[3] *= 2.0;
+            v[4] *= 2.0;
+        }
+        let mut skin = skin([0; 4]);
+        skin[(4 + 1) * 4 + 3] = 255;
+        let out = extrude(&model, &skin, 4).unwrap();
+        assert_eq!(out.children[0].polygons.len(), 5);
+    }
+
+    #[test]
+    fn opaque_neighbor_owns_the_shared_edge() {
+        let mut model = head();
+        let side = Polygon {
+            normal: [-1.0, 0.0, 0.0],
+            vertices: [
+                [-1.0, -1.0, 0.5, 0.5, 0.0],
+                [-1.0, -1.0, -1.5, 1.0, 0.0],
+                [-1.0, 1.0, -1.5, 1.0, 0.5],
+                [-1.0, 1.0, 0.5, 0.5, 0.5],
+            ],
+            cull_back: false,
+        };
+        let mut inner = side.clone();
+        for v in &mut inner.vertices {
+            v[0] = -0.75;
+        }
+        model.polygons.push(inner);
+        model.children[0].polygons.push(side);
+        let polygons_on_side = |alpha| {
+            let out = extrude(&model, &skin([255, 0, alpha, 0]), 4).unwrap();
+            out.children[0]
+                .polygons
+                .iter()
+                .filter(|p| p.vertices.iter().all(|v| v[0] == -1.0))
+                .count()
+        };
+        // An open edge needs the front texel's wall. When the perpendicular
+        // texel is opaque, its cap covers the same area.
+        assert_eq!(polygons_on_side(0), 1);
+        assert_eq!(polygons_on_side(255), 1);
+        assert_eq!(polygons_on_side(128), 2);
     }
 
     #[test]
     fn a_transparent_face_draws_nothing() {
-        let model = Part {
-            name: "jacket".into(),
-            pose: [0.0; 9],
-            polygons: vec![face()],
-            children: Vec::new(),
-        };
-        let out = extrude(&model, &skin([0, 0, 0, 0]), 64, 1.0).expect("a jacket");
-        assert!(out.polygons.is_empty());
+        let out = extrude(&head(), &skin([0, 0, 0, 0]), 4).expect("a hat");
+        assert!(out.children[0].polygons.is_empty());
     }
 
     #[test]
-    fn a_part_that_is_not_an_outer_layer_is_untouched() {
-        let model = Part {
-            name: "head".into(),
-            pose: [0.0; 9],
-            polygons: vec![face()],
-            children: Vec::new(),
-        };
-        assert!(extrude(&model, &skin([255, 255, 255, 255]), 64, 1.0).is_none());
-    }
-
-    fn assert_wound_like_source(source: &Polygon, skin: &[u8]) {
-        let model = Part {
-            name: "hat".into(),
-            pose: [0.0; 9],
-            polygons: vec![source.clone()],
-            children: Vec::new(),
-        };
-        let out = extrude(&model, skin, 64, 1.0).expect("a hat");
-        assert!(!out.polygons.is_empty());
-        for quad in &out.polygons {
-            assert_eq!(
-                winding(quad),
-                winding(source),
-                "quad wound against its normal: {quad:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn slabs_and_skirts_are_wound_like_the_source_face() {
-        let mut flipped = face();
-        flipped.vertices.reverse();
-        for source in [face(), flipped] {
-            assert_wound_like_source(&source, &skin([255, 0, 255, 0]));
-        }
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn the_players_outer_parts_are_wound_like_the_source_faces() {
-        let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-        let opaque = vec![255; 64 * 64 * 4];
-        for key in ["minecraft:player#main", "minecraft:player_slim#main"] {
-            let model = crate::mobs::load_model(&root, key).expect(key);
-            let mut stack = vec![&model];
-            while let Some(part) = stack.pop() {
-                stack.extend(&part.children);
-                if !OUTER_PARTS.contains(&part.name.as_str()) {
-                    continue;
-                }
-                for source in &part.polygons {
-                    assert_wound_like_source(source, &opaque);
-                }
-            }
-        }
+    fn a_part_without_an_outer_layer_is_untouched() {
+        let mut model = head();
+        model.children.clear();
+        assert!(extrude(&model, &skin([255; 4]), 4).is_none());
     }
 }

@@ -45,30 +45,6 @@ struct Requests {
     current: FxHashSet<(i32, i32)>,
     finished: FxHashSet<(i32, i32)>,
 }
-impl Requests {
-    /// What the far terrain wants built now (`Builder::request`): the chunks
-    /// it draws without their detail, nearest `center` first, as
-    /// `Lod::request_detail` asks for them, without those being built or
-    /// built already. They replace the ones asked for before: what an earlier
-    /// request had and this one leaves out is behind the player, out of view,
-    /// or under the near chunks. Kept, it was built first, being the nearest,
-    /// while the columns ahead waited: flying at 40 blocks a second, two thirds
-    /// of the far columns built had been left behind by the time they were.
-    fn ask(&mut self, chunks: &[(i32, i32)], center: [i32; 2]) {
-        self.center = center;
-        self.chunks.clear();
-        for &key in chunks {
-            if !self.current.contains(&batch_origin(key)) && !self.finished.contains(&key) {
-                self.chunks.insert(key);
-            }
-        }
-        if self.chunks.len() > REQUESTS {
-            let mut sorted: Vec<_> = self.chunks.iter().copied().collect();
-            sorted.sort_unstable_by_key(|&key| (distance(key, center), key));
-            self.chunks = sorted.into_iter().take(REQUESTS).collect();
-        }
-    }
-}
 struct Shared {
     requests: Mutex<Requests>,
     wake: Condvar,
@@ -159,17 +135,15 @@ impl Builder {
                         requests.current.insert(origin);
                         origin
                     };
-                    let shaper = generator.chunk_shaper().map(|s| &**s);
-                    let result =
-                        decorated_batch(&mut state, key, BATCH, shaper, &worker.stop, |chunk| {
-                            let pos = chunk.position();
-                            let key = (pos.x, pos.z);
-                            worker.requests.lock().unwrap().finished.insert(key);
-                            let columns = columns(chunk, &terrain.biome_map, &terrain.dimension);
-                            if tx.send((key, columns)).is_err() {
-                                worker.stop.store(true, Ordering::Relaxed);
-                            }
-                        });
+                    let result = decorated_batch(&mut state, key, BATCH, &worker.stop, |chunk| {
+                        let pos = chunk.position();
+                        let key = (pos.x, pos.z);
+                        worker.requests.lock().unwrap().finished.insert(key);
+                        let columns = columns(chunk, &terrain.biome_map, &terrain.dimension);
+                        if tx.send((key, columns)).is_err() {
+                            worker.stop.store(true, Ordering::Relaxed);
+                        }
+                    });
                     worker.requests.lock().unwrap().current.remove(&key);
                     match result {
                         Ok(_) => {}
@@ -191,7 +165,18 @@ impl Builder {
         if self.shared.stop.load(Ordering::Relaxed) {
             return;
         }
-        self.shared.requests.lock().unwrap().ask(chunks, center);
+        let mut requests = self.shared.requests.lock().unwrap();
+        requests.center = center;
+        for &key in chunks {
+            if !requests.current.contains(&batch_origin(key)) && !requests.finished.contains(&key) {
+                requests.chunks.insert(key);
+            }
+        }
+        if requests.chunks.len() > REQUESTS {
+            let mut sorted: Vec<_> = requests.chunks.iter().copied().collect();
+            sorted.sort_unstable_by_key(|&key| (distance(key, center), key));
+            requests.chunks = sorted.into_iter().take(REQUESTS).collect();
+        }
         self.shared.wake.notify_all();
     }
 }
@@ -211,14 +196,11 @@ impl Drop for Builder {
 
 /// Share the two-chunk terrain halo and one-chunk feature halo across adjacent
 /// targets. Emit each target only after all nine feature centers have run.
-/// These proto chunks never enter World, lighting or normal save queues. A level's chunk shaper
-/// goes over each chunk as the real ones get it: on the terrain before decoration reads it, and
-/// again before the chunk is drawn, over what features wrote.
+/// These proto chunks never enter World, lighting or normal save queues.
 fn decorated_batch(
     worker: &mut GeneratorWorker,
     origin: (i32, i32),
     size: i32,
-    shaper: Option<&dyn horizon_core::chunk_shape::ChunkShaper>,
     stop: &AtomicBool,
     mut emit: impl FnMut(&ProtoChunk),
 ) -> Result<FxHashMap<(i32, i32), ProtoChunk>, GeneratorError> {
@@ -232,11 +214,7 @@ fn decorated_batch(
                 return Ok(FxHashMap::default());
             }
             let key = (origin.0 + dx, origin.1 + dz);
-            let mut chunk = worker.generate_proto(ChunkPos::new(key.0, key.1))?;
-            if let Some(shaper) = shaper {
-                chunk.shape(shaper);
-            }
-            chunks.insert(key, chunk);
+            chunks.insert(key, worker.generate_proto(ChunkPos::new(key.0, key.1))?);
         }
     }
     let mut remaining: FxHashMap<_, u8> = (0..size)
@@ -268,11 +246,7 @@ fn decorated_batch(
                 if let Some(left) = remaining.get_mut(&key) {
                     *left -= 1;
                     if *left == 0 {
-                        let chunk = chunks.get_mut(&key).expect("generated target");
-                        if let Some(shaper) = shaper {
-                            chunk.shape(shaper);
-                        }
-                        emit(chunk);
+                        emit(&chunks[&key]);
                     }
                 }
             }
@@ -291,7 +265,7 @@ fn decorated_region(
     center: (i32, i32),
     stop: &AtomicBool,
 ) -> Result<Option<ProtoChunk>, GeneratorError> {
-    Ok(decorated_batch(worker, center, 1, None, stop, |_| {})?.remove(&center))
+    Ok(decorated_batch(worker, center, 1, stop, |_| {})?.remove(&center))
 }
 fn columns(chunk: &ProtoChunk, biome_map: &[u16], dimension: &str) -> Arc<[Column; 256]> {
     let states = chunk.data().block_states();
@@ -762,24 +736,8 @@ mod tests {
     }
 
     use super::*;
-    /// The far decoration threads build what the latest request asks for:
-    /// the columns an earlier one asked for, left behind since, are not built.
     #[test]
-    fn far_detail_follows_the_latest_request() {
-        let mut requests = Requests::default();
-        requests.ask(&[(0, 0), (1, 0), (40, 0)], [0, 0]);
-        // Flown on east: the columns at the start are behind, out of the request.
-        requests.current.insert(batch_origin((48, 0)));
-        requests.finished.insert((41, 0));
-        requests.ask(&[(40, 0), (41, 0), (48, 1), (60, 3)], [640, 0]);
-        let mut pending: Vec<_> = requests.chunks.iter().copied().collect();
-        pending.sort_unstable();
-        // Neither what is being built nor what is done is asked for again.
-        assert_eq!(pending, [(40, 0), (60, 3)]);
-        assert_eq!(requests.center, [640, 0]);
-    }
-    #[test]
-    #[ignore = "daily"]
+    #[ignore = "requires prepared worldgen data in HORIZON_TEST_RESOURCES"]
     fn decorated_lod_refines_real_seed_canopies_and_all_dimensions() -> crate::Result<()> {
         let root = std::path::PathBuf::from(
             std::env::var_os("HORIZON_TEST_RESOURCES").expect("resources"),
@@ -1002,24 +960,17 @@ mod tests {
         let separate = started.elapsed();
         let started = std::time::Instant::now();
         let mut emitted = FxHashMap::default();
-        let region = decorated_batch(
-            &mut worker,
-            key,
-            BATCH,
-            None,
-            &AtomicBool::new(false),
-            |chunk| {
-                let pos = chunk.position();
-                assert!(
-                    emitted
-                        .insert(
-                            (pos.x, pos.z),
-                            columns(chunk, &terrain.biome_map, "minecraft:overworld")
-                        )
-                        .is_none()
-                );
-            },
-        )?;
+        let region = decorated_batch(&mut worker, key, BATCH, &AtomicBool::new(false), |chunk| {
+            let pos = chunk.position();
+            assert!(
+                emitted
+                    .insert(
+                        (pos.x, pos.z),
+                        columns(chunk, &terrain.biome_map, "minecraft:overworld")
+                    )
+                    .is_none()
+            );
+        })?;
         eprintln!(
             "far generation: {} separate targets={separate:?}, shared targets={:?}",
             emitted.len(),
@@ -1051,7 +1002,6 @@ mod tests {
                 &mut generator.worker(),
                 center,
                 BATCH,
-                None,
                 &AtomicBool::new(false),
                 |_| emitted += 1,
             )?;
@@ -1075,55 +1025,6 @@ mod tests {
                 );
             }
         }
-        // A level's chunk shaper goes over far decoration's chunks as over the real ones: one that
-        // empties the target leaves nothing to draw there, trees and ores included.
-        #[derive(Debug)]
-        struct Empty((i32, i32));
-        impl horizon_core::chunk_shape::ChunkShaper for Empty {
-            fn shape(
-                &self,
-                cx: i32,
-                cz: i32,
-                fill: &mut dyn FnMut(horizon_core::chunk_shape::ShapedRun<'_>),
-            ) {
-                if (cx, cz) != self.0 {
-                    return;
-                }
-                for i in 0..256 {
-                    fill(horizon_core::chunk_shape::ShapedRun {
-                        x: cx * 16 + i % 16,
-                        z: cz * 16 + i / 16,
-                        y: -64,
-                        height: 448,
-                        block: "minecraft:air",
-                    });
-                }
-            }
-            fn keeps_piece(&self, _: [i32; 3], _: [i32; 3]) -> bool {
-                true
-            }
-        }
-        let mut shaped = None;
-        decorated_batch(
-            &mut terrain.generator.worker(),
-            key,
-            BATCH,
-            Some(&Empty(key)),
-            &AtomicBool::new(false),
-            |chunk| {
-                let pos = chunk.position();
-                if (pos.x, pos.z) == key {
-                    shaped = Some(columns(chunk, &terrain.biome_map, "minecraft:overworld"));
-                }
-            },
-        )?;
-        assert!(
-            shaped
-                .expect("target emitted")
-                .iter()
-                .all(|c| c.spans.is_empty()),
-            "an emptied chunk draws nothing far away"
-        );
         // Reuse the saved-proto bastion fixture. Repeated speculative regions
         // must reconstruct structures after their one-shot placement flags ran.
         let generator = OverworldGenerator::for_dimension(
@@ -1157,7 +1058,7 @@ mod tests {
     /// Small End islands are decoration over the void, so the direct sampler
     /// has to estimate them from `end_island_decorated`.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "requires prepared worldgen data in HORIZON_TEST_RESOURCES"]
     fn end_small_islands_are_estimated_over_the_void() -> crate::Result<()> {
         let root = std::path::PathBuf::from(
             std::env::var_os("HORIZON_TEST_RESOURCES").expect("resources"),
@@ -1240,7 +1141,7 @@ mod tests {
     }
     /// The refined path must keep the real feature's end stone in its columns.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "requires prepared worldgen data in HORIZON_TEST_RESOURCES"]
     fn end_small_islands_from_decoration_survive_far_columns() -> crate::Result<()> {
         let root = std::path::PathBuf::from(
             std::env::var_os("HORIZON_TEST_RESOURCES").expect("resources"),
@@ -1333,7 +1234,7 @@ mod tests {
     /// Vanilla decoration places chorus plants in the End; the far columns must
     /// keep them even though they are not motion-blocking blocks.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "requires prepared worldgen data in HORIZON_TEST_RESOURCES"]
     fn end_far_columns_keep_real_chorus_plants() -> crate::Result<()> {
         let root = std::path::PathBuf::from(
             std::env::var_os("HORIZON_TEST_RESOURCES").expect("resources"),

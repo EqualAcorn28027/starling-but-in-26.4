@@ -3,7 +3,7 @@
 The mod API is built toward one shape, and every change to it is judged against that shape. This page
 explains the shape and why it is the one. The [trait mods page](../../modding/src/concepts/parts.md) says how to write against it
 today; the [project board](https://github.com/users/arismoko/projects/1) and the pinned roadmap issue
-[arismoko/horizon#771](https://github.com/arismoko/horizon/issues/771) hold the work that is still open.
+[#771](https://github.com/arismoko/horizon/issues/771) hold the work that is still open.
 
 ## One clean break
 
@@ -85,8 +85,7 @@ and [Parts](../../modding/src/concepts/parts.md).
 | Biome regions | `declare_biome_region` | Startup declarations on the sides that load the mod | Sorted by mod id, then region id. A new world records them; from then on its saved layout, not the mods, decides the Overworld's and Nether's regions ([the design](mod-biome-regions.md)). |
 | New attribute types | `declare_attribute` | Startup declarations on the sides that load the mod | When the attribute catalog grows, before entity attribute rows resolve. The mod attributes append after the vanilla ones, sorted by mod id then attribute id — the network id order on every side running the same mods. |
 | Game rules and categories | `game_rule_bool`, `game_rule_category` | Startup, before the game validates and installs the rule schema | When the game uses the installed schema to load rule values and build the rule UI. |
-| Dimension, chunk generation, biome source and density function code, structure types, ticket controllers | `register_dimension`, `register_chunk_generator`, `register_biome_source`, `register_density_function_type`, `register_structure_type`, `register_ticket_controller` | Startup declarations, consumed by world setup and generation | When the world resolves its dimension, structure or ticket registrations; a density function type when density JSON naming it loads. |
-| Random-spread structure candidates | `register_structure_candidate_selector` | Native startup, logical server generation and locate | When a level stem opts a particular structure set into the selector. |
+| Dimension, chunk generation and biome source code, structure types, ticket controllers | `register_dimension`, `register_chunk_generator`, `register_biome_source`, `register_structure_type`, `register_ticket_controller` | Startup declarations, consumed by world setup and generation | When the world resolves its dimension, structure or ticket registrations. |
 | Controls bindings | `Registrar::register_key_mapping` | Startup registration, client consumer | When the client installs the bindings in Controls and restores saved bindings. |
 | Component tooltips | `Registrar::register_tooltip_appender` | Startup registration, client consumer | The item tooltip builder uses the callback for the registered component and placement. |
 | Server commands | `Hooks::register_commands` collects `Command` usages | Server, when opening a world and on explicit command refresh | After the server rebuilds the command tree. The server owns permission checks and sends the tree to players. |
@@ -118,31 +117,31 @@ reload. Each builder should collect typed declarations and validate keys before 
 
 | Builder | Side and contract | Issue |
 | --- | --- | --- |
-| Data pack registries | Declare the entry codec before server data loading and rebuild the registry on reload. | [arismoko/horizon#811](https://github.com/arismoko/horizon/issues/811) |
-| Attribute types | Declare a namespaced attribute and its value rules before entity defaults resolve. | [arismoko/horizon#812](https://github.com/arismoko/horizon/issues/812) |
-| World generation features | Bind named feature and placement implementations before server worldgen data resolves them. | [arismoko/horizon#815](https://github.com/arismoko/horizon/issues/815) |
-| Particle providers | Bind client provider factories to particle types before the particle engine spawns instances of those types. | [arismoko/horizon#822](https://github.com/arismoko/horizon/issues/822) |
-| Entity spawn placement | Bind the server placement rules and predicates to entity types before natural spawning. | [arismoko/horizon#847](https://github.com/arismoko/horizon/issues/847) |
-| Cauldron interactions | Bind item handlers to the relevant cauldron interaction table before gameplay. | [arismoko/horizon#854](https://github.com/arismoko/horizon/issues/854) |
-| Entity renderers | The other entity families' draw routes reading the renderer table (boats, displays, TNT, the armour stand, the ender dragon), and the armour stand's and the ender dragon's draws running the layers. | [arismoko/horizon#860](https://github.com/arismoko/horizon/issues/860) |
-| Biome colour resolvers | Register named client colour resolvers for block rendering and use them when meshing. | [arismoko/horizon#873](https://github.com/arismoko/horizon/issues/873) |
-| Special item models | Register client special model codecs and bake their renderers when loading item models. | [arismoko/horizon#876](https://github.com/arismoko/horizon/issues/876) |
-| Custom item models | Resolve named client item model codecs during resource decoding. | [arismoko/horizon#877](https://github.com/arismoko/horizon/issues/877) |
-| Custom block models | Resolve named client block model codecs during model loading and baking. | [arismoko/horizon#878](https://github.com/arismoko/horizon/issues/878) |
-| Block-state models | Resolve registered client block-state model types during resource loading. | [arismoko/horizon#879](https://github.com/arismoko/horizon/issues/879) |
-| Animation types | Resolve client animation type declarations when decoding animation JSON. | [arismoko/horizon#880](https://github.com/arismoko/horizon/issues/880) |
-| Skull models | Associate client model factories and textures with skull types before rendering. | [arismoko/horizon#882](https://github.com/arismoko/horizon/issues/882) |
-| Particle groups | Register client render groups before custom particles enter the normal grouping and drawing path. | [arismoko/horizon#883](https://github.com/arismoko/horizon/issues/883) |
-| Render pipelines | Register typed client pipeline resources before a draw can request them. | [arismoko/horizon#884](https://github.com/arismoko/horizon/issues/884) |
-| Sprite source types | Resolve custom client sprite source codecs before collecting atlas sprites. | [arismoko/horizon#885](https://github.com/arismoko/horizon/issues/885) |
-| Texture atlases | Declare client atlas ids and sources so resource loads can stitch and publish them. | [arismoko/horizon#886](https://github.com/arismoko/horizon/issues/886) |
-| Picture-in-picture renderers | Bind client render-state types to renderer factories before GUI extraction uses them. | [arismoko/horizon#887](https://github.com/arismoko/horizon/issues/887) |
-| World preset editors | Bind client editor factories to preset ids before the creation screen offers them. | [arismoko/horizon#888](https://github.com/arismoko/horizon/issues/888) |
-| Entity spectator shaders | Bind client post effects to the types that select them in spectator view. | [arismoko/horizon#889](https://github.com/arismoko/horizon/issues/889) |
-| Client extensions | Associate typed client extensions with item, block, fluid and effect identities. | [arismoko/horizon#895](https://github.com/arismoko/horizon/issues/895) |
-| Fluid models | Resolve client fluid model declarations before rendering the fluid in the world. | [arismoko/horizon#896](https://github.com/arismoko/horizon/issues/896) |
-| Entity render-state modifiers | Register client callbacks keyed to the relevant renderer and apply them during extraction. | [arismoko/horizon#897](https://github.com/arismoko/horizon/issues/897) |
-| Map decoration types | Register server types whose decorations are saved with maps and synced to clients. Reuse the existing client icon draw path. | [arismoko/horizon#898](https://github.com/arismoko/horizon/issues/898) |
+| Data pack registries | Declare the entry codec before server data loading and rebuild the registry on reload. | [#811](https://github.com/arismoko/horizon/issues/811) |
+| Attribute types | Declare a namespaced attribute and its value rules before entity defaults resolve. | [#812](https://github.com/arismoko/horizon/issues/812) |
+| World generation features | Bind named feature and placement implementations before server worldgen data resolves them. | [#815](https://github.com/arismoko/horizon/issues/815) |
+| Particle providers | Bind client provider factories to particle types before the particle engine spawns instances of those types. | [#822](https://github.com/arismoko/horizon/issues/822) |
+| Entity spawn placement | Bind the server placement rules and predicates to entity types before natural spawning. | [#847](https://github.com/arismoko/horizon/issues/847) |
+| Cauldron interactions | Bind item handlers to the relevant cauldron interaction table before gameplay. | [#854](https://github.com/arismoko/horizon/issues/854) |
+| Entity renderers | The other entity families' draw routes reading the renderer table (boats, displays, TNT, the armour stand, the ender dragon), and the armour stand's and the ender dragon's draws running the layers. | [#860](https://github.com/arismoko/horizon/issues/860) |
+| Biome colour resolvers | Register named client colour resolvers for block rendering and use them when meshing. | [#873](https://github.com/arismoko/horizon/issues/873) |
+| Special item models | Register client special model codecs and bake their renderers when loading item models. | [#876](https://github.com/arismoko/horizon/issues/876) |
+| Custom item models | Resolve named client item model codecs during resource decoding. | [#877](https://github.com/arismoko/horizon/issues/877) |
+| Custom block models | Resolve named client block model codecs during model loading and baking. | [#878](https://github.com/arismoko/horizon/issues/878) |
+| Block-state models | Resolve registered client block-state model types during resource loading. | [#879](https://github.com/arismoko/horizon/issues/879) |
+| Animation types | Resolve client animation type declarations when decoding animation JSON. | [#880](https://github.com/arismoko/horizon/issues/880) |
+| Skull models | Associate client model factories and textures with skull types before rendering. | [#882](https://github.com/arismoko/horizon/issues/882) |
+| Particle groups | Register client render groups before custom particles enter the normal grouping and drawing path. | [#883](https://github.com/arismoko/horizon/issues/883) |
+| Render pipelines | Register typed client pipeline resources before a draw can request them. | [#884](https://github.com/arismoko/horizon/issues/884) |
+| Sprite source types | Resolve custom client sprite source codecs before collecting atlas sprites. | [#885](https://github.com/arismoko/horizon/issues/885) |
+| Texture atlases | Declare client atlas ids and sources so resource loads can stitch and publish them. | [#886](https://github.com/arismoko/horizon/issues/886) |
+| Picture-in-picture renderers | Bind client render-state types to renderer factories before GUI extraction uses them. | [#887](https://github.com/arismoko/horizon/issues/887) |
+| World preset editors | Bind client editor factories to preset ids before the creation screen offers them. | [#888](https://github.com/arismoko/horizon/issues/888) |
+| Entity spectator shaders | Bind client post effects to the types that select them in spectator view. | [#889](https://github.com/arismoko/horizon/issues/889) |
+| Client extensions | Associate typed client extensions with item, block, fluid and effect identities. | [#895](https://github.com/arismoko/horizon/issues/895) |
+| Fluid models | Resolve client fluid model declarations before rendering the fluid in the world. | [#896](https://github.com/arismoko/horizon/issues/896) |
+| Entity render-state modifiers | Register client callbacks keyed to the relevant renderer and apply them during extraction. | [#897](https://github.com/arismoko/horizon/issues/897) |
+| Map decoration types | Register server types whose decorations are saved with maps and synced to clients. Reuse the existing client icon draw path. | [#898](https://github.com/arismoko/horizon/issues/898) |
 
 ## Parts
 
@@ -217,11 +216,12 @@ A wasm mod keeps running on a newer game while the hooks it imports are unchange
 always builds for `wasm32-unknown-unknown`: a hook that needs an engine type takes a plain-data type of the
 API's own, converted on the game side.
 
-## The API comes first
+## Injections stay, and the API comes first
 
-A mod needing something the API lacks asks for the hook. `[[inject]]`, the native/wasm escape hatch at
-generated injection points, was removed unused (#19547, #19576); a native mod that cannot wait takes the
-native route.
+`[[inject]]` is the shared native/wasm escape hatch for what the API does not yet reach. The rule is
+API first: a mod needing something the API lacks asks for the hook that replaces the injection, and the
+injection is the stopgap until it exists. The [injections chapter](../../modding/src/concepts/injections.md) holds the current forms,
+the decision ladder and the hook-request format.
 
 ## The order of the build route
 
@@ -230,12 +230,15 @@ rests on the one before:
 
 1. **The prebuilt game.** The game as a dylib with its metadata, built daily and published as prerelease
    builds, so a native mod compiles against it instead of rebuilding the game.
-2. **The internals tier.** A per-mod declared list of game internals the prebuilt game exposes. It is native
+2. **Slots.** `[[inject]]` listeners fill compiled points without compiling game code.
+   A missing slot is refused, including on native.
+3. **The internals tier.** A per-mod declared list of game internals the prebuilt game exposes. It is native
    only and logged, and each internal a mod needs is a request for an API.
+4. **Wasm points.** API `[[inject]]` listeners use the same records on native and wasm.
    Engine internals and listed call sites are native only.
 
 A native mod that needs a supported source edit uses [mixins](../../modding/src/concepts/native-route/2-mixins.md),
-which compile game code.
+which compile game code. An inject never falls back to one.
 
 ## No telemetry
 
@@ -248,5 +251,5 @@ says what stays local.
 
 The open work is not listed here, because a list in a page goes stale. It is on the
 [project board](https://github.com/users/arismoko/projects/1), grouped by phase, and the pinned roadmap issue
-[arismoko/horizon#771](https://github.com/arismoko/horizon/issues/771) gives the direction. A change to the mod API updates its
+[#771](https://github.com/arismoko/horizon/issues/771) gives the direction. A change to the mod API updates its
 catalog `doc` and the pages it affects in the same pull request, so this page and the reference follow the code.

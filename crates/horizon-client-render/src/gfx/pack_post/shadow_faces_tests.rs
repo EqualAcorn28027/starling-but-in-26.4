@@ -46,6 +46,7 @@ fn pack() -> Post {
         terrain: Some(horizon_shaders::GbuffersInputs {
             parts: None,
             item_id_declared: false,
+            prepass_uv: false,
             far_depth: false,
             paged_maps: false,
             water_mask: false,
@@ -78,6 +79,7 @@ fn shadow_pass_draws_terrain_back_faces() {
     let mut post = gpu.build_with_terrain(
         pack(),
         Some(Geometry {
+            prepass: false,
             material_maps: false,
             buffers: &layouts,
             table: None,
@@ -112,7 +114,7 @@ fn shadow_pass_draws_terrain_back_faces() {
             usage: wgpu::BufferUsages::VERTEX,
         });
     let size = [8, 8];
-    let pixels = gpu.render_with_terrain(&mut post, size, &mut |rp, list, _, _, _| {
+    let pixels = gpu.render_with_terrain(&mut post, size, &mut |rp, list, _, _| {
         if list == TerrainList::ShadowSolid {
             rp.set_vertex_buffer(0, vertices.slice(..));
             rp.draw(0..12, 0..1);

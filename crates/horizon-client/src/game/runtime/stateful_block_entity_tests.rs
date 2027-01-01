@@ -1,5 +1,5 @@
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES; runs in an isolated scratch process"]
 fn stateful_creation_uses_actual_state_and_preserves_existing_entity() {
     use crate::game::native_entity_refs::tests::{record_key, run_fresh_cases, with_game_at};
     use horizon_client::{chunk::Chunk, containers::BlockEntity};
@@ -148,7 +148,7 @@ fn stateful_creation_uses_actual_state_and_preserves_existing_entity() {
         // outer Game write wrapper and still creates exactly one instance.
         let written = game.with_level(|_, level, ticks| {
             LevelWriteHost::set_block(
-                &mut crate::game::mod_api_host::LevelTicks::new(level, ticks),
+                &mut crate::game::mod_api_host::LevelTicks { level, ticks },
                 [3, 64, 0],
                 populated_api,
                 BlockUpdateFlags::NONE,

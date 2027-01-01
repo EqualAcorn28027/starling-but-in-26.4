@@ -134,107 +134,7 @@ fn mob(game: &super::Game<'_>, id: u32, kind: &str) -> Mob {
 }
 
 #[test]
-#[ignore = "daily"]
-fn packaged_damage_type_reaches_the_api_and_damage_command() {
-    use horizon_mod_package::Package;
-
-    let scratch = tempfile::tempdir().unwrap();
-    let package = scratch.path().join("damage_fixture.hmod");
-    let manifest_text = "
-id = 'damage_fixture'
-name = 'Damage fixture'
-version = '1'
-api = '0.2'
-capabilities = ['registries']
-";
-    let files: &[(&str, &[u8])] = &[
-        (
-            "data/damage_fixture/damage_type/shock.json",
-            br#"{"message_id":"damage_fixture.shock","scaling":"never","exhaustion":0.1}"#,
-        ),
-        (
-            "data/minecraft/tags/damage_type/bypasses_invulnerability.json",
-            br#"{"values":["damage_fixture:shock"]}"#,
-        ),
-    ];
-    std::fs::write(
-        &package,
-        Package::write_files(manifest_text, files).unwrap(),
-    )
-    .unwrap();
-    let manifest = Package::read(&package).unwrap().manifest;
-    horizon_mod_package::Content::read(&package, &manifest).unwrap();
-
-    with_game(|game| {
-        // Publish the admitted archive's data as the content loader does.
-        game.pack.data_changes =
-            horizon_assets::resource_source::ResourceSource::archive(&package).unwrap();
-        let mut request = super::world_loading::WorldRequest::new(
-            "registered damage",
-            Some("registered damage"),
-            Some(1),
-            false,
-            None,
-            Arc::new(horizon_client::gamerules::RuleRegistry::vanilla()),
-        )
-        .unwrap();
-        request.save_root = scratch.path().join("world");
-        game.load_world(request).unwrap();
-        game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
-        bind_local_player(game, 20, 123);
-        game.set_allow_commands(true);
-
-        let shock = "damage_fixture:shock";
-        assert!(
-            game.health_resources.damage.id(shock).is_some(),
-            "the world loaded the packaged type"
-        );
-        assert!(
-            game.bypasses_invulnerability(shock),
-            "the reloaded catalog's bypass tag is the one the checks read"
-        );
-
-        game.mobs.push(mob(game, 225015, "minecraft:pig"));
-        let victim = game.entity(225015).unwrap();
-        assert!(game.entity_set_invulnerable(victim, true));
-        assert_eq!(
-            victim.hurt(game, "minecraft:generic", 1.0, None, None),
-            Some(false)
-        );
-        assert!(!game.run_command("damage @s 1 damage_fixture:missing"));
-
-        game.spawn_item(
-            horizon_client::items::ItemStack::new("minecraft:stone", 1),
-            [0.0; 3],
-            [0.0; 3],
-            0,
-        );
-        let item_id = game.just_spawned_item().unwrap().id;
-        let item = game.entity(item_id).unwrap();
-        let native_hit = victim.hurt(game, shock, 1.0, None, None);
-        let command_hit = game.run_command("damage @s 1 damage_fixture:shock");
-        let item_hit = item.hurt(game, shock, 1.0, None, None);
-        assert_eq!(
-            (native_hit, command_hit, item_hit),
-            (Some(true), true, Some(true))
-        );
-        assert_eq!(game.mobs[0].health, 9.0, "the custom tag bypassed the flag");
-        assert_eq!(game.dropped[0].health, 4);
-        assert_eq!(victim.invulnerable_to_damage(game, shock), Some(false));
-
-        let player = game.player.as_mut().unwrap();
-        assert_eq!(player.health.health(), 19.0);
-        assert_eq!(player.health.food.exhaustion, 0.1);
-        let events = std::mem::take(&mut player.events);
-        game.record_combat(&events);
-        let name = horizon_client::text::Text::literal("Player");
-        let death = game.combat_death_message_for(name).component();
-        assert_eq!(death["translate"], "death.attack.damage_fixture.shock");
-    });
-}
-
-#[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn the_original_damage_is_the_hit_before_the_incoming_hook() {
     let heard = heard(|game| {
         let mut pig = mob(game, 225001, "minecraft:pig");
@@ -250,7 +150,7 @@ fn the_original_damage_is_the_hit_before_the_incoming_hook() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn pre_sets_the_health_lost_and_the_last_hurt_the_cooldown_compares() {
     let heard = heard(|game| {
         let mut pig = mob(game, 225003, "minecraft:pig");
@@ -264,7 +164,7 @@ fn pre_sets_the_health_lost_and_the_last_hurt_the_cooldown_compares() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn pre_fires_for_a_hit_its_reductions_took_to_zero() {
     let heard = heard(|game| {
         let mut witch = mob(game, 225008, "minecraft:witch");
@@ -277,7 +177,7 @@ fn pre_fires_for_a_hit_its_reductions_took_to_zero() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn pre_draws_from_the_level_random_of_the_hit() {
     heard(|game| {
         let mut expected = game.world.random.clone();
@@ -289,7 +189,7 @@ fn pre_draws_from_the_level_random_of_the_hit() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_hit_on_the_dragon_fires_pre_and_post() {
     let heard = heard(|game| {
         let mut dragon = Dragon::new(Vec3::ZERO, 0.0, 0);
@@ -303,7 +203,7 @@ fn a_hit_on_the_dragon_fires_pre_and_post() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn mob_and_dragon_post_records_fresh_hit_decision() {
     let heard = heard(|game| {
         let mut pig = mob(game, 225014, "minecraft:pig");
@@ -342,7 +242,7 @@ fn survival_player(game: &mut super::Game<'_>, id: u32) {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn post_fires_for_a_player_hit_that_absorption_took_whole() {
     let heard = heard(|game| {
         survival_player(game, 227001);
@@ -366,7 +266,7 @@ fn post_fires_for_a_player_hit_that_absorption_took_whole() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn post_fires_for_a_player_hit_a_shield_blocked_whole() {
     let heard = heard(|game| {
         survival_player(game, 227002);
@@ -377,7 +277,7 @@ fn post_fires_for_a_player_hit_a_shield_blocked_whole() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_hit_inside_the_cooldown_no_stronger_than_the_last_fires_no_post() {
     let heard = heard(|game| {
         // Pre sets 225003's damage to 2, which `lastHurt` keeps.
@@ -391,7 +291,7 @@ fn a_hit_inside_the_cooldown_no_stronger_than_the_last_fires_no_post() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn post_fires_once_for_a_killing_blow_on_a_mob() {
     let heard = heard(|game| {
         let mut pig = mob(game, 225016, "minecraft:pig");
@@ -476,9 +376,9 @@ fn killing_blow(cancel: bool) -> (Vec<(&'static str, i64)>, f32) {
 }
 
 /// Horizon's order, not NeoForge's (whose Post follows the death processing): a killing blow's
-/// Post fires once, then the death hooks, as the maintainers ruled on arismoko/horizon#3963.
+/// Post fires once, then the death hooks, as the maintainers ruled on #3963.
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_killing_blows_post_fires_once_before_the_death_hooks() {
     assert_eq!(
         killing_blow(false),
@@ -489,7 +389,7 @@ fn a_killing_blows_post_fires_once_before_the_death_hooks() {
 /// A death a mod cancels: the pig remains cancelled at 0 health with `death_canceled`,
 /// without a second Post or death on the next tick.
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_cancelled_deaths_post_fires_once_before_the_death_hooks() {
     assert_eq!(
         killing_blow(true),
@@ -498,7 +398,7 @@ fn a_cancelled_deaths_post_fires_once_before_the_death_hooks() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn the_container_names_what_armor_took() {
     let heard = heard(|game| {
         let mut zombie = mob(game, 225011, "minecraft:zombie");
@@ -515,7 +415,7 @@ fn the_container_names_what_armor_took() {
 /// A level built the normal way lends the game's hooks to its hits: a path that built it
 /// without them would run no mod's damage hook.
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_game_built_level_has_every_damage_hook() {
     with_game(|game| {
         let hooks = &game.damage_hooks;
@@ -527,7 +427,7 @@ fn a_game_built_level_has_every_damage_hook() {
 /// The real projectile hit routes (not hand-built HurtSources) preserve the direct
 /// entity through incoming, pre and post, independently of whether there is a shooter.
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn arrow_hits_name_the_projectile_on_players_mobs_and_the_dragon() {
     use horizon_client::command::args::GameMode;
     use horizon_client::health::NO_ATTACK;
@@ -550,7 +450,7 @@ fn arrow_hits_name_the_projectile_on_players_mobs_and_the_dragon() {
             game.mobs.push(mob(game, 42, "minecraft:skeleton"));
             game.mobs.push(mob(game, 43, "minecraft:pig"));
             let mut dragon = Dragon::new(Vec3::ZERO, 0.0, 0);
-            // Flying, as a hovering one, the dragon takes the arrow: only perched phases shrug it off.
+            // Hover is a sitting phase and correctly shrugs off arrows.
             dragon.set_native_phase(mod_api::DragonPhase::HoldingPattern);
             dragon.id = 44;
             game.dragon.replace(dragon);
@@ -594,7 +494,7 @@ fn arrow_hits_name_the_projectile_on_players_mobs_and_the_dragon() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn snapshot_crosses_the_real_damage_hook_with_reductions() {
     let log = heard(|game| {
         let mut container = horizon_world::living_damage::DamageContainer::new(10.0);
@@ -622,7 +522,7 @@ fn snapshot_crosses_the_real_damage_hook_with_reductions() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn unsubscribed_damage_does_not_convert() {
     mod_platform::testing::with_mods(Vec::<mod_api::ModEntry>::new().into(), || {
         with_game(|game| {
@@ -643,197 +543,4 @@ fn unsubscribed_damage_does_not_convert() {
             super::api_values::damage::CONVERSIONS.with(|count| assert_eq!(count.get(), 0));
         })
     });
-}
-
-#[test]
-#[ignore = "daily"]
-fn a_damage_listener_reads_vanilla_and_datapack_damage_type_tags_across_reload() {
-    #[derive(Debug, PartialEq)]
-    struct Seen {
-        damage_type: String,
-        is_projectile: Option<bool>,
-        is_fire: Option<bool>,
-        custom_hot: Option<bool>,
-        undefined_tag: Option<bool>,
-        unknown_type: Option<bool>,
-    }
-    struct TagListener(Arc<Mutex<Vec<Seen>>>);
-    #[mod_api::__subscriptions]
-    impl Hooks for TagListener {
-        fn living_incoming_damage(
-            &self,
-            level: &mut dyn LevelRandomHost,
-            event: &mut LivingIncomingDamageEvent<'_>,
-        ) -> mod_api::Flow {
-            let tags = level.tags();
-            let key = |id| tags.key(&mod_api::Identifier::parse(id).unwrap()).unwrap();
-            let projectile = key("minecraft:is_projectile");
-            let fire = key("minecraft:is_fire");
-            let hot = key("demo:hot");
-            let missing = key("demo:missing");
-            self.0.lock().unwrap().push(Seen {
-                damage_type: event.source.damage_type.to_owned(),
-                is_projectile: tags.damage_type_in_tag(event.source.damage_type, projectile),
-                is_fire: tags.damage_type_in_tag(event.source.damage_type, fire),
-                custom_hot: tags.damage_type_in_tag(event.source.damage_type, hot),
-                undefined_tag: tags.damage_type_in_tag(event.source.damage_type, missing),
-                unknown_type: tags.damage_type_in_tag("demo:no_such_type", projectile),
-            });
-            mod_api::Flow::Continue
-        }
-    }
-
-    let scratch = tempfile::tempdir().unwrap();
-    let save_root = scratch.path().join("world");
-    let pack = save_root.join("datapacks/damage_tags");
-    std::fs::create_dir_all(pack.join("data/demo/damage_type")).unwrap();
-    std::fs::create_dir_all(pack.join("data/demo/tags/damage_type")).unwrap();
-    std::fs::write(
-        pack.join("pack.mcmeta"),
-        br#"{"pack":{"description":"damage tags","min_format":101,"max_format":101}}"#,
-    )
-    .unwrap();
-    std::fs::write(
-        pack.join("data/demo/damage_type/shock.json"),
-        br#"{"message_id":"demo.shock","scaling":"never","exhaustion":0.0}"#,
-    )
-    .unwrap();
-    let hot_tag_file = pack.join("data/demo/tags/damage_type/hot.json");
-    std::fs::write(&hot_tag_file, br#"{"values":["demo:shock"]}"#).unwrap();
-
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    mod_platform::testing::with_mods(
-        vec![mod_api::ModEntry::new(
-            "damage_tag_listener",
-            Box::new(TagListener(seen.clone())),
-        )]
-        .into(),
-        || {
-            with_game(|game| {
-                // Before authoritative tags are supplied to a HitLevel, damage_type_in_tag is None.
-                {
-                    use mod_api::LevelHost;
-                    let empty_hit = super::native_hooks::HitLevel::new(
-                        horizon_client::health::DamageLevel::of(
-                            &mut game.world,
-                            game.pack.assets.registry,
-                            None,
-                            None,
-                            &game.damage_hooks,
-                        ),
-                    );
-                    let projectile = empty_hit
-                        .tags()
-                        .key(&mod_api::Identifier::parse("minecraft:is_projectile").unwrap())
-                        .unwrap();
-                    assert_eq!(
-                        empty_hit
-                            .tags()
-                            .damage_type_in_tag("minecraft:arrow", projectile),
-                        None
-                    );
-                }
-
-                let mut request = super::world_loading::WorldRequest::new(
-                    "damage tag reload",
-                    Some("damage tag reload"),
-                    Some(1),
-                    false,
-                    None,
-                    Arc::new(horizon_client::gamerules::RuleRegistry::vanilla()),
-                )
-                .unwrap();
-                request.save_root = save_root.clone();
-                game.load_world(request).unwrap();
-                game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
-                bind_local_player(game, 20, 123);
-                game.set_allow_commands(true);
-
-                game.mobs.push(mob(game, 225020, "minecraft:pig"));
-                let victim = game.entity(225020).unwrap();
-                for damage_type in [
-                    "minecraft:arrow",
-                    "minecraft:in_fire",
-                    "minecraft:mob_attack",
-                    "demo:shock",
-                ] {
-                    game.mobs[0].hurt_time = 0;
-                    game.mobs[0].invulnerable_time = 0;
-                    game.mobs[0].health = 20.0;
-                    // The damage cooldown a 1-damage hit inside would be refused by.
-                    game.mobs[0].invulnerable = 0;
-                    assert_eq!(
-                        victim.hurt(game, damage_type, 1.0, None, None),
-                        Some(true),
-                        "{damage_type}"
-                    );
-                }
-
-                std::fs::write(&hot_tag_file, br#"{"values":["minecraft:mob_attack"]}"#).unwrap();
-                assert!(game.run_command("reload"));
-
-                for damage_type in ["demo:shock", "minecraft:mob_attack"] {
-                    game.mobs[0].hurt_time = 0;
-                    game.mobs[0].invulnerable_time = 0;
-                    game.mobs[0].invulnerable = 0;
-                    game.mobs[0].health = 20.0;
-                    assert_eq!(victim.hurt(game, damage_type, 1.0, None, None), Some(true));
-                }
-            });
-        },
-    );
-
-    assert_eq!(
-        *seen.lock().unwrap(),
-        vec![
-            Seen {
-                damage_type: "minecraft:arrow".into(),
-                is_projectile: Some(true),
-                is_fire: Some(false),
-                custom_hot: Some(false),
-                undefined_tag: Some(false),
-                unknown_type: None,
-            },
-            Seen {
-                damage_type: "minecraft:in_fire".into(),
-                is_projectile: Some(false),
-                is_fire: Some(true),
-                custom_hot: Some(false),
-                undefined_tag: Some(false),
-                unknown_type: None,
-            },
-            Seen {
-                damage_type: "minecraft:mob_attack".into(),
-                is_projectile: Some(false),
-                is_fire: Some(false),
-                custom_hot: Some(false),
-                undefined_tag: Some(false),
-                unknown_type: None,
-            },
-            Seen {
-                damage_type: "demo:shock".into(),
-                is_projectile: Some(false),
-                is_fire: Some(false),
-                custom_hot: Some(true),
-                undefined_tag: Some(false),
-                unknown_type: None,
-            },
-            Seen {
-                damage_type: "demo:shock".into(),
-                is_projectile: Some(false),
-                is_fire: Some(false),
-                custom_hot: Some(false),
-                undefined_tag: Some(false),
-                unknown_type: None,
-            },
-            Seen {
-                damage_type: "minecraft:mob_attack".into(),
-                is_projectile: Some(false),
-                is_fire: Some(false),
-                custom_hot: Some(true),
-                undefined_tag: Some(false),
-                unknown_type: None,
-            },
-        ]
-    );
 }

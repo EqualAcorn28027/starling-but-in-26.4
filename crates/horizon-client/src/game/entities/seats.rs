@@ -1,6 +1,5 @@
-//! Vehicles with nothing of their own to steer or seat with: armor stands, display entities,
-//! interactions and the other entities Horizon keeps as their compound (a marker, which takes no rider at
-//! all, is not one of them). `RideCommand.mount` forces the ride
+//! Vehicles with nothing of their own to steer or seat with: armor stands, display entities, markers,
+//! interactions and the other entities Horizon keeps as their compound. `RideCommand.mount` forces the ride
 //! (`startRiding(vehicle, true, true)`), so any of them takes a rider; the rider then sits at the vehicle's
 //! default passenger attachment and gets off on sneak, as vanilla's `Entity` does for a vehicle that
 //! overrides neither.
@@ -63,34 +62,22 @@ impl Game<'_> {
     /// The armor stand or kept entity `id` as a vehicle, if it is one.
     pub(super) fn seat(&self, id: u32) -> Option<Seat> {
         if let Some(a) = self.armor_stands.iter().find(|a| a.id == id) {
-            let (height, width) =
-                horizon_gameplay::seats::armor_stand_dimensions(a.marker, a.small);
+            // ArmorStand: sized(0.5F, 1.975F), half that when small, nothing as a
+            // marker; the passenger point is the float height widened to double.
+            let (height, width) = if a.marker {
+                (0.0, 0.0)
+            } else if a.small {
+                (f64::from(0.9875_f32), 0.25)
+            } else {
+                (f64::from(1.975_f32), 0.5)
+            };
             return Some(Seat {
                 position: a.position,
                 height,
                 width,
             });
         }
-        if let Some(row) = self.resident_entities.general.rows.iter().find(|row| {
-            row.id == id
-                && !self
-                    .persist
-                    .removals
-                    .contains(&super::commands::Target::General(id))
-        }) {
-            let (width, height) = row.effective_dimensions();
-            return Some(Seat {
-                position: row.position,
-                height,
-                width: width as f32,
-            });
-        }
         let o = self.others.iter().find(|o| o.id == id)?;
-        // `Marker.couldAcceptPassenger` is false: not even `/ride`'s forced
-        // `startRiding(vehicle, true, true)` puts a rider on a marker.
-        if matches!(o.kind.as_str(), "minecraft:marker" | "marker") {
-            return None;
-        }
         let (height, width) = other_height(&o.kind, self.persist_raw(id));
         Some(Seat {
             position: o.position,

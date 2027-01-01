@@ -5,29 +5,16 @@ use super::{
     Renderer, check_layers, cull, describe_adapter, is_software, oit, pack_timing, startup_step,
     surface_format, timing,
 };
-// Mesh shader capability negotiation on request (spec #17243 step 1).
-#[path = "mesh_autotune.rs"]
-pub(super) mod mesh_autotune;
-#[path = "mesh_shader.rs"]
-pub(super) mod mesh_shader;
+// Ray tracing on request, which the device needs from its creation (gfx.rs may not grow).
+#[path = "ray_query.rs"]
+pub(super) mod ray_query;
 use std::sync::Arc;
 use winit::window::Window;
 
-/// Video memory the allocator shares out in blocks of 4-16 MiB (Vulkan and DirectX 12); a
-/// buffer or texture larger than a block gets a block of exactly its size, which is freed
-/// with it. With blocks of 8-64 MiB (`MemoryHints::MemoryUsage`) the size grew with each
-/// block opened, and the few small buffers that live all session (section tests, clouds,
-/// the staging belt) each kept a 32 or 64 MiB block from being freed: some 140 of 540 MB
-/// reserved were empty in a loaded world at render distance 12 (#15723).
-pub(super) const MEMORY_HINTS: wgpu::MemoryHints = wgpu::MemoryHints::Manual {
-    suballocated_device_memory_block_size: 4 << 20..16 << 20,
-};
-
 /// Sets the window surface up on `device`: the swapchain format (`surface_format`), the
-/// copies screenshots and frame generation make, Mailbox when the surface offers it
-/// (`keep_mode`, a replaced renderer's mode, first), and how many frames the swapchain may
-/// hold ahead (`direct_scanout`, a Wayland window: `output_apply::frame_latency`). `caps`
-/// are the surface's capabilities on `adapter`. Errs, instead of wgpu's panic, when the surface can't be configured on
+/// copies screenshots and frame generation make, and Mailbox when the surface offers it
+/// (`keep_mode`, a replaced renderer's mode, first). `caps` are the surface's capabilities
+/// on `adapter`. Errs, instead of wgpu's panic, when the surface can't be configured on
 /// this device: a hybrid laptop's discrete GPU under Wayland accepts the surface in
 /// `request_adapter` and fails only here (#13493).
 #[allow(clippy::too_many_arguments)]
@@ -39,7 +26,6 @@ pub(super) fn set_up_surface(
     caps: wgpu::SurfaceCapabilities,
     size: winit::dpi::PhysicalSize<u32>,
     keep_mode: Option<wgpu::PresentMode>,
-    direct_scanout: bool,
     log_step: bool,
 ) -> std::result::Result<(wgpu::SurfaceConfiguration, wgpu::SurfaceCapabilities), String> {
     let max_side = device.limits().max_texture_dimension_2d;
@@ -51,15 +37,7 @@ pub(super) fn set_up_surface(
         )
         .ok_or("surface has no supported configuration")?;
     config.format = surface_format(&caps.formats, config.format);
-    let supports_view_formats = adapter
-        .get_downlevel_capabilities()
-        .flags
-        .contains(wgpu::DownlevelFlags::VIEW_FORMATS);
-    config.view_formats = if supports_view_formats {
-        vec![config.format.remove_srgb_suffix()]
-    } else {
-        Vec::new()
-    };
+    config.view_formats = vec![config.format.remove_srgb_suffix()];
     // Screenshots copy the presented frame back from the swapchain, frame
     // generation's present thread copies its frames in.
     if caps.usages.contains(wgpu::TextureUsages::COPY_SRC) {
@@ -68,64 +46,21 @@ pub(super) fn set_up_surface(
     if caps.usages.contains(wgpu::TextureUsages::COPY_DST) {
         config.usage |= wgpu::TextureUsages::COPY_DST;
     }
-    // Never configure a mode the surface does not offer: on a surface
-    // with neither Mailbox nor Fifo that forced Fifo and failed the setup
-    // on this adapter (#21436).
     config.present_mode = keep_mode
         .filter(|mode| caps.present_modes.contains(mode))
-        .or_else(|| {
-            [
-                wgpu::PresentMode::Mailbox,
-                wgpu::PresentMode::Fifo,
-                wgpu::PresentMode::Immediate,
-            ]
-            .into_iter()
-            .find(|mode| caps.present_modes.contains(mode))
-        })
-        .or_else(|| caps.present_modes.first().copied())
-        .unwrap_or(wgpu::PresentMode::Fifo);
-    config.desired_maximum_frame_latency =
-        super::output_apply::frame_latency(config.present_mode, direct_scanout);
+        .unwrap_or_else(|| super::first_present_mode(&caps.present_modes));
     if log_step {
-        log_configured(&config, Some("device ready; "));
+        startup_step(format_args!(
+            "device ready; configuring the surface ({}x{} {:?}, {:?}){}",
+            config.width,
+            config.height,
+            config.format,
+            config.present_mode,
+            super::memory_note()
+        ));
     }
-    Renderer::configure(device, surface, &config, None, direct_scanout, device_lost)?;
+    Renderer::configure(device, surface, &config, None, device_lost)?;
     Ok((config, caps))
-}
-/// The swapchain's size, format and present mode as last logged.
-static LOGGED: std::sync::Mutex<Option<(u32, u32, wgpu::TextureFormat, wgpu::PresentMode)>> =
-    std::sync::Mutex::new(None);
-/// Logs the window surface's size, format and present mode: at the start (`start` leads the
-/// line, flushed as a startup step), and once after each configuration that changed one of
-/// them (fullscreen and back, a resize, VSync, HDR output): the start line alone left a
-/// reconfigured swapchain's present mode unknown.
-pub(super) fn log_configured(config: &wgpu::SurfaceConfiguration, start: Option<&str>) {
-    let key = (
-        config.width,
-        config.height,
-        config.format,
-        config.present_mode,
-    );
-    let changed = LOGGED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .replace(key)
-        != Some(key);
-    if start.is_none() && !changed {
-        return;
-    }
-    let line = format!(
-        "configuring the surface ({}x{} {:?}, {:?}, {} frames ahead)",
-        config.width,
-        config.height,
-        config.format,
-        config.present_mode,
-        config.desired_maximum_frame_latency
-    );
-    match start {
-        Some(lead) => startup_step(format_args!("{lead}{line}")),
-        None => log::info!("Horizon renderer: {line}"),
-    }
 }
 /// What `pick_adapter` knows of one of a backend's adapters.
 #[derive(Clone, Copy, Debug)]
@@ -169,42 +104,6 @@ pub(super) struct Adapted {
     pub(super) device_lost: Arc<std::sync::atomic::AtomicBool>,
     pub(super) configured: Option<(wgpu::SurfaceConfiguration, wgpu::SurfaceCapabilities)>,
 }
-/// What the device has to offer from its creation: the sprite arrays' `layers`, and ray queries
-/// (`rays`) when the Ray Tracing setting, `HORIZON_RAY_TRACING` and the pack picked at startup
-/// want them (`rt::query::wanted`).
-#[derive(Clone, Copy, Debug)]
-pub(super) struct DeviceNeeds {
-    pub(super) layers: u32,
-    pub(super) rays: bool,
-    pub(super) rays_forced: bool,
-    pub(super) mesh_pipeline: crate::graphics::TerrainPipelineMode,
-}
-impl DeviceNeeds {
-    /// Whether the device will be asked for a Shader Model 6.5 feature: ray queries (`rays`) or
-    /// mesh shaders (`HORIZON_MESH_SHADER` / `Graphics::terrain_pipeline`). On DirectX 12, FXC
-    /// can't compile those; DXC can.
-    pub(super) fn shader_model_6_5(self) -> bool {
-        self.rays || mesh_shader::switch_with(self.mesh_pipeline) != mesh_shader::Switch::Off
-    }
-}
-impl super::output::FrameRequest {
-    /// What a device opened for this request, under the `ray_tracing` and `terrain_pipeline`
-    /// settings, with `layers` sprite layers needs.
-    pub(super) fn needs(
-        self,
-        layers: u32,
-        ray_tracing: crate::graphics::RayTracingMode,
-        mesh_pipeline: crate::graphics::TerrainPipelineMode,
-    ) -> DeviceNeeds {
-        let sw = super::rt::query::switch_with(ray_tracing);
-        DeviceNeeds {
-            layers,
-            rays: super::rt::query::wanted(sw, self.ray_tracing),
-            rays_forced: sw == super::rt::query::Switch::On,
-            mesh_pipeline,
-        }
-    }
-}
 /// Opens a device on `adapter` and configures the window's `surface` on it (none
 /// offscreen). An adapter the surface offers no format on fails before its device opens.
 pub(super) async fn open_adapter(
@@ -212,7 +111,7 @@ pub(super) async fn open_adapter(
     window: &Arc<Window>,
     surface: Option<&wgpu::Surface<'static>>,
     adapter: &wgpu::Adapter,
-    needs: DeviceNeeds,
+    layers: u32,
 ) -> std::result::Result<Adapted, AdapterFailure> {
     let caps = surface.map(|surface| surface.get_capabilities(adapter));
     if caps.as_ref().is_some_and(|caps| caps.formats.is_empty()) {
@@ -221,9 +120,10 @@ pub(super) async fn open_adapter(
         ));
     }
     describe_adapter(adapter);
+    ray_query::note_offer(adapter);
     let info = adapter.get_info();
     let limits = adapter.limits();
-    if let Err(e) = check_layers(adapter, needs.layers) {
+    if let Err(e) = check_layers(adapter, layers) {
         return Err(AdapterFailure::Failed(format!("{name}: {e}")));
     }
     // Mappable primary buffers: section pages that no longer fit in
@@ -231,14 +131,15 @@ pub(super) async fn open_adapter(
     // targets with the adapter's own format features) and R11F_G11F_B10F: a float
     // stand-in neither clamps nor drops NaN. Subgroups: shader packs' compute programs
     // (`MC_GL_KHR_shader_subgroup_*`); storage buffers in vertex shaders, clearing and
-    // atomics on images: their buffers and images. Filtering 32-bit float textures: shader
-    // packs' RGBA32F buffers, which GL filters and mipmaps. Count draws: GPU culling's (`gpu_culling`).
+    // atomics on images: their buffers and images. Depth clamping: what lies between the light
+    // and a shader pack's shadow camera still casts its shadow (`light_frustum`). Filtering
+    // 32-bit float textures: shader packs' RGBA32F buffers, which GL filters and mipmaps. Count
+    // draws: GPU culling's (`gpu_culling`).
     let features = timing::GpuTimer::features(adapter)
         | pack_timing::PassTiming::features(adapter)
         | cull::Cull::features(adapter)
         | oit::features(adapter)
-        | super::rt::query::features(adapter, needs.rays, needs.rays_forced)
-        | mesh_shader::features_for(adapter, needs.mesh_pipeline)
+        | ray_query::features(adapter)
         | (adapter.features()
             & (wgpu::Features::INDIRECT_FIRST_INSTANCE
                 | wgpu::Features::MULTI_DRAW_INDIRECT_COUNT
@@ -250,9 +151,10 @@ pub(super) async fn open_adapter(
                 | wgpu::Features::VERTEX_WRITABLE_STORAGE
                 | wgpu::Features::CLEAR_TEXTURE
                 | wgpu::Features::TEXTURE_ATOMIC
-                | wgpu::Features::FLOAT32_FILTERABLE
-                | wgpu::Features::PIPELINE_CACHE));
+                | wgpu::Features::DEPTH_CLIP_CONTROL
+                | wgpu::Features::FLOAT32_FILTERABLE));
     let driver = format!("{} {}", info.driver, info.driver_info);
+    crate::hud::set_gpu_texture_side(adapter.limits().max_texture_dimension_2d);
     startup_step(format_args!(
         "requesting the device (driver {}) with features [{features}] and the adapter's \
          limits (buffers up to {} bytes, storage bindings up to {} bytes, {} texture layers)",
@@ -264,35 +166,46 @@ pub(super) async fn open_adapter(
         limits.max_storage_buffer_binding_size,
         limits.max_texture_array_layers,
     ));
-    let desc = wgpu::DeviceDescriptor {
+    let mut desc = wgpu::DeviceDescriptor {
         label: Some("Horizon device"),
         required_features: features,
         required_limits: limits,
-        memory_hints: MEMORY_HINTS,
-        experimental_features: mesh_shader::experimental(features),
+        // Video memory in blocks of 8-64 MiB instead of 128-256 MiB (Vulkan and DirectX 12):
+        // with the larger blocks a few small buffers kept whole blocks the arena's pages had
+        // left, and over half the video memory reserved was unused (1,344 MiB for 500).
+        memory_hints: wgpu::MemoryHints::MemoryUsage,
+        experimental_features: ray_query::experimental(features),
         ..Default::default()
     };
-    #[cfg(not(target_os = "macos"))]
-    let opened = match info.backend {
-        wgpu::Backend::Vulkan => {
-            let extra = crate::render_slots::vulkan_device::collect_once().device_extensions();
-            horizon_hdr::vulkan_interop::open_vulkan_device_with_extensions(adapter, &desc, extra)
+    let open = async |desc: &wgpu::DeviceDescriptor<'_>| {
+        #[cfg(not(target_os = "macos"))]
+        if info.backend == wgpu::Backend::Vulkan
+            && let Some(opened) = horizon_hdr::open_vulkan_device(adapter, desc)
+        {
+            return opened;
         }
-        _ => None,
+        adapter.request_device(desc).await
     };
-    #[cfg(target_os = "macos")]
-    let opened = None;
-    let opened = match opened {
-        Some(opened) => opened,
-        None => adapter.request_device(&desc).await,
-    };
+    let mut opened = open(&desc).await;
+    // Ray tracing (experimental, #470): a device that won't open with ray queries opens without.
+    if let Err(e) = &opened
+        && desc
+            .required_features
+            .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
+    {
+        log::warn!(
+            "Horizon renderer: the ray-tracing device failed to open ({e}); opening a plain one \
+             instead"
+        );
+        desc.required_features
+            .remove(wgpu::Features::EXPERIMENTAL_RAY_QUERY);
+        desc.experimental_features = wgpu::ExperimentalFeatures::disabled();
+        opened = open(&desc).await;
+    }
     let (device, queue) = match opened {
         Ok(opened) => opened,
         Err(e) => return Err(AdapterFailure::Failed(format!("{name} device: {e}"))),
     };
-    if info.backend == wgpu::Backend::Vulkan {
-        horizon_hdr::vulkan_interop::record_granted_from_device(&device);
-    }
     let device_lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let lost = device_lost.clone();
     device.set_device_lost_callback(move |reason, message| {
@@ -300,7 +213,10 @@ pub(super) async fn open_adapter(
         if reason == wgpu::DeviceLostReason::Destroyed {
             return;
         }
-        log::warn!("Horizon renderer: the graphics device was lost ({reason:?}: {message})");
+        log::warn!(
+            "Horizon renderer: the graphics device was lost ({reason:?}: {message}){}",
+            super::memory_note()
+        );
         lost.store(true, std::sync::atomic::Ordering::Relaxed);
     });
     let configured = match (surface, caps) {
@@ -313,7 +229,6 @@ pub(super) async fn open_adapter(
                 caps,
                 window.inner_size(),
                 None,
-                super::window_on_wayland(window),
                 true,
             )
             .map_err(AdapterFailure::CannotPresent)?,

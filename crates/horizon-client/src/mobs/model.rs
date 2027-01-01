@@ -111,30 +111,15 @@ impl ModelNormals {
         }
         self
     }
-    #[inline]
-    pub(super) fn part_rotated(
-        mut self,
-        pose: [f32; 9],
-        rotation: glam::Mat3,
-        identity_rot: bool,
-    ) -> Self {
-        if !identity_rot {
-            self.matrix *= rotation;
-        }
-        let (sx, sy, sz) = (pose[6], pose[7], pose[8]);
-        if sx == 1.0 && sy == 1.0 && sz == 1.0 {
-            return self;
-        }
-        if sx.abs() == sy.abs() && sx.abs() == sz.abs() {
-            if sx.min(sy).min(sz) < 0.0 {
-                self.matrix.x_axis *= sx.signum();
-                self.matrix.y_axis *= sy.signum();
-                self.matrix.z_axis *= sz.signum();
+    pub(super) fn part_rotated(mut self, pose: [f32; 9], rotation: glam::Mat3) -> Self {
+        self.matrix *= rotation;
+        let scale = glam::Vec3::new(pose[6], pose[7], pose[8]);
+        if scale.x.abs() == scale.y.abs() && scale.x.abs() == scale.z.abs() {
+            if scale.min_element() < 0.0 {
+                self.matrix *= glam::Mat3::from_diagonal(scale.signum());
             }
         } else {
-            self.matrix.x_axis *= sx.recip();
-            self.matrix.y_axis *= sy.recip();
-            self.matrix.z_axis *= sz.recip();
+            self.matrix *= glam::Mat3::from_diagonal(scale.recip());
             self.trusted = false;
         }
         self

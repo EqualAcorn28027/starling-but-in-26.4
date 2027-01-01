@@ -2,32 +2,6 @@
 use super::*;
 use crate::screen_draw::Draw;
 
-/// Stable agent handles for the options menu actions, not for their captions.
-fn button_id(page: Page, act: &Act) -> Option<&'static str> {
-    match (page, act) {
-        (_, Act::Done) => Some("done"),
-        (_, Act::Cycle(opt)) => opt.agent_id(),
-        (Page::Horizon, Act::Push(Page::Agent)) => Some("ai-agent"),
-        (Page::Main, Act::Push(page)) => Some(match page {
-            Page::Online => "online",
-            Page::Skin => "skin-customization",
-            Page::Sound => "music-sounds",
-            Page::Graphics => "video-settings",
-            Page::Controls => "controls",
-            Page::Language => "language",
-            Page::Chat => "chat-settings",
-            Page::Packs => "resource-packs",
-            Page::Accessibility => "accessibility-settings",
-            Page::Horizon => "horizon-settings",
-            Page::Mods => "mods",
-            Page::Credits => "credits-attribution",
-            _ => return None,
-        }),
-        (Page::Main, Act::None) if !horizon_extras() => Some("telemetry-data"),
-        _ => None,
-    }
-}
-
 pub(super) enum FrameDraw {
     Error,
     Calibration(crate::hdr_calibration::Layout),
@@ -46,12 +20,31 @@ pub(super) enum FrameDraw {
     Complete,
 }
 impl OptionsUi {
+    #[cfg(target_os = "android")]
+    pub fn display_open(&self) -> bool {
+        Self::graphics_page(self.page()).is_some()
+            && self.graphics.selected_page() == Some(crate::graphics_ui::Page::Display)
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn safe_zone_preview(
+        &mut self,
+        s: &Settings,
+        size: (f32, f32),
+        cursor: (f32, f32),
+    ) -> Option<crate::android_display::SafeZone> {
+        Self::graphics_page(self.page())?;
+        match self.graphics.preview_row(s, size, cursor)? {
+            crate::graphics_ui::Item::Display(option) => option.margin_preview(),
+            _ => None,
+        }
+    }
+
     /// Discard a cancelled frame, including the hosted shell's prepared view.
     pub fn discard_draw(&mut self) {
         if let Some(FrameDraw::Shell(page)) = self.frame_draw.take() {
             let hosted: &mut dyn shell::Hosted = match page {
                 Page::Extras => &mut self.extras,
-                Page::Added(_) => &mut self.added,
                 page if Self::graphics_page(page).is_some() => &mut self.graphics,
                 Page::ControllerRadial => &mut self.radial,
                 Page::ControllerRadialPick => &mut self.radial_pick,
@@ -72,7 +65,7 @@ impl OptionsUi {
         atlas: &HudAtlas,
     ) {
         self.discard_draw();
-        self.output = output.shown(self.in_world);
+        self.output = output;
         let (w, h) = (batch.width, batch.height);
         let page = self.page();
         if self.resource_error.is_some() {
@@ -281,10 +274,7 @@ impl OptionsUi {
             .as_ref()
             .expect("resource error remains open");
         let (w, h) = (batch.width, batch.height);
-        let title = self
-            .resource_error_title
-            .clone()
-            .unwrap_or_else(|| tr("resourcePack.load_fail"));
+        let title = tr("resourcePack.load_fail");
         // An alert: its title and its message.
         crate::widgets::begin_screen(|| {
             crate::widgets::ScreenInfo::new(
@@ -369,7 +359,7 @@ impl OptionsUi {
             // does not: the description goes when the mouse leaves, like
             // vanilla's.
             let tip_hover = pointer_over || (is_focused && self.focus_from_keyboard);
-            if tip_hover && let Some(tip) = tooltip_text(self, s, wd) {
+            if tip_hover && let Some(tip) = tooltip_text(s, wd) {
                 tooltip = Some(match &wd.kind {
                     // The duplicate keybinds tooltip keeps its own lines.
                     WKind::Button {
@@ -385,20 +375,57 @@ impl OptionsUi {
                     (!pointer_over || self.pad_driving).then_some([wd.x, wd.y, wd.w, wd.h]);
             }
             match &wd.kind {
-                WKind::Button { label, active, act } => {
-                    ui::focused_button(
-                        batch,
-                        atlas,
-                        [wd.x, wd.y, wd.w, wd.h],
-                        label,
-                        *active,
-                        pointer_over,
-                        is_focused,
-                        matches!(act, Act::Done).then_some(crate::widgets::Action::Done),
-                        button_id(page, act),
-                    );
+                WKind::Button {
+                    label,
+                    active,
+                    icon,
+                    act,
+                } => {
+                    match icon.as_deref().filter(|i| atlas.sprites.contains_key(*i)) {
+                        Some(icon) => {
+                            ui::sprite_sized(batch, atlas, icon, wd.x, wd.y, wd.w, wd.h, u32::MAX)
+                        }
+                        None => ui::focused_button(
+                            batch,
+                            atlas,
+                            [wd.x, wd.y, wd.w, wd.h],
+                            label,
+                            *active,
+                            pointer_over,
+                            is_focused,
+                            matches!(act, Act::Done).then_some(crate::widgets::Action::Done),
+                            if matches!(act, Act::SelectSkin(Some(_))) {
+                                16.0
+                            } else {
+                                0.0
+                            },
+                        ),
+                    }
+                    if let Act::SelectSkin(Some(file)) = act {
+                        let mut thumbs = self.skin.thumbnails.borrow_mut();
+                        let face = thumbs.entry(file.clone()).or_insert_with(|| {
+                            let dir = crate::logging::player_dir().join(crate::own_skin::DIR);
+                            crate::own_skin::thumbnail(&dir, file)
+                        });
+                        if let Some(face) = face {
+                            for layer in face {
+                                for (i, &color) in layer.iter().enumerate() {
+                                    if color >> 24 != 0 {
+                                        batch.fill(
+                                            atlas,
+                                            wd.x + 4.0 + (i % 8) as f32 * 1.5,
+                                            wd.y + 4.0 + (i / 8) as f32 * 1.5,
+                                            1.5,
+                                            1.5,
+                                            color,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
                     crate::widgets::last_narratable(|n| {
-                        narrate_widget(self, n, s, wd, hover, list_key, framebuffer);
+                        narrate_widget(n, s, wd, hover, list_key, framebuffer);
                     });
                 }
                 WKind::Slider { label, value, opt } => {
@@ -417,10 +444,9 @@ impl OptionsUi {
                         self.can_change_value && is_focused,
                         true,
                         dragging,
-                        opt.agent_id(),
                     );
                     crate::widgets::last_narratable(|n| {
-                        narrate_widget(self, n, s, wd, hover, list_key, framebuffer);
+                        narrate_widget(n, s, wd, hover, list_key, framebuffer);
                     });
                 }
                 WKind::Text {
@@ -455,58 +481,8 @@ impl OptionsUi {
                             true,
                         );
                     } else {
-                        // Clip to the widget width so a long label (e.g. a translated
-                        // keybind name) cannot run into the buttons after it.
-                        let m = crate::screen_draw::Measure(&atlas.font);
-                        let max = wd.w as i32;
-                        let shown = if max <= 0 || m.width(text) <= max {
-                            if max <= 0 {
-                                Text::empty()
-                            } else {
-                                text.clone()
-                            }
-                        } else if max < m.width_str("...") {
-                            Text::empty()
-                        } else {
-                            crate::screen_draw::clip(&m, text, max)
-                        };
-                        batch.text_styled(atlas, &shown, wd.x, wd.y, *color, true);
+                        batch.text_styled(atlas, text, wd.x, wd.y, *color, true);
                     }
-                }
-                WKind::Header { text } => {
-                    // `FocusableTextWidget`: the text centred in a widget
-                    // padded by 4; focused, a black fill with a white border
-                    // (`BackgroundFill.ON_FOCUS`, `alwaysShowBorder(false)`).
-                    let tw = atlas.font.width_text(text);
-                    let tx = wd.x + ((wd.w - tw) / 2.0).floor();
-                    let rect = [tx - 4.0, wd.y, tw + 8.0, wd.h];
-                    crate::widgets::narratable(|| {
-                        crate::widgets::Narratable::text(text.plain(), rect)
-                            .key(crate::widgets::key_of(&(list_key, wd.row)))
-                            .child_of(list_key, wd.row)
-                    });
-                    // The registering helper, not narration alone: the
-                    // keyboard/controller focus (`key_focus::drawn_targets`)
-                    // tabs through registered targets, so a header it never
-                    // registered is skipped whenever the screen's own keys
-                    // never run. A press on it is a click `OptionsUi::click`
-                    // focuses, with no activation.
-                    crate::widgets::target_as(rect, crate::widgets::Kind::Button);
-                    // `hover` carries both focus paths: this screen's own
-                    // Tab sets `is_focused`, the shared keyboard/pad focus
-                    // moves the pointer onto the target instead.
-                    if hover {
-                        batch.fill(atlas, rect[0], rect[1], rect[2], rect[3], u32::MAX);
-                        batch.fill(
-                            atlas,
-                            rect[0] + 1.0,
-                            rect[1] + 1.0,
-                            rect[2] - 2.0,
-                            rect[3] - 2.0,
-                            rgba(0, 0, 0, 255),
-                        );
-                    }
-                    batch.text_styled(atlas, text, tx, wd.y + 4.0, u32::MAX, true);
                 }
                 WKind::LanguageRow {
                     label, selected, ..
@@ -549,25 +525,43 @@ impl OptionsUi {
             ui::separators(batch, atlas, top, bottom, in_world);
             let sx = self.scrollbar_x(w);
             ui::scrollbar(batch, atlas, sx, top, bottom, content, self.scroll);
-            // AbstractScrollArea.extractScrollbar: over a scrollable bar, the
-            // hand, or the vertical resize while it is dragged.
-            if ui::scrollbar_thumb(top, bottom, content, self.scroll).is_some()
-                && ui::hovered(cursor, sx, top, 6.0, bottom - top)
-            {
-                crate::widgets::request_cursor(if self.scrollbar_drag_y.is_some() {
-                    crate::widgets::Cursor::ResizeNs
-                } else {
-                    crate::widgets::Cursor::PointingHand
-                });
-            }
+        }
+        if let Some(started) = self.wardrobe_sync_started
+            && let Some((left, preview, list)) = self.wardrobe_columns(w)
+        {
+            let width = list.min(120.0);
+            let x = left + preview + 12.0 + (list - width) * 0.5;
+            let y = (top + bottom) * 0.5 + 9.0;
+            let segment = width * 0.24;
+            let phase = started.elapsed().as_secs_f32().rem_euclid(1.6) / 0.8;
+            let position = 1.0 - (phase - 1.0).abs();
+            batch.fill(atlas, x, y, width, 3.0, 0xFF55_5555);
+            batch.fill(
+                atlas,
+                x + position * (width - segment),
+                y,
+                segment,
+                3.0,
+                u32::MAX,
+            );
+        }
+        if let Some([left, top, right, bottom]) = self.wardrobe_preview_rect(w, h) {
+            batch.fill(atlas, left, top, right - left, bottom - top, 0xFF55_5555);
+            batch.fill(
+                atlas,
+                left + 1.0,
+                top + 1.0,
+                right - left - 2.0,
+                bottom - top - 2.0,
+                0xFF16_1616,
+            );
         }
         if self.page() == Page::Language {
             let mut search = self.language_search.clone();
             if self.focus == Some(FocusId::Search) {
                 search.focused = true;
             }
-            let hovered = search.hovered_at(cursor);
-            search.draw_hovered(batch, atlas, None, hovered);
+            search.draw(batch, atlas, None);
             // LanguageSelectScreen's header search box (no message), added
             // before the list.
             crate::widgets::last_narratable(|n| n.order = -1);
@@ -591,8 +585,7 @@ impl OptionsUi {
             if self.focus == Some(FocusId::Search) {
                 search.focused = true;
             }
-            let hovered = search.hovered_at(cursor);
-            search.draw_hovered(batch, atlas, None, hovered);
+            search.draw(batch, atlas, None);
             let hint = match self.page() {
                 Page::ModBrowser => "horizon.mods.browse.search",
                 _ => "horizon.options.search",
@@ -615,6 +608,41 @@ impl OptionsUi {
                 );
             }
             self.settings_search = search;
+        }
+        if self.page() == Page::Skin && self.skin_page && self.profile_name.is_none() {
+            let mut name = self.skin.name.clone();
+            if name.y >= top && name.y + name.height <= bottom {
+                // Red while what is typed is no name, which leaving the box refuses.
+                name.text_color = if crate::offline_name::is_valid_choice(&name.value) {
+                    rgba(224, 224, 224, 255)
+                } else {
+                    rgba(255, 85, 85, 255)
+                };
+                name.draw(batch, atlas, None);
+            }
+            self.skin.name = name;
+        }
+        if matches!(self.page(), Page::CustomButton(_)) {
+            let mut field = self.custom_send.clone();
+            if field.y >= top && field.y + field.height <= bottom {
+                field.draw(batch, atlas, None);
+            }
+            self.custom_send = field;
+        }
+        if matches!(self.page(), Page::CustomDraw(_)) {
+            self.painter.draw(batch, atlas);
+        }
+        // An image just kept, into its slot of the atlas: the button wears it at once.
+        if let Some((id, pixels)) = self.painter.upload.take()
+            && let Some(r) = atlas.sprites.get(&own_buttons::sprite(id))
+        {
+            batch.patches.push(crate::font::Patch {
+                x: (r.u0 * atlas.width as f32).round() as u32,
+                y: (r.v0 * atlas.height as f32).round() as u32,
+                width: own_buttons::SIZE,
+                height: own_buttons::SIZE,
+                rgba: pixels,
+            });
         }
         FrameDraw::Tooltip(tooltip, tooltip_rect)
     }

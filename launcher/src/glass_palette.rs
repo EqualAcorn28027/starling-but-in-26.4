@@ -156,7 +156,8 @@ impl Launcher {
                 crate::glass_toast::open(cx, &home);
             }
             Run::Install(p) => {
-                self.mods_install(crate::mods_page::InstallRequest::Palette(p));
+                let p = *p;
+                self.mods_install(p.source, p.id.clone(), Some(p));
             }
             Run::Remove(id) => {
                 let _ = self.mods_remove(&id);
@@ -212,7 +213,6 @@ impl Launcher {
         let field = div()
             .id("palette-search")
             .track_focus(&focus)
-            .child(crate::pad_nav::field(&focus))
             .flex()
             .items_center()
             .gap(px(12.))

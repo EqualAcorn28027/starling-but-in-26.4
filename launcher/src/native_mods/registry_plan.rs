@@ -1,9 +1,5 @@
 //! One dependency plan shared by source staging and immutable prebuilt SDK builds.
-use super::{
-    api::Project,
-    crates::Wanted,
-    registry_lock::{ModEdges, RegistryLock},
-};
+use super::{api::Project, crates::Wanted, registry_lock::RegistryLock};
 use std::path::Path;
 
 pub(super) struct Plan {
@@ -74,10 +70,7 @@ impl Plan {
         self.allowed.allow_game_patch_edges(&self.game, &names);
     }
 
-    /// Each mod's closure is pinned by the game or its own lock; the edges each adds to
-    /// game-locked packages come only from its own lock, for packages it reaches.
-    pub fn check(&self, resolved: &RegistryLock) -> Result<(), String> {
-        let mut extra = ModEdges::new();
+    pub fn check_mods(&self, resolved: &RegistryLock) -> Result<(), String> {
         for (id, root, pins) in &self.owned {
             let mut skip_local: std::collections::BTreeSet<String> = self
                 .roots
@@ -94,10 +87,8 @@ impl Plan {
             let mut owned_pins = self.game.clone();
             owned_pins.extend(pins)?;
             resolved.check_mod(id, root, &skip_local, &owned_pins)?;
-            resolved.mod_edges(id, root, &skip_local, pins, &self.game, &mut extra)?;
         }
-        self.allowed
-            .check_partial_resolution_with(resolved, &self.game, &extra)
+        Ok(())
     }
 
     pub fn explain_resolution(&self, error: String) -> String {
@@ -136,38 +127,30 @@ impl Plan {
         rust: &crate::rust_toolchain::Toolchain,
         directory: &Path,
         patches: &toml::Table,
-        verbose: bool,
     ) -> Result<(), String> {
         // Resolve the validated mod workspace with its actual aliases, features
         // and defaults, rather than reconstructing package-only fetch roots.
         apply_patches(directory, patches)?;
-        self.resolve_and_fetch(
-            directory,
-            |subcommand| super::cargo(rust, directory, subcommand),
-            verbose,
-        )
+        self.resolve_and_fetch(directory, |subcommand| {
+            super::cargo(rust, directory, subcommand)
+        })
     }
 
     fn resolve_and_fetch(
         &self,
         directory: &Path,
         mut cargo: impl FnMut(&str) -> std::process::Command,
-        verbose: bool,
     ) -> Result<(), String> {
         let mut index = cargo("update");
         index.arg("--workspace");
-        super::run_verbose(index, "Checking the pinned registry index", verbose, |_| {})
+        super::run(index, "Checking the pinned registry index", |_| {})
             .map_err(|error| self.explain_resolution(error))?;
         let pins = RegistryLock::parse(&super::read_lock(directory)?)?;
-        self.check(&pins)?;
+        self.check_mods(&pins)?;
+        self.allowed.check_partial_resolution(&pins, &self.game)?;
         let mut fetch = cargo("fetch");
         fetch.arg("--locked");
-        super::run_verbose(
-            fetch,
-            "Downloading the mods' pinned crates",
-            verbose,
-            |_| {},
-        )
+        super::run(fetch, "Downloading the mods' pinned crates", |_| {})
     }
 }
 
@@ -185,238 +168,9 @@ pub(super) fn apply_patches(directory: &Path, patches: &toml::Table) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Lock records `(name, version, checksum digit, edges)`; `' '` makes a local package.
-    fn lock(packages: &[(&str, &str, char, &str)]) -> RegistryLock {
-        let mut text = String::from("version=4\n");
-        for (name, version, checksum, edges) in packages {
-            text.push_str(&format!(
-                "[[package]]\nname='{name}'\nversion='{version}'\ndependencies=[{edges}]\n"
-            ));
-            if *checksum != ' ' {
-                text.push_str(&format!(
-                    "source='registry+https://github.com/rust-lang/crates.io-index'\nchecksum='{}'\n",
-                    checksum.to_string().repeat(64)
-                ));
-            }
-        }
-        RegistryLock::parse(&text).unwrap()
-    }
-
-    /// A plan for staged mods whose root crate is named after the mod.
-    fn plan(game: &RegistryLock, mods: &[(&str, RegistryLock)]) -> Plan {
-        let mut all = RegistryLock::default();
-        for (_, pins) in mods {
-            all.extend(pins).unwrap();
-        }
-        let mut allowed = game.clone();
-        allowed.extend(&all).unwrap();
-        Plan {
-            game: game.clone(),
-            mods: all,
-            allowed,
-            owned: mods
-                .iter()
-                .map(|(id, pins)| (id.to_string(), id.to_string(), pins.clone()))
-                .collect(),
-            roots: mods.iter().map(|(id, _)| id.to_string()).collect(),
-        }
-    }
-
-    #[test]
-    fn a_mod_may_enable_features_of_a_crate_the_game_also_locks() {
-        // The game locks `parent` with one optional dependency; the mod's own lock records
-        // `parent` with another, which its features turn on.
-        let game = lock(&[
-            ("parent", "1.0.0", 'a', "'game-only'"),
-            ("game-only", "1.0.0", 'b', ""),
-            ("elsewhere", "1.0.0", 'c', ""),
-        ]);
-        let pins = lock(&[
-            ("mod_a", "0.0.0", ' ', "'parent'"),
-            ("parent", "1.0.0", 'a', "'mod-only'"),
-            ("mod-only", "1.0.0", 'f', ""),
-        ]);
-        let with_lock = plan(&game, &[("mod_a", pins)]);
-        let resolved = |parent: &str, extra: &[(&str, &str, char, &str)]| {
-            let mut packages = vec![
-                ("mod_a", "0.0.0", ' ', "'parent'"),
-                ("parent", "1.0.0", 'a', parent),
-                ("mod-only", "1.0.0", 'f', ""),
-            ];
-            packages.extend_from_slice(extra);
-            lock(&packages)
-        };
-        with_lock.check(&resolved("'mod-only'", &[])).unwrap();
-        let both = resolved(
-            "'game-only', 'mod-only'",
-            &[("game-only", "1.0.0", 'b', "")],
-        );
-        with_lock.check(&both).unwrap();
-        // Without the mod's lock recording the edge, the same graph is refused.
-        let without = plan(
-            &game,
-            &[(
-                "mod_a",
-                lock(&[
-                    ("mod_a", "0.0.0", ' ', "'parent'"),
-                    ("parent", "1.0.0", 'a', ""),
-                    ("mod-only", "1.0.0", 'f', ""),
-                ]),
-            )],
-        );
-        let error = without.check(&resolved("'mod-only'", &[])).unwrap_err();
-        assert!(error.contains("parent"), "{error}");
-        // An edge no lock records, even to a package the game pins.
-        let error = with_lock
-            .check(&resolved(
-                "'mod-only', 'elsewhere'",
-                &[("elsewhere", "1.0.0", 'c', "")],
-            ))
-            .unwrap_err();
-        assert!(error.contains("parent"), "{error}");
-        // The game's package at another version, or with another checksum.
-        for (version, checksum) in [("1.0.1", 'a'), ("1.0.0", '9')] {
-            let moved = lock(&[
-                ("mod_a", "0.0.0", ' ', "'parent'"),
-                ("parent", version, checksum, ""),
-            ]);
-            let error = with_lock.check(&moved).unwrap_err();
-            assert!(error.contains("parent"), "{error}");
-        }
-    }
-
-    #[test]
-    fn a_mod_lock_cannot_move_a_dependency_the_game_resolved() {
-        let game = lock(&[
-            ("parent", "1.0.0", 'a', "'child'"),
-            ("child", "1.0.0", 'b', ""),
-        ]);
-        let pins = lock(&[
-            ("mod_a", "0.0.0", ' ', "'parent'"),
-            ("parent", "1.0.0", 'a', "'child'"),
-            ("child", "1.1.0", 'c', ""),
-        ]);
-        let resolved = lock(&[
-            ("mod_a", "0.0.0", ' ', "'parent'"),
-            ("parent", "1.0.0", 'a', "'child'"),
-            ("child", "1.1.0", 'c', ""),
-        ]);
-        let error = plan(&game, &[("mod_a", pins)])
-            .check(&resolved)
-            .unwrap_err();
-        assert!(error.contains("parent"), "{error}");
-    }
-
-    #[test]
-    fn a_mod_lock_cannot_add_an_edge_onto_an_sdk_patched_crate() {
-        let game = lock(&[("parent", "1.0.0", 'a', ""), ("naga", "30.0.1", ' ', "")]);
-        let pins = lock(&[
-            ("mod_a", "0.0.0", ' ', "'parent'"),
-            ("parent", "1.0.0", 'a', "'naga'"),
-            ("naga", "30.0.1", ' ', ""),
-        ]);
-        let resolved = lock(&[
-            ("mod_a", "0.0.0", ' ', "'parent'"),
-            ("parent", "1.0.0", 'a', "'naga'"),
-            ("naga", "30.0.1", ' ', ""),
-        ]);
-        let error = plan(&game, &[("mod_a", pins)])
-            .check(&resolved)
-            .unwrap_err();
-        assert!(error.contains("parent"), "{error}");
-        // The shape the lock generator writes: crates.io `naga`, which the staged resolution
-        // replaces with the SDK's patched copy. The recorded edge is not the resolved one.
-        let pins = lock(&[
-            ("mod_a", "0.0.0", ' ', "'parent'"),
-            ("parent", "1.0.0", 'a', "'naga'"),
-            ("naga", "30.0.1", 'e', ""),
-        ]);
-        let error = plan(&game, &[("mod_a", pins)])
-            .check(&resolved)
-            .unwrap_err();
-        assert!(error.contains("parent"), "{error}");
-    }
-
-    #[test]
-    fn a_mods_lock_counts_only_for_packages_its_own_crate_reaches() {
-        let game = lock(&[("parent", "1.0.0", 'a', ""), ("child", "1.0.0", 'b', "")]);
-        let mods = [
-            (
-                "mod_a",
-                lock(&[
-                    ("mod_a", "0.0.0", ' ', "'parent'"),
-                    ("parent", "1.0.0", 'a', ""),
-                ]),
-            ),
-            (
-                "mod_b",
-                lock(&[
-                    ("mod_b", "0.0.0", ' ', "'parent'"),
-                    ("parent", "1.0.0", 'a', "'child'"),
-                    ("child", "1.0.0", 'b', ""),
-                ]),
-            ),
-        ];
-        let resolved = |b: &str| {
-            lock(&[
-                ("mod_a", "0.0.0", ' ', "'parent'"),
-                ("mod_b", "0.0.0", ' ', b),
-                ("parent", "1.0.0", 'a', "'child'"),
-                ("child", "1.0.0", 'b', ""),
-            ])
-        };
-        // mod_b's record of `parent` counts only when mod_b's own crate reaches `parent`.
-        let error = plan(&game, &mods).check(&resolved("")).unwrap_err();
-        assert!(error.contains("parent"), "{error}");
-        plan(&game, &mods).check(&resolved("'parent'")).unwrap();
-    }
-
-    /// Both mods reach `parent` through `gate` in the shared workspace, but only mod_a turns on
-    /// `gate`'s dependency on it, and mod_a's lock leaves out `parent -> child`. mod_b's lock
-    /// lists that edge on a `parent` record nothing in its own lock leads to.
-    #[test]
-    fn an_orphan_record_in_one_mods_lock_authorises_nothing() {
-        let game = lock(&[
-            ("gate", "1.0.0", 'a', "'parent'"),
-            ("parent", "1.0.0", 'b', ""),
-            ("child", "1.0.0", 'c', ""),
-        ]);
-        let mods = [
-            (
-                "mod_a",
-                lock(&[
-                    ("mod_a", "0.0.0", ' ', "'gate'"),
-                    ("gate", "1.0.0", 'a', "'parent'"),
-                    ("parent", "1.0.0", 'b', ""),
-                ]),
-            ),
-            (
-                "mod_b",
-                lock(&[
-                    ("mod_b", "0.0.0", ' ', "'gate'"),
-                    ("gate", "1.0.0", 'a', ""),
-                    ("parent", "1.0.0", 'b', "'child'"),
-                    ("child", "1.0.0", 'c', ""),
-                ]),
-            ),
-        ];
-        let resolved = lock(&[
-            ("mod_a", "0.0.0", ' ', "'gate'"),
-            ("mod_b", "0.0.0", ' ', "'gate'"),
-            ("gate", "1.0.0", 'a', "'parent'"),
-            ("parent", "1.0.0", 'b', "'child'"),
-            ("child", "1.0.0", 'c', ""),
-        ]);
-        let error = plan(&game, &mods).check(&resolved).unwrap_err();
-        assert!(error.contains("parent"), "{error}");
-    }
     #[test]
     fn sdk_partial_graph_accepts_inactive_edges_but_refuses_new_registry_edges() {
-        let original = format!(
-            "version=4\n[[package]]\nname='game'\nversion='1.0.0'\ndependencies=['log']\n[[package]]\nname='log'\nversion='0.4.0'\nsource='registry+https://github.com/rust-lang/crates.io-index'\nchecksum='{}'\n",
-            "a".repeat(64)
-        );
+        let original = format!("version=4\n[[package]]\nname='game'\nversion='1.0.0'\ndependencies=['log']\n[[package]]\nname='log'\nversion='0.4.0'\nsource='registry+https://github.com/rust-lang/crates.io-index'\nchecksum='{}'\n", "a".repeat(64));
         let plan = Plan::read(&original, &[], &[]).unwrap();
         let narrower = original.replace("dependencies=['log']", "dependencies=[]");
         plan.allowed
@@ -461,28 +215,14 @@ mod tests {
             std::fs::create_dir_all(root.join(path)).unwrap();
         }
         for (path, text) in [
-            (
-                "Cargo.toml",
-                "[package]\nname='fixture'\nversion='1.0.0'\n[workspace]\n[dependencies]\nallocator='1'\n",
-            ),
+            ("Cargo.toml", "[package]\nname='fixture'\nversion='1.0.0'\n[workspace]\n[dependencies]\nallocator='1'\n"),
             ("src/lib.rs", ""),
-            (
-                "vendor/allocator/Cargo.toml",
-                "[package]\nname='allocator'\nversion='1.0.0'\n[dependencies]\nallocator-sys='0.1'\n",
-            ),
+            ("vendor/allocator/Cargo.toml", "[package]\nname='allocator'\nversion='1.0.0'\n[dependencies]\nallocator-sys='0.1'\n"),
             ("vendor/allocator/src/lib.rs", ""),
-            (
-                "sdk/allocator-sys/Cargo.toml",
-                "[package]\nname='allocator-sys'\nversion='0.1.49'\n",
-            ),
+            ("sdk/allocator-sys/Cargo.toml", "[package]\nname='allocator-sys'\nversion='0.1.49'\n"),
             ("sdk/allocator-sys/src/lib.rs", ""),
-            (
-                ".cargo/config.toml",
-                "[source.crates-io]\nreplace-with='fixture'\n[source.fixture]\ndirectory='vendor'\n",
-            ),
-        ] {
-            std::fs::write(root.join(path), text).unwrap();
-        }
+            (".cargo/config.toml", "[source.crates-io]\nreplace-with='fixture'\n[source.fixture]\ndirectory='vendor'\n"),
+        ] { std::fs::write(root.join(path), text).unwrap(); }
         std::fs::write(
             root.join("vendor/allocator/.cargo-checksum.json"),
             format!(r#"{{"package":"{}","files":{{}}}}"#, "a".repeat(64)),
@@ -506,10 +246,7 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         let text = std::fs::read_to_string(root.join("Cargo.lock")).unwrap();
-        let game = format!(
-            "version=4\n[[package]]\nname='allocator'\nversion='1.0.0'\nsource='registry+https://github.com/rust-lang/crates.io-index'\nchecksum='{}'\ndependencies=['allocator-sys']\n[[package]]\nname='allocator-sys'\nversion='0.1.49'\n",
-            "a".repeat(64)
-        );
+        let game = format!("version=4\n[[package]]\nname='allocator'\nversion='1.0.0'\nsource='registry+https://github.com/rust-lang/crates.io-index'\nchecksum='{}'\ndependencies=['allocator-sys']\n[[package]]\nname='allocator-sys'\nversion='0.1.49'\n", "a".repeat(64));
         RegistryLock::parse(&game)
             .unwrap()
             .check_resolution(
@@ -528,28 +265,14 @@ mod tests {
             std::fs::create_dir_all(root.join(path)).unwrap();
         }
         for (path, text) in [
-            (
-                "Cargo.toml",
-                "[package]\nname='fixture'\nversion='1.0.0'\n[workspace]\n[dependencies]\nmod-parent='1'\n",
-            ),
+            ("Cargo.toml", "[package]\nname='fixture'\nversion='1.0.0'\n[workspace]\n[dependencies]\nmod-parent='1'\n"),
             ("src/lib.rs", ""),
-            (
-                "vendor/mod-parent/Cargo.toml",
-                "[package]\nname='mod-parent'\nversion='1.0.0'\n[dependencies]\nnaga='30'\n",
-            ),
+            ("vendor/mod-parent/Cargo.toml", "[package]\nname='mod-parent'\nversion='1.0.0'\n[dependencies]\nnaga='30'\n"),
             ("vendor/mod-parent/src/lib.rs", ""),
-            (
-                "sdk/naga/Cargo.toml",
-                "[package]\nname='naga'\nversion='30.0.1'\n",
-            ),
+            ("sdk/naga/Cargo.toml", "[package]\nname='naga'\nversion='30.0.1'\n"),
             ("sdk/naga/src/lib.rs", ""),
-            (
-                ".cargo/config.toml",
-                "[source.crates-io]\nreplace-with='fixture'\n[source.fixture]\ndirectory='vendor'\n",
-            ),
-        ] {
-            std::fs::write(root.join(path), text).unwrap();
-        }
+            (".cargo/config.toml", "[source.crates-io]\nreplace-with='fixture'\n[source.fixture]\ndirectory='vendor'\n"),
+        ] { std::fs::write(root.join(path), text).unwrap(); }
         std::fs::write(
             root.join("vendor/mod-parent/.cargo-checksum.json"),
             format!(r#"{{"package":"{}","files":{{}}}}"#, "a".repeat(64)),
@@ -627,9 +350,7 @@ mod tests {
             .allowed
             .check_resolution(&pins, &RegistryLock::default())
             .is_err());
-        println!(
-            "ORIGINAL MOD LOCK:\n{mod_lock}\nSDK PATCHED RESOLUTION:\n{text}\nOLD CHECK REFUSAL: {before}\nAUTHORIZED CHECK: accepted"
-        );
+        println!("ORIGINAL MOD LOCK:\n{mod_lock}\nSDK PATCHED RESOLUTION:\n{text}\nOLD CHECK REFUSAL: {before}\nAUTHORIZED CHECK: accepted");
         assert!(!root.join("target").exists());
     }
 
@@ -698,14 +419,6 @@ mod tests {
             .check_partial_resolution(&RegistryLock::parse(&added).unwrap(), &plan.game)
             .unwrap_err()
             .contains("bumpalo"));
-        // A mod whose own lock records that feature compiles its own bumpalo with it.
-        let added = RegistryLock::parse(&added).unwrap();
-        let mut with_mod = Plan::read(&game, &[], &[]).unwrap();
-        with_mod.allowed.extend(&added).unwrap();
-        with_mod
-            .owned
-            .push(("example".into(), "fixture".into(), added.clone()));
-        with_mod.check(&added).unwrap();
         let moved = game.replace(
             "name = \"bumpalo\"\nversion = \"1.0.0\"",
             "name = \"bumpalo\"\nversion = \"1.0.1\"",
@@ -716,10 +429,6 @@ mod tests {
             .check_partial_resolution(&RegistryLock::parse(&moved).unwrap(), &plan.game)
             .unwrap_err()
             .contains("bumpalo"));
-        assert!(with_mod
-            .check(&RegistryLock::parse(&moved).unwrap())
-            .unwrap_err()
-            .contains("bumpalo"));
     }
 
     #[test]
@@ -728,7 +437,7 @@ mod tests {
         if std::env::var_os(ACTOR).is_none() {
             let home = tempfile::tempdir().unwrap();
             let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--include-ignored", "--exact", "native_mods::registry_plan::tests::fetch_retains_actual_feature_closure_and_excludes_unreachable_pins", "--nocapture"])
+                .args(["--exact", "native_mods::registry_plan::tests::fetch_retains_actual_feature_closure_and_excludes_unreachable_pins", "--nocapture"])
                 .env(ACTOR, "1")
                 .env("HORIZON_LAUNCHER_HOME", home.path())
                 .output().unwrap();
@@ -796,14 +505,10 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&generated.stderr)
         );
-        let game = format!(
-            "{}\n[[package]]\nname='outside-closure'\nversion='1.0.0'\nsource='registry+https://github.com/rust-lang/crates.io-index'\nchecksum='{}'\n",
-            std::fs::read_to_string(root.join("Cargo.lock")).unwrap(),
-            "b".repeat(64)
-        );
+        let game = format!("{}\n[[package]]\nname='outside-closure'\nversion='1.0.0'\nsource='registry+https://github.com/rust-lang/crates.io-index'\nchecksum='{}'\n", std::fs::read_to_string(root.join("Cargo.lock")).unwrap(), "b".repeat(64));
         std::fs::write(root.join("Cargo.lock"), &game).unwrap();
         let plan = Plan::read(&game, &[], &[]).unwrap();
-        plan.resolve_and_fetch(root, cargo, false).unwrap();
+        plan.resolve_and_fetch(root, cargo).unwrap();
         let lock = RegistryLock::parse(&std::fs::read_to_string(root.join("Cargo.lock")).unwrap())
             .unwrap();
         assert!(lock.packages.keys().any(|id| id.name == "feature-only"));
@@ -842,13 +547,7 @@ mod tests {
         let game = "version=4\npackage=[]\n";
         let missing = Plan::read(game, &projects, &wanted).err().unwrap();
         assert!(missing.contains("Cargo.lock"), "{missing}");
-        for (text, expected) in [
-            ("version=4", "missing packages"),
-            (
-                "version=4\n[[package]]\nname='itoa'\nversion='1.0.18'\nsource='registry+https://github.com/rust-lang/crates.io-index'\nchecksum='bad'\n",
-                "checksum",
-            ),
-        ] {
+        for (text, expected) in [("version=4", "missing packages"), ("version=4\n[[package]]\nname='itoa'\nversion='1.0.18'\nsource='registry+https://github.com/rust-lang/crates.io-index'\nchecksum='bad'\n", "checksum")] {
             std::fs::write(dir.path().join("Cargo.lock"), text).unwrap();
             let error = Plan::read(game, &projects, &wanted).err().unwrap();
             assert!(error.contains(expected), "{error}");

@@ -8,8 +8,7 @@ use horizon_protocol::{
 };
 use mod_api::{
     HandlerThread, Hooks, IPayloadContext, IPayloadHandler, ModEntry, PayloadBytes, PayloadId,
-    PlayerKickedEvent, PlayerLeavingEvent, PlayerLoggedOutEvent, Registrar, ServerHost, Text,
-    text::TextFormError,
+    PlayerKickedEvent, PlayerLoggedOutEvent, Registrar, ServerHost, Text, text::TextFormError,
 };
 use std::{
     sync::{Arc, Mutex},
@@ -25,8 +24,7 @@ const REASONS: [&str; 2] = [
 ];
 
 /// One handled payload: (sender, acting player, target, answer). A main-thread payload
-/// handler runs in its sender's turn: the sender is the acting player, the target reached as a
-/// connected record.
+/// handler runs outside any guest turn: no acting player, both reached as connected records.
 type Handled = (u128, Option<u128>, u128, Result<bool, TextFormError>);
 
 #[derive(Default)]
@@ -35,10 +33,6 @@ struct Probe {
     kicked: Mutex<Vec<(u128, String)>>,
     second: Mutex<Vec<Option<Result<bool, TextFormError>>>>,
     logged_out: Mutex<Vec<u128>>,
-    /// (player, reason, still in `server_players()`) when `player_leaving` was heard.
-    leaving: Mutex<Vec<(u128, String, bool)>>,
-    /// Whether the player was still in `server_players()` at `player_logged_out`.
-    listed_at_logout: Mutex<Vec<bool>>,
 }
 impl IPayloadHandler for Probe {
     /// The payload's one byte names the player to disconnect.
@@ -85,27 +79,7 @@ impl Hooks for Registration {
             .unwrap()
             .push((event.player, event.reason.to_string()));
     }
-    fn player_leaving(&self, host: &mut dyn ServerHost, event: &mut PlayerLeavingEvent<'_>) {
-        let listed = |host: &dyn ServerHost, uuid| {
-            host.players()
-                .server_players()
-                .iter()
-                .any(|p| p.uuid() == uuid)
-        };
-        let here = listed(host, event.player);
-        self.0
-            .leaving
-            .lock()
-            .unwrap()
-            .push((event.player, event.reason.to_string(), here));
-    }
-    fn player_logged_out(&self, host: &mut dyn ServerHost, event: &mut PlayerLoggedOutEvent<'_>) {
-        let here = host
-            .players()
-            .server_players()
-            .iter()
-            .any(|p| p.uuid() == event.player);
-        self.0.listed_at_logout.lock().unwrap().push(here);
+    fn player_logged_out(&self, _: &mut dyn ServerHost, event: &mut PlayerLoggedOutEvent<'_>) {
         self.0.logged_out.lock().unwrap().push(event.player);
     }
 }
@@ -150,7 +124,7 @@ fn send(c: &mut Connection, target: u8) {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs HORIZON_TEST_RESOURCES; starts an integrated server and two physical TCP clients"]
 fn a_payload_handler_disconnects_once_and_the_poll_logs_out_once() {
     super::tests::require_resources();
     if super::super::native_entity_refs::tests::run_fresh_cases(
@@ -222,8 +196,8 @@ fn a_payload_handler_disconnects_once_and_the_poll_logs_out_once() {
             assert_eq!(
                 *probe.handled.lock().unwrap(),
                 [
-                    (uuid_one, Some(uuid_one), uuid_two, Ok(true)),
-                    (uuid_one, Some(uuid_one), uuid_one, Ok(true)),
+                    (uuid_one, None, uuid_two, Ok(true)),
+                    (uuid_one, None, uuid_one, Ok(true)),
                 ]
             );
             assert_eq!(
@@ -238,16 +212,6 @@ fn a_payload_handler_disconnects_once_and_the_poll_logs_out_once() {
                 [Some(Ok(false)), Some(Ok(false))]
             );
             assert_eq!(*probe.logged_out.lock().unwrap(), [uuid_two, uuid_one]);
-            // `player_leaving` came first for each, with the player still listed; at logout
-            // they were gone from the list.
-            assert_eq!(
-                *probe.leaving.lock().unwrap(),
-                [
-                    (uuid_two, REASONS[1].to_owned(), true),
-                    (uuid_one, REASONS[0].to_owned(), true),
-                ]
-            );
-            assert_eq!(*probe.listed_at_logout.lock().unwrap(), [false, false]);
             game.leave_server(None).unwrap();
         });
     });

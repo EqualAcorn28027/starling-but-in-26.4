@@ -1,3 +1,5 @@
+use std::sync::LazyLock;
+
 use alloc::borrow::ToOwned as _;
 
 use objc2::{
@@ -11,7 +13,7 @@ use objc2_core_graphics::CGColorSpace;
 use objc2_foundation::NSObjectProtocol;
 use objc2_metal::MTLTextureType;
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
-use wgpu_sync::{Lazy, Mutex, RwLock};
+use parking_lot::{Mutex, RwLock};
 
 use super::OsFeatures;
 
@@ -38,8 +40,6 @@ impl super::Surface {
             render_layer: Mutex::new(layer),
             swapchain_format: RwLock::new(None),
             extent: RwLock::new(wgt::Extent3d::default()),
-            #[cfg(target_os = "macos")]
-            has_been_visible: wgpu_sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -79,15 +79,15 @@ impl super::Surface {
                 // environmental), so leave a breadcrumb instead of failing
                 // silently. Warn once per process so a caller that polls this
                 // per frame is not spammed.
-                static WARN_ONCE: wgpu_sync::OnceCell<()> = wgpu_sync::OnceCell::new();
-                if WARN_ONCE.set(()).is_ok() {
+                static WARN_ONCE: std::sync::Once = std::sync::Once::new();
+                WARN_ONCE.call_once(|| {
                     log::warn!(
                         "Surface::display_hdr_info() was called from thread {:?} \
                          and will return None. On the Metal backend, it must be \
                          called from the main thread to succeed.",
                         std::thread::current().id()
                     );
-                }
+                });
                 return None;
             }
 
@@ -216,7 +216,7 @@ struct ColorSpaces {
     itur_bt2100_hlg: &'static CFString,
 }
 
-static COLOR_SPACES: Lazy<Result<ColorSpaces, crate::SurfaceError>> = Lazy::new(|| {
+static COLOR_SPACES: LazyLock<Result<ColorSpaces, crate::SurfaceError>> = LazyLock::new(|| {
     // Stable Rust doesn't support weak linkage, so objc2 doesn't
     // offer it. To avoid link errors on old OS versions, resolve
     // these dynamically.
@@ -226,17 +226,18 @@ static COLOR_SPACES: Lazy<Result<ColorSpaces, crate::SurfaceError>> = Lazy::new(
     };
     fn lookup(
         lib: &libloading::Library,
-        name: &core::ffi::CStr,
+        name: &[u8],
     ) -> Result<&'static CFString, crate::SurfaceError> {
-        // The symbol is the address of the global holding the `CFString`
-        // pointer, so an extra dereference is needed to read it.
-        let sym = unsafe { lib.get::<*const &'static CFString>(name.to_bytes_with_nul()) }
+        // The symbols are `CFStringRef` globals, so `dlsym` returns the address of the
+        // global and the symbol's type is a pointer to the reference. Typing it as
+        // the reference itself would hand CoreGraphics that address as the string.
+        let sym = unsafe { lib.get::<*const &'static CFString>(name) }
             .map_err(|_| crate::SurfaceError::Other("error resolving symbol in CoreGraphics"))?;
         Ok(unsafe { **sym })
     }
-    let extended_display_p3 = lookup(&lib, c"kCGColorSpaceExtendedDisplayP3")?;
-    let itur_bt2100_pq = lookup(&lib, c"kCGColorSpaceITUR_2100_PQ")?;
-    let itur_bt2100_hlg = lookup(&lib, c"kCGColorSpaceITUR_2100_HLG")?;
+    let extended_display_p3 = lookup(&lib, b"kCGColorSpaceExtendedDisplayP3\0")?;
+    let itur_bt2100_pq = lookup(&lib, b"kCGColorSpaceITUR_2100_PQ\0")?;
+    let itur_bt2100_hlg = lookup(&lib, b"kCGColorSpaceITUR_2100_HLG\0")?;
     Ok(ColorSpaces {
         extended_display_p3,
         itur_bt2100_pq,
@@ -259,12 +260,7 @@ impl crate::Surface for super::Surface {
         *self.extent.write() = config.extent;
 
         let render_layer = self.render_layer.lock();
-        // Metal forbids creating alternate-format views of framebuffer-only textures.
-        let framebuffer_only = config.usage == wgt::TextureUses::COLOR_TARGET
-            && config
-                .view_formats
-                .iter()
-                .all(|format| *format == config.format);
+        let framebuffer_only = config.usage == wgt::TextureUses::COLOR_TARGET;
         let display_sync = match config.present_mode {
             wgt::PresentMode::Fifo => true,
             wgt::PresentMode::Immediate => false,
@@ -275,8 +271,8 @@ impl crate::Surface for super::Surface {
 
         match config.composite_alpha_mode {
             wgt::CompositeAlphaMode::Opaque => render_layer.setOpaque(true),
-            wgt::CompositeAlphaMode::PreMultiplied => render_layer.setOpaque(false),
-            m => unreachable!("Unsupported alpha mode: {m:?}"),
+            wgt::CompositeAlphaMode::PostMultiplied => render_layer.setOpaque(false),
+            _ => (),
         }
 
         let device_raw = &device.shared.device;
@@ -285,21 +281,17 @@ impl crate::Surface for super::Surface {
         render_layer.setFramebufferOnly(framebuffer_only);
         // Opt into Metal EDR for the HDR color spaces (more display power, memory,
         // and bandwidth). The HDR spaces are exactly those `is_hdr()` classifies.
-        //
-        // `wantsExtendedDynamicRangeContent` is iOS 16+. On older iOS calling it
-        // throws an unrecognized selector exception and the app aborts.
-        if available!(macos = 10.11, ios = 16.0, visionos = 1.0) {
-            let wants_edr = config.color_space.is_hdr();
-            if wants_edr != render_layer.wantsExtendedDynamicRangeContent() {
-                render_layer.setWantsExtendedDynamicRangeContent(wants_edr);
-            }
+        let wants_edr = config.color_space.is_hdr();
+        if wants_edr != render_layer.wantsExtendedDynamicRangeContent() {
+            render_layer.setWantsExtendedDynamicRangeContent(wants_edr);
         }
 
         let colorspace_name: Option<&'static CFString> = match config.color_space {
             wgt::SurfaceColorSpace::Auto => {
                 unreachable!("wgpu-core resolves `Auto` before configuring the surface")
             }
-            wgt::SurfaceColorSpace::Srgb => Some(unsafe { objc2_core_graphics::kCGColorSpaceSRGB }),
+            // Reset to the layer's default, which treats contents as sRGB.
+            wgt::SurfaceColorSpace::Srgb => None,
             wgt::SurfaceColorSpace::ExtendedSrgbLinear => {
                 Some(unsafe { objc2_core_graphics::kCGColorSpaceExtendedLinearSRGB })
             }
@@ -307,10 +299,7 @@ impl crate::Surface for super::Surface {
                 Some(unsafe { objc2_core_graphics::kCGColorSpaceExtendedSRGB })
             }
             wgt::SurfaceColorSpace::ExtendedDisplayP3 => {
-                // Only reported by `surface_capabilities` on macOS 11.0+/iOS 14.0+.
-                if !available!(macos = 11.0, ios = 14.0, tvos = 14.0, visionos = 1.0) {
-                    unreachable!("ExtendedDisplayP3 color space is only reported on macOS 11.0+/iOS 14.0+/tvOS 14.0+");
-                }
+                // TODO: This needs protection in `surface_capabilities` like the BT.2100 cases.
                 Some(
                     COLOR_SPACES
                         .as_ref()
@@ -318,7 +307,6 @@ impl crate::Surface for super::Surface {
                         .extended_display_p3,
                 )
             }
-            wgt::SurfaceColorSpace::PassThrough => None,
             wgt::SurfaceColorSpace::DisplayP3 => {
                 Some(unsafe { objc2_core_graphics::kCGColorSpaceDisplayP3 })
             }
@@ -361,20 +349,10 @@ impl crate::Surface for super::Surface {
 
     unsafe fn acquire_texture(
         &self,
-        timeout: Option<core::time::Duration>,
+        _timeout: Option<core::time::Duration>, // TODO
         _fence: &super::Fence,
     ) -> Result<crate::AcquiredSurfaceTexture<super::Api>, crate::SurfaceError> {
-        // Own the layer, then drop the mutex. `nextDrawable` blocks, and the
-        // main thread reconfigures this layer; holding the mutex across that
-        // wait deadlocks a resize against a present.
-        let render_layer = self.render_layer.lock().clone();
-
-        #[cfg(target_os = "macos")]
-        let off_main = objc2::MainThreadMarker::new().is_none();
-        #[cfg(not(target_os = "macos"))]
-        let off_main = false;
-        #[cfg(not(target_os = "macos"))]
-        let _ = timeout;
+        let render_layer = self.render_layer.lock();
 
         #[cfg(target_os = "macos")]
         {
@@ -382,58 +360,26 @@ impl crate::Surface for super::Surface {
             // When the window is occluded on macOS, presented drawables get stuck waiting
             // for vsync. Check the window's occlusion state and skip acquisition if
             // the window is not visible - this avoids a 1-second hang in nextDrawable().
-            //
-            // Only drawables presented while the window was visible get stuck, so this
-            // waits until the window has been visible once. Until then, nextDrawable()
-            // returns right away, and applications rely on that to render a first frame
-            // before the window is shown, or right after, while AppKit hasn't updated the
-            // occlusion state yet.
             use objc2::rc::Retained;
-            use wgpu_sync::atomic;
 
-            // `NSWindow` is main-thread-only. Frame generation acquires here from
-            // its present thread while the main thread waits on that thread for
-            // render targets. An occlusion query there never reaches the main
-            // run loop, so both sides wait and the cursor spins. The check stays
-            // on the main thread, which is where the game acquires with frame
-            // generation off.
-            let window = if off_main {
-                None
-            } else {
-                hosting_window(Retained::into_super(render_layer.clone()))
-            };
-            if let Some(window) = window {
+            // The CAMetalLayer is typically a sublayer; find the hosting window
+            // and skip acquisition while it is occluded.
+            if let Some(window) = hosting_window(Retained::into_super(render_layer.clone())) {
                 const NS_WINDOW_OCCLUSION_STATE_VISIBLE: usize = 1 << 1;
                 let occlusion_state: usize = unsafe { objc2::msg_send![&*window, occlusionState] };
-                if occlusion_state & NS_WINDOW_OCCLUSION_STATE_VISIBLE != 0 {
-                    self.has_been_visible.store(true, atomic::Ordering::Relaxed);
-                } else if self.has_been_visible.load(atomic::Ordering::Relaxed) {
+                if occlusion_state & NS_WINDOW_OCCLUSION_STATE_VISIBLE == 0 {
                     return Err(crate::SurfaceError::Occluded);
                 }
             }
         }
 
-        // Configure turns the drawable timeout off so a visible window can wait
-        // out a long frame. Off the main thread that wait has no bound: the
-        // present thread sits in `nextDrawable`, and the main thread sits in
-        // its channel recv. Allow the timeout for this call only.
-        let bound_wait = off_main && timeout.is_some();
-        if bound_wait && available!(macos = 10.13, ios = 11.0, tvos = 11.0, visionos = 1.0) {
-            render_layer.setAllowsNextDrawableTimeout(true);
-        }
-
-        let acquired = autoreleasepool(|_| {
+        let (drawable, texture) = match autoreleasepool(|_| {
             render_layer
                 .nextDrawable()
                 .map(|drawable| (drawable.to_owned(), drawable.texture().to_owned()))
-        });
-
-        if bound_wait && available!(macos = 10.13, ios = 11.0, tvos = 11.0, visionos = 1.0) {
-            render_layer.setAllowsNextDrawableTimeout(false);
-        }
-
-        let Some((drawable, texture)) = acquired else {
-            return Err(crate::SurfaceError::Timeout);
+        }) {
+            Some(pair) => pair,
+            None => return Err(crate::SurfaceError::Timeout),
         };
 
         let swapchain_format = self.swapchain_format.read().unwrap();
@@ -441,7 +387,6 @@ impl crate::Surface for super::Surface {
         let suf_texture = super::SurfaceTexture {
             texture: super::Texture {
                 raw: texture,
-                plane1: None,
                 format: swapchain_format,
                 raw_type: MTLTextureType::Type2D,
                 array_layers: 1,

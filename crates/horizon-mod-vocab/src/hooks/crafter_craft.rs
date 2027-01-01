@@ -2,8 +2,7 @@
 // catalog-order: 0189
 
 pub trait Hooks {
-    /// A crafter at `pos` completed recipe `recipe`. Not told when
-    /// `prepare_block_craft` left no result.
+    /// A crafter at `pos` completed recipe `recipe`.
     #[hook(
         side = "server",
         contract = "listen",

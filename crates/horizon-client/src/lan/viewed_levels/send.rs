@@ -3,8 +3,8 @@
 //! its game time every 20 ticks, its clocks when they jump or change rate and its weather as it
 //! changes, the chunks no area covered for [`super::view::LINGER`] ticks forgotten, and `close`
 //! once nothing of it is left. Its entities go in the tracking pass (`entities`).
-use super::super::hub::{Hub, TickCtx, game_event, level_is_raining, terrain::Bodies};
-use super::view::View;
+use super::super::hub::{Hub, TickCtx, game_event};
+use super::{areas::MAX_LOADED_PER_PLAYER, view::View};
 use crate::{chunk::Chunk, streaming::Streaming, world::World};
 use horizon_protocol::{
     frame,
@@ -25,15 +25,12 @@ const RUN_HEAD: usize = 1 + 1 + viewed_levels::CHANNEL.len() + 1 + 5;
 
 /// The clocks a view's client was last told, as `sync_world` keeps them for a level's players:
 /// the Overworld clock's total and rate, and the total and rate of the clock the level follows
-/// when it is not the Overworld's. `revision` is the hub's `/time` mutation revision last
-/// told to this view, so a mutation under the jump threshold republishes to the view once,
-/// whenever its level's pass next runs.
+/// when it is not the Overworld's.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Clock {
     day: i64,
     rate: f32,
     level: Option<(i64, f32)>,
-    revision: u64,
 }
 
 impl Clock {
@@ -42,8 +39,7 @@ impl Clock {
         Self {
             day: hub.overworld_day.unwrap_or(world.day_time),
             rate,
-            level: (hub.level_clock.as_ref()).map(|&(_, rate, _)| (world.day_time, rate)),
-            revision: hub.clock_revision,
+            level: (hub.level_clock.as_ref()).map(|&(_, rate)| (world.day_time, rate)),
         }
     }
 
@@ -60,34 +56,26 @@ impl Clock {
             (None, None) => false,
             _ => true,
         };
-        self.revision != now.revision
-            || jumped(self.day, now.day, now.rate)
-            || self.rate != now.rate
-            || level
+        jumped(self.day, now.day, now.rate) || self.rate != now.rate || level
     }
 }
 
 /// One player's runs of one level: packets in order, a new payload whenever the next would pass
 /// a frame's limit.
 pub(crate) struct Runs {
-    level: Level,
+    level: i32,
     run: Option<(Run, usize)>,
     payloads: Vec<Vec<u8>>,
 }
 
 impl Runs {
-    pub(crate) fn new(level: Level) -> Self {
+    pub(crate) fn new(level: i32) -> Self {
         Self {
             level,
             run: None,
             payloads: Vec::new(),
         }
     }
-    /// Whether a packet of this size can be sent at all: not one too large to wrap.
-    pub(crate) fn fits(packet: &[u8]) -> bool {
-        RUN_HEAD + packet.len() + 5 <= MAX_RUN
-    }
-
     /// Adds a play clientbound packet as `Clientbound::encode` writes it, and says whether it
     /// will be sent. One too large to wrap at all, or that the codec refuses, is not; the first
     /// is logged once.
@@ -113,7 +101,7 @@ impl Runs {
             return pushed;
         }
         self.flush();
-        match Run::new(self.level, packet) {
+        match Run::new(Level::Index(self.level), packet) {
             Ok(run) => {
                 self.run = Some((run, RUN_HEAD + entry));
                 true
@@ -156,15 +144,15 @@ fn ready(world: &World, streaming: Option<&Streaming>, c: &Chunk) -> bool {
 /// packets, in order. Only the columns the runs took come back, so only they are counted in the
 /// batch, taken out of the queue and recorded as sent; one too large stays queued.
 pub(crate) fn batch_runs<T>(
-    level: Level,
+    level: i32,
     taken: &[(usize, T)],
-    bodies: &[impl AsRef<[u8]>],
+    bodies: &[Vec<u8>],
 ) -> (Vec<Vec<u8>>, Vec<usize>) {
     let mut runs = Runs::new(level);
     let sent = taken
         .iter()
         .zip(bodies)
-        .filter(|(_, body)| runs.push(body.as_ref()))
+        .filter(|(_, body)| runs.push(body))
         .map(|((idx, _), _)| *idx)
         .collect();
     (runs.finish(), sent)
@@ -197,17 +185,18 @@ impl Hub {
         if !self.viewed.active() {
             return;
         }
-        self.update_retention();
-        self.prepare_terrain_pass();
         let dimension = self.config.dimension.clone();
         let active = self.viewed.active.clone();
-        let mut bodies = Bodies::default();
         for i in 0..self.guests.len() {
             if !self.guests[i].views_level(&dimension) {
                 continue;
             }
-            if self.open_view(i, ctx) && self.update_viewed(i) {
-                self.send_view_batch(i, ctx.world, ctx.streaming, &mut bodies);
+            // A level its client was not told of at Login is one it cannot name.
+            let Some(level) = self.guests[i].viewed.login_index(&dimension) else {
+                continue;
+            };
+            if self.open_view(i, level, ctx) && self.update_viewed(i) {
+                self.send_view_batch(i, ctx.world, ctx.streaming);
                 self.send_view_state(i, ctx.world, ctx.clock_rate);
             }
             self.guests.update(i, |g| g.viewed.recount(&active));
@@ -237,7 +226,7 @@ impl Hub {
             if areas.is_empty() && view.is_empty() {
                 let level = view.level;
                 v.views.remove(dimension);
-                g.sender.send(viewed_levels::close(level));
+                g.sender.send(viewed_levels::close(Level::Index(level)));
                 return false;
             }
             true
@@ -245,9 +234,8 @@ impl Hub {
     }
 
     /// Opens the level in place on guest `i`'s client if it is not open yet: `open`, then its
-    /// clock and weather. False when its client can view no more levels, or cannot name this one
-    /// (`Viewed::name_new`).
-    fn open_view(&mut self, i: usize, ctx: &TickCtx) -> bool {
+    /// clock and weather. False when its client can view no more levels.
+    fn open_view(&mut self, i: usize, level: i32, ctx: &TickCtx) -> bool {
         let dimension = &self.config.dimension;
         let g = &self.guests[i];
         if g.viewed.views.contains_key(dimension) {
@@ -256,20 +244,11 @@ impl Hub {
         if g.viewed.views.len() >= usize::from(g.sender.viewed_levels.max_levels) {
             return false;
         }
-        let name = |g: &mut super::super::guest::Guest| {
-            let answer = g.sender.viewed_levels;
-            g.viewed.name_new(dimension, answer)
-        };
-        let Some(level) = self.guests.update(i, name) else {
-            return false;
-        };
         let spawn = self.spawn_info(i, 0, ctx.sea_level);
         let mut runs = Runs::new(level);
         runs.push(&self.time_packet(ctx.world, ctx.clock_rate).encode());
         let w = &ctx.world.weather;
-        // `Level.isRaining`, as a joiner's level info carries it: the level
-        // can have weather and its rain level is above 0.2, not the flag.
-        if level_is_raining(&self.config.dimension, ctx.world) {
+        if w.raining {
             for (event, param) in [
                 (game_event::START_RAINING, 0.0),
                 (game_event::RAIN_LEVEL, w.rain_level.1),
@@ -281,14 +260,12 @@ impl Hub {
         let weather = (w.raining, w.rain_level.1, w.thunder_level.1);
         let clock = Clock::now(self, ctx.world, ctx.clock_rate);
         let dimension = dimension.clone();
-        let caps = self.viewed.caps;
         self.guests.update(i, |g| {
             let mut view = View::new(level);
             view.weather = weather;
             view.clock = clock;
             g.viewed.views.insert(dimension, view);
-            let columns = caps.for_client(g.sender.viewed_levels).loaded_per_player;
-            g.sender.send(viewed_levels::open(level, columns, &spawn));
+            g.sender.send(viewed_levels::open(Level::Index(level), 0, &spawn));
             g.sender.send_many(runs.finish());
         });
         true
@@ -296,13 +273,7 @@ impl Hub {
 
     /// The next batch of the level in place guest `i` views: its ready columns nearest to an
     /// area's centre first, as many as the batch quota its own level left.
-    fn send_view_batch(
-        &mut self,
-        i: usize,
-        world: &World,
-        streaming: Option<&Streaming>,
-        protected: &mut Bodies,
-    ) {
+    fn send_view_batch(&mut self, i: usize, world: &World, streaming: Option<&Streaming>) {
         let g = &self.guests[i];
         if self.ticks <= g.placed_at + 1
             || g.unacknowledged >= g.max_unacknowledged
@@ -313,61 +284,30 @@ impl Hub {
         let Some(view) = g.viewed.views.get(&self.config.dimension) else {
             return;
         };
-        // The client keeps at most its cap of columns of a viewed level (the cap its `open` said,
-        // or before revision 4 the fixed one): past it, a `Ticking` area's square beside `Loaded`
-        // ones is kept but not sent.
-        let cap = self.viewed.caps.for_client(g.sender.viewed_levels);
-        let room = (cap.loaded_per_player as usize).saturating_sub(view.sent.len());
-        let level = view.level;
-        let rules = self.terrain_rules(g.conn);
-        let budget = (g.batch_quota.floor() as usize).min(room);
+        // A client keeps at most this many columns of a viewed level in this protocol revision:
+        // past it, a `Ticking` area's square beside `Loaded` ones is kept but not sent.
+        let room = (MAX_LOADED_PER_PLAYER as usize).saturating_sub(view.sent.len());
         let taken: Vec<(usize, &Chunk)> = view
             .queue
             .iter()
             .enumerate()
             .filter_map(|(idx, key)| Some((idx, &**world.chunks.get(key)?)))
             .filter(|(_, c)| ready(world, streaming, c))
-            .take(if rules.is_some() && budget != 0 {
-                budget.saturating_add(32)
-            } else {
-                budget
-            })
+            .take((g.batch_quota.floor() as usize).min(room))
             .collect();
         if taken.is_empty() {
             return;
         }
-        let protos = |x, z| streaming.and_then(|s| s.proto_sections(x, z));
-        let (payloads, taken) = if let Some(rules) = rules {
-            let (taken, bodies): (Vec<_>, Vec<_>) = taken
-                .into_iter()
-                .filter_map(|(idx, chunk)| {
-                    // A body no run can hold stays queued but is passed over, so it takes
-                    // none of the batch's places from the columns behind it.
-                    self.protected_body(protected, &rules, chunk, world, &protos, false)
-                        .filter(|body| Runs::fits(body))
-                        .map(|body| ((idx, chunk), body))
-                })
-                .take(budget)
-                .unzip();
-            batch_runs(level, &taken, &bodies)
-        } else {
-            let chunks: Vec<_> = taken.iter().map(|&(_, c)| c).collect();
-            self.encoder.warm(&chunks);
-            let bodies = self.encoder.bodies_with(&chunks, world, &protos);
-            self.encoder.clear_batch_wire(&chunks);
-            batch_runs(level, &taken, &bodies)
-        };
+        let chunks: Vec<&Chunk> = taken.iter().map(|&(_, c)| c).collect();
+        self.encoder.warm(&chunks);
+        let bodies = self.encoder.bodies_with(&chunks, world, &|x, z| {
+            streaming.and_then(|s| s.proto_sections(x, z))
+        });
+        let (payloads, taken) = batch_runs(view.level, &taken, &bodies);
         if taken.is_empty() {
             return;
         }
         let dimension = self.config.dimension.clone();
-        let guest = &self.guests[i];
-        let queue = &guest.viewed.views[&dimension].queue;
-        let mut overlays = Runs::new(level);
-        for body in self.terrain_overlays(guest.conn, world, taken.iter().map(|&i| queue[i])) {
-            overlays.push(&body);
-        }
-        let overlays = overlays.finish();
         let size = taken.len();
         self.guests.update(i, |g| {
             g.batch_quota -= size as f32;
@@ -376,9 +316,6 @@ impl Hub {
             g.send(&C::ChunkBatchFinished(play::ChunkBatchFinished {
                 size: size as i32,
             }));
-            if !overlays.is_empty() {
-                g.sender.send_many(overlays);
-            }
             g.unacknowledged += 1;
             if let Some(view) = g.viewed.views.get_mut(&dimension) {
                 for idx in taken.into_iter().rev() {

@@ -1,5 +1,6 @@
 //! `/random` (RandomCommand) and `/teammsg` (TeamMsgCommand).
 use super::{Arg, Context, Game, R, Target, err};
+use crate::game::chat::PLAYER_NAME;
 use horizon_client::{
     clock::SprintReport,
     text::{self, Text},
@@ -7,18 +8,184 @@ use horizon_client::{
 use horizon_core::java_number::format_fixed;
 use horizon_core::random::RandomSource;
 
-pub(super) fn millis(nanos: u64) -> String {
+fn millis(nanos: u64) -> String {
     format_fixed(f64::from(nanos as f32 / 1_000_000.0), 1)
 }
 
 impl Game<'_> {
     /// `/stopwatch` (StopwatchCommand).
     pub(super) fn cmd_stopwatch(&mut self, id: &str, ctx: &Context) -> R<i32> {
-        horizon_gameplay::commands::misc::stopwatch(self, id, ctx)
+        let Some(Arg::Resource(name)) = ctx.get("id").cloned() else {
+            return Ok(0);
+        };
+        let arg = || Text::literal(name.clone());
+        let missing = || err("commands.stopwatch.does_not_exist", &[&name]);
+        let sw = &mut self.score.stopwatches;
+        match id {
+            "stopwatch.create" => {
+                if !sw.create(&name) {
+                    return Err(err("commands.stopwatch.already_exists", &[&name]));
+                }
+                self.feedback(Text::translate(
+                    "commands.stopwatch.create.success",
+                    &[arg()],
+                ));
+                Ok(1)
+            }
+            "stopwatch.query" => {
+                let scale = match ctx.get("scale") {
+                    Some(Arg::Double(v)) => *v,
+                    _ => 1.0,
+                };
+                let t = sw.elapsed_seconds(&name).ok_or_else(missing)?;
+                self.feedback(Text::translate(
+                    "commands.stopwatch.query",
+                    &[arg(), Text::literal(format!("{t:?}"))],
+                ));
+                Ok((t * scale) as i32)
+            }
+            "stopwatch.restart" => {
+                if !sw.restart(&name) {
+                    return Err(missing());
+                }
+                self.feedback(Text::translate(
+                    "commands.stopwatch.restart.success",
+                    &[arg()],
+                ));
+                Ok(1)
+            }
+            _ => {
+                if !sw.remove(&name) {
+                    return Err(missing());
+                }
+                self.feedback(Text::translate(
+                    "commands.stopwatch.remove.success",
+                    &[arg()],
+                ));
+                Ok(1)
+            }
+        }
     }
     /// `/tick` (TickCommand) over the game clock.
     pub(super) fn cmd_tick(&mut self, id: &str, ctx: &Context) -> R<i32> {
-        horizon_gameplay::commands::misc::tick(self, id, ctx)
+        let t = |key: &str, args: &[Text]| Text::translate(key, args);
+        let lit = |s: String| Text::literal(s);
+        let time = match ctx.get("time") {
+            Some(Arg::Int(v)) => *v,
+            _ => 1,
+        };
+        match id {
+            "tick.rate" => {
+                let rate = match ctx.get("rate") {
+                    Some(Arg::Float(v)) => *v,
+                    _ => 20.0,
+                };
+                // MinecraftServer.setTickRate: the autosave wait already
+                // running is shortened when the new rate asks for less.
+                self.apply_tick_rate(rate);
+                self.feedback(t(
+                    "commands.tick.rate.success",
+                    &[lit(format_fixed(f64::from(rate), 1))],
+                ));
+                Ok(rate as i32)
+            }
+            "tick.query" => {
+                let rate = self.clock.rate();
+                let busy = millis(self.clock.average_nanos());
+                let rate_text = format_fixed(f64::from(rate), 1);
+                if self.clock.sprinting() {
+                    self.feedback(t("commands.tick.status.sprinting", &[]));
+                    self.feedback(t(
+                        "commands.tick.query.rate.sprinting",
+                        &[lit(rate_text), lit(busy)],
+                    ));
+                } else {
+                    let target = self.clock.tick_duration().as_nanos() as u64;
+                    let status = if self.clock.frozen() {
+                        "commands.tick.status.frozen"
+                    } else if target < self.clock.average_nanos() {
+                        "commands.tick.status.lagging"
+                    } else {
+                        "commands.tick.status.running"
+                    };
+                    self.feedback(t(status, &[]));
+                    self.feedback(t(
+                        "commands.tick.query.rate.running",
+                        &[lit(rate_text), lit(busy), lit(millis(target))],
+                    ));
+                }
+                let samples = self.clock.sorted_samples();
+                let at = |q: f32| {
+                    samples
+                        .get(
+                            ((samples.len() as f32 * q) as usize)
+                                .min(samples.len().saturating_sub(1)),
+                        )
+                        .copied()
+                        .unwrap_or(0)
+                };
+                self.feedback(t(
+                    "commands.tick.query.percentiles",
+                    &[
+                        lit(millis(at(0.5))),
+                        lit(millis(at(0.95))),
+                        lit(millis(at(0.99))),
+                        lit(samples.len().to_string()),
+                    ],
+                ));
+                Ok(rate as i32)
+            }
+            "tick.sprint" => {
+                if self.clock.start_sprint(time as u32) {
+                    self.feedback(t("commands.tick.sprint.stop.success", &[]));
+                }
+                self.feedback(t("commands.tick.status.sprinting", &[]));
+                Ok(1)
+            }
+            "tick.sprint.stop" => {
+                let Some(report) = self.clock.stop_sprint() else {
+                    return Err(err("commands.tick.sprint.stop.fail", &[]));
+                };
+                self.sprint_report(&report);
+                self.on_tick_rate_changed();
+                self.feedback(t("commands.tick.sprint.stop.success", &[]));
+                Ok(1)
+            }
+            "tick.freeze" | "tick.unfreeze" => {
+                let freeze = id == "tick.freeze";
+                if freeze {
+                    if let Some(report) = self.clock.stop_sprint() {
+                        self.sprint_report(&report);
+                        self.on_tick_rate_changed();
+                    }
+                    self.clock.stop_step();
+                }
+                self.clock.set_frozen(freeze);
+                self.feedback(t(
+                    if freeze {
+                        "commands.tick.status.frozen"
+                    } else {
+                        "commands.tick.status.running"
+                    },
+                    &[],
+                ));
+                Ok(i32::from(freeze))
+            }
+            "tick.step" => {
+                if !self.clock.start_step(time as u32) {
+                    return Err(err("commands.tick.step.fail", &[]));
+                }
+                self.feedback(t("commands.tick.step.success", &[lit(time.to_string())]));
+                Ok(1)
+            }
+            _ => {
+                if !self.clock.stop_step() {
+                    return Err(err("commands.tick.step.stop.fail", &[]));
+                }
+                self.feedback(t("commands.tick.step.stop.success", &[]));
+                Ok(1)
+            }
+        }
     }
     /// The report `/tick sprint` prints when a sprint ends. Each caller then
     /// runs `on_tick_rate_changed`, as `ServerTickRateManager.finishTickSprint` does.
@@ -112,33 +279,20 @@ impl Game<'_> {
         }
         .unwrap_or(min);
         if id == "random.roll" {
-            let line = Text::translate(
+            let who = self.target_name(
+                self.command_source
+                    .and_then(|s| s.entity)
+                    .unwrap_or(Target::Player),
+            );
+            self.system_message(Text::translate(
                 "commands.random.roll",
                 &[
-                    self.source_display_name(),
+                    who,
                     Text::literal(value.to_string()),
                     Text::literal(min.to_string()),
                     Text::literal(max.to_string()),
                 ],
-            );
-            // PlayerList.broadcastSystemMessage: every player hears the roll,
-            // the source's own copy with the captured output it has (`/say`'s).
-            let captured = self.chat_capture.as_ref().and(self.lan_acting);
-            if let Some(host) = &self.lan {
-                let content = horizon_client::lan::data::component_nbt(&line.component());
-                match captured {
-                    Some(conn) => host.hub.system_message_except(content, conn),
-                    None => host.hub.system_message(content),
-                }
-            }
-            // MinecraftServer.sendSystemMessage: the server's log, unless the
-            // console's captured reply below is what logs it (`console_reply`).
-            if self.options.dedicated.is_some()
-                && (self.lan_acting.is_some() || self.chat_capture.is_none())
-            {
-                super::super::dedicated::log("INFO", &format!("System chat: {}", line.plain()));
-            }
-            self.system_message(line);
+            ));
         } else {
             self.feedback(Text::translate(
                 "commands.random.sample.success",
@@ -147,10 +301,8 @@ impl Game<'_> {
         }
         Ok(value)
     }
-    /// `/teammsg`: the sender and every player on its team hear the message.
+    /// `/teammsg`: the executor's team hears the message.
     pub(super) fn cmd_teammsg(&mut self, ctx: &Context) -> R<i32> {
-        // TeamMsgCommand.register: unlike a direct signed player command, the
-        // dispatcher can have an entity source from `execute as`, or none at all.
         let entity = match self.command_source {
             Some(s) => s.entity,
             None => Some(Target::Player),
@@ -158,39 +310,27 @@ impl Game<'_> {
         let Some(entity) = entity else {
             return Err(err("permissions.requires.entity", &[]));
         };
-        self.send_team_message(entity, ctx, None)
-    }
-
-    /// `TeamMsgCommand.sendMessage`: the sender and every player on its
-    /// team hear the same message with different bound types.
-    pub(in crate::game) fn send_team_message(
-        &mut self,
-        entity: Target,
-        ctx: &Context,
-        mut signed: Option<horizon_client::lan::hub::chat::ChatMessage>,
-    ) -> R<i32> {
-        use horizon_client::lan::data::component_nbt;
         let Some(holder) = self.holder_name(entity) else {
             return Err(err("permissions.requires.entity", &[]));
         };
-        let Some(team) = self.score.board.players_team(&holder) else {
+        let Some(team) = self.score.board.players_team(&holder).cloned() else {
             return Err(err("commands.teammsg.failed.noteam", &[]));
         };
-        let team_id = team.name.clone();
-        let display = team.formatted_display_name();
-        let Some(Arg::Str(raw)) = ctx.get("message") else {
-            unreachable!("teammsg requires a message");
-        };
-        let message = if self.ui.registries.permission >= 2 && raw.contains('@') {
-            self.expand_selectors(raw)
-        } else {
-            Text::untrusted(raw.as_str())
-        };
-        if let Some(chat) = &mut signed
-            && !message.eq_plain(&chat.content)
-        {
-            chat.unsigned_content = Some(component_nbt(&message.component_view()));
+        // Only the local player can be on the receiving end.
+        let player_name = PLAYER_NAME.to_owned();
+        let player_in_team = self
+            .score
+            .board
+            .players_team(&player_name)
+            .is_some_and(|t| t.name == team.name);
+        if !player_in_team {
+            return Ok(0);
         }
+        let raw = match ctx.get("message") {
+            Some(Arg::Str(m)) => m.clone(),
+            _ => String::new(),
+        };
+        let message = self.expand_selectors(&raw);
         let hover = text::Style {
             hover: Some(std::sync::Arc::new(Text::translate(
                 "chat.type.team.hover",
@@ -199,94 +339,14 @@ impl Game<'_> {
             click: Some(text::ClickEvent::SuggestCommand("/teammsg ".into())),
             ..text::Style::default()
         };
-        let team_name = display.with_style(&hover);
-        let sender = self.source_display_name();
-        let same_team = |name: &str| {
-            self.score
-                .board
-                .players_team(name)
-                .is_some_and(|t| t.name == team_id)
+        let team_name = team.formatted_display_name().with_style(&hover);
+        let sender = self.target_name(entity);
+        let key = if entity == Target::Player {
+            "chat.type.team.sent"
+        } else {
+            "chat.type.team.text"
         };
-        // A server swaps the acting guest into Target::Player. It is still
-        // a connection, not a local copy to send back as system feedback.
-        let local = self.lan_acting.is_none()
-            && self.player.is_some()
-            && (entity == Target::Player || same_team(self.acting_player_name()));
-        let mut receivers = i32::from(local);
-        let mut local_line = None;
-        if let Some(host) = &mut self.lan {
-            let team = component_nbt(&team_name.component_view());
-            let name = component_nbt(&sender.component_view());
-            let outgoing = host.hub.bind_chat_type(
-                "team_msg_command_outgoing",
-                name.clone(),
-                Some(team.clone()),
-            );
-            let incoming = host
-                .hub
-                .bind_chat_type("team_msg_command_incoming", name, Some(team));
-            if local {
-                let bound = if entity == Target::Player {
-                    &outgoing
-                } else {
-                    &incoming
-                };
-                local_line = host
-                    .hub
-                    .sync_data()
-                    .pack_chat(bound, || message.component());
-            }
-            let text = || component_nbt(&message.component_view());
-            for k in 0..host.hub.guests.len() {
-                let guest = &host.hub.guests[k];
-                let sent = entity == Target::Guest(guest.conn)
-                    || (entity == Target::Player && self.lan_acting == Some(guest.conn));
-                if !guest.placed
-                    || !guest.participates_online()
-                    || (!sent && !same_team(&guest.name))
-                {
-                    continue;
-                }
-                receivers += 1;
-                let bound = if sent { &outgoing } else { &incoming };
-                host.hub.send_command_chat(k, signed.as_ref(), bound, text);
-            }
-            // Other hubs own their players' signature chains. As for a
-            // cross-region whisper, forward the decorated content as disguised chat.
-            for other in host.hub.roster_others_list() {
-                if other.info.name.as_deref().is_some_and(same_team) {
-                    use horizon_protocol::packets::play::{Clientbound, DisguisedChat};
-                    receivers += 1;
-                    other.sender.send(
-                        Clientbound::DisguisedChat(DisguisedChat {
-                            message: text(),
-                            chat_type: incoming.clone(),
-                        })
-                        .encode(),
-                    );
-                }
-            }
-        }
-        if local {
-            self.player_message(local_line.unwrap_or_else(|| {
-                let key = if entity == Target::Player {
-                    "chat.type.team.sent"
-                } else {
-                    "chat.type.team.text"
-                };
-                Text::translate(key, &[team_name, sender, message])
-            }));
-        }
-        Ok(receivers)
+        self.system_message(Text::translate(key, &[team_name, sender, message]));
+        Ok(1)
     }
 }
-
-#[cfg(test)]
-#[path = "tick_status_broadcast_tests.rs"]
-mod tick_status_broadcast_tests;
-
-#[cfg(test)]
-mod difficulty_hardcore_tests;
-
-#[cfg(test)]
-mod random_command_tests;

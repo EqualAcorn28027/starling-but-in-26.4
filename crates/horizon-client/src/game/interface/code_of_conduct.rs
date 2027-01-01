@@ -162,7 +162,6 @@ impl Game<'_> {
                 r.session.accept_code_of_conduct();
             }
             if self.player.is_some() && self.screen == Screen::Playing {
-                self.audio.resume();
                 self.capture(true);
             }
         }
@@ -176,7 +175,7 @@ impl Game<'_> {
             return Ok(());
         }
         let reason = Text::translate("multiplayer.disconnect.code_of_conduct", &[]);
-        self.leave_server(Some(reason))
+        self.leave_server(Some(reason.plain()))
     }
 
     pub(super) fn draw_code_of_conduct(&self, batch: &mut HudBatch) {
@@ -201,7 +200,7 @@ impl Game<'_> {
         }
         ui::menu_background(batch, atlas, 0.0, 0.0, w, h, self.player.is_some());
         let layout = prompt.layout(&atlas.font, (w, h));
-        let cursor = self.cursor.pixel();
+        let cursor = self.cursor;
         let [ax, ay, aw, ah] = layout.area;
         let offset = prompt
             .scroll
@@ -274,7 +273,7 @@ impl Game<'_> {
     /// A left click: the box toggles, a button answers.
     pub(super) fn code_of_conduct_click(&mut self) -> Result<()> {
         let size = self.gui_size();
-        let cursor = self.cursor.input();
+        let cursor = self.cursor;
         let Some(prompt) = self.code_of_conduct.as_mut() else {
             return Ok(());
         };

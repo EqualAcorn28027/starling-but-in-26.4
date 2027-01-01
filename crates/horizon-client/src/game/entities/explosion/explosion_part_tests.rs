@@ -104,7 +104,7 @@ impl Hooks for Parts {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources and isolated native mod state"]
 fn block_parts_xp_and_explosion_contract() {
     let amount = Arc::new(AtomicI32::new(7));
     let add = Arc::new(AtomicBool::new(false));
@@ -159,7 +159,8 @@ fn block_parts_xp_and_explosion_contract() {
             assert_eq!(seen.lock().unwrap().as_slice(), &[Some(7), Some(7)]);
             assert_eq!(drop(game, ore, None, xp), 10);
             let mut silk = horizon_client::items::ItemStack::new("minecraft:diamond_pickaxe", 1);
-            std::sync::Arc::make_mut(silk.extra.get_or_insert_with(Default::default))
+            silk.extra
+                .get_or_insert_with(Default::default)
                 .enchantments
                 .push(("minecraft:silk_touch".into(), 1));
             assert_eq!(drop(game, ore, Some(&silk), None), 0);
@@ -376,7 +377,7 @@ fn blast() -> ExplosionStart<'static> {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources and isolated native mod state"]
 fn block_parts_answer_explosion_resistance() {
     let answers = Answers::default();
     with_answers(&answers, |game| {
@@ -469,7 +470,7 @@ fn block_parts_answer_explosion_resistance() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources and isolated native mod state"]
 fn block_parts_answer_drops_from_explosions() {
     with_answers(&Answers::default(), |game| {
         let registry = game.pack.assets.registry;
@@ -559,7 +560,7 @@ impl Hooks for SkullMod {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources and isolated native mod state"]
 fn a_block_part_keeps_its_block_from_a_dangerous_skull_cap() {
     let part = SkullProof {
         proof: Arc::new(AtomicBool::new(false)),

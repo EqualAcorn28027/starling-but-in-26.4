@@ -31,7 +31,7 @@ mod tests {
     use horizon_client::mobs::Mob;
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn entity_uuid_lookup_includes_the_dragon_and_excludes_its_parts() {
         use crate::game::creatures::SpawnSite;
         use horizon_client::lan::playerdata::uuid_ints;
@@ -70,7 +70,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn all_entities_uses_lookup_order_without_bounds_or_parts() {
         with_game(|game| {
             let kind = game.res.mob_types().get("minecraft:pig").unwrap().clone();
@@ -116,7 +116,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn ordinary_entities_precede_dragon_parts() {
         with_game(|game| {
             let kind = game.res.mob_types().get("minecraft:pig").unwrap().clone();
@@ -141,7 +141,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn entities_in_includes_dragon_and_separate_parts() {
         with_game(|game| {
             let kind = game.res.mob_types().get("minecraft:pig").unwrap().clone();
@@ -189,7 +189,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn a_client_lists_the_dragon_and_its_parts_in_a_box() {
         use crate::game::execution_role::ExecutionRole;
         use horizon_protocol::connection::Pipe;
@@ -205,9 +205,9 @@ mod tests {
             remote.profile = 42;
             game.player =
                 Some(horizon_client::motion::PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
-            game.spawn_entity(15, 15, "minecraft:pig", [2.0, 0.0, 0.0], [0.0; 3]);
+            game.spawn_entity(15, "minecraft:pig", [2.0, 0.0, 0.0], [0.0; 3]);
             // The server tracks the dragon alone; the client places its parts around it.
-            game.spawn_entity(20, 20, "minecraft:ender_dragon", [0.0, 80.0, 0.0], [0.0; 3]);
+            game.spawn_entity(20, "minecraft:ender_dragon", [0.0, 80.0, 0.0], [0.0; 3]);
             // The dragon's own box moves to y 200 (a move whose part placement has not run
             // yet), so a box near y 80 holds only parts.
             game.dragon.as_mut().unwrap().position = Vec3::new(0.0, 200.0, 0.0);

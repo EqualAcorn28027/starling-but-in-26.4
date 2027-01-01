@@ -38,19 +38,12 @@ impl Game<'_> {
             player_entity_id,
             result: &mut result,
         });
-        let answer = result.filter(|answer| {
+        result.filter(|answer| {
             !matches!(
                 answer,
                 mod_api::InteractionResult::Pass | mod_api::InteractionResult::TryWithEmptyHand
             )
-        });
-        // `ItemStack.useOn`: a consuming answer is a SUCCESS item interaction,
-        // so the server counts one use of the stack, as the broadcast
-        // ItemAfterBlock path does. A remote client only predicts here.
-        if answer.is_some_and(|answer| answer.consumes_action()) && self.remote.is_none() {
-            self.award_stat("used", &stack.item, 1);
-        }
-        answer
+        })
     }
 
     /// `Player.interactOn`: Fail skips this interaction, not the hand loop.
@@ -62,8 +55,7 @@ impl Game<'_> {
         let kind = self.target_type(entity);
         let stack = self.with_hand(hand, |g| g.held().cloned());
         let mut result = None;
-        let dimension = self.dim.id();
-        self.native_entity_interact(dimension, hand, id, &kind, stack.as_ref(), &mut result);
+        self.native_entity_interact(hand, id, &kind, stack.as_ref(), &mut result);
         match result? {
             mod_api::InteractionResult::Pass | mod_api::InteractionResult::TryWithEmptyHand => None,
             answer => Some(self.with_hand(hand, |g| g.interaction_consumed(answer))),
@@ -87,6 +79,14 @@ impl Game<'_> {
     /// Dispatch the item Part and apply the result on this logical side.
     pub(in crate::game) fn use_item_in_hand(&mut self, stack: &ItemStack) -> Option<bool> {
         use mod_api::InteractionResult as Result;
+        // Starling: the old hook first, for the mods made for it (native_compat.rs): a claimed
+        // use swings the hand.
+        let mut claimed = false;
+        self.native_use_item_old(stack, &mut claimed);
+        if claimed {
+            self.swing_arm();
+            return Some(true);
+        }
         let mut result = None;
         if mod_api::__private::has_part_hook(mod_api::HookId::UseItem)
             && let Ok(snapshot) = stack.try_into_api()

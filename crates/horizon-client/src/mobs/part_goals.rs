@@ -26,8 +26,6 @@ use mod_api::{
 pub trait GoalHost {
     /// The handles' epoch: a handle of an earlier world refuses.
     fn epoch(&self) -> Option<WorldEpoch>;
-    /// The attacker's record before resolving the victim, who may be on loan to this tick.
-    fn last_hurt_mob_record(&self, living: mod_api::LivingRef) -> Option<(u32, i32)>;
     /// Whether a merchant lent to this tick remains available to server hooks.
     fn merchant_is_live(&self, mob: &Mob) -> bool;
     /// Read the current offers, including a guest's more recent trade session.
@@ -54,10 +52,6 @@ pub trait GoalHost {
     fn mob_is_climbing(&self, mob: &Mob) -> bool;
     /// Player credit for a mob, distinguishing absent credit from an unresolved player.
     fn mob_player_credit(&self, mob: &Mob) -> Option<Option<u32>>;
-    /// Resolve a living entity by id in the current level or any parked server level.
-    fn living_entity_in_any_dimension(&self, id: u32) -> Option<mod_api::EntityRef>;
-    /// Resolve a living entity by UUID in the current level or any parked server level.
-    fn living_entity_by_uuid_in_any_dimension(&self, uuid: [i32; 4]) -> Option<mod_api::EntityRef>;
     /// Read a lent mob's current target with the game's target validation.
     fn mob_target(
         &self,
@@ -65,21 +59,8 @@ pub trait GoalHost {
         actor: &Mob,
         world: &MobWorld<'_>,
     ) -> Option<mod_api::LivingRef>;
-    /// `Entity.pick` with the live mob, while the game list is lent to this tick.
-    fn mob_pick(
-        &self,
-        mob: &Mob,
-        level: mod_api::LevelRef,
-        from: [f64; 3],
-        to: [f64; 3],
-        fluids: mod_api::ClipFluid,
-    ) -> Option<mod_api::ClipHit>;
     /// Tags of a mob currently lent to the tick.
     fn mob_tags(&self, mob: &Mob) -> Option<Vec<String>>;
-    /// The UUID a mob is already known by, from the game's own UUID table
-    /// by entity id: the one it is saved with, else the one already minted
-    /// for it. None where it has none yet; never mints one.
-    fn mob_known_uuid(&self, id: u32) -> Option<u128>;
     /// Display name of a mob currently lent to the tick.
     fn mob_name(&self, mob: &Mob, actor: &Mob, world: &MobWorld<'_>) -> String;
     /// Whether a mob currently lent to the tick has joined its level.
@@ -113,7 +94,7 @@ pub trait GoalHost {
     ) -> Option<bool>;
     /// Run `behavior`'s `op` on the mob in hand with the tick's `MobWorld`,
     /// naming `mod_id`'s `part` in a panic, over the same mob-tick view a
-    /// goal gets (arismoko/horizon#824). None where this side runs no mod behaviors.
+    /// goal gets (#824). None where this side runs no mod behaviors.
     fn run_behavior(
         &self,
         behavior: &mut Box<dyn mod_api::Behavior>,
@@ -140,7 +121,7 @@ pub enum GoalOp {
     Tick,
 }
 
-/// One mod behavior call the ported brains make (arismoko/horizon#824), as [`GoalOp`] names
+/// One mod behavior call the ported brains make (#824), as [`GoalOp`] names
 /// a goal's.
 #[derive(Clone, Copy, Debug)]
 pub enum BehaviorOp {
@@ -156,7 +137,7 @@ pub enum BehaviorOp {
     Stop,
 }
 
-/// Ask the installed entity parts for the mob's mod goals (arismoko/horizon#1077), right after
+/// Ask the installed entity parts for the mob's mod goals (#1077), right after
 /// the species' own `ai::register` — vanilla's `registerGoals` moment, which a
 /// mob loaded from a chunk passes through as a spawned one does.
 pub fn attach(m: &mut Mob) {

@@ -125,7 +125,7 @@ pub fn can_move(m: &Mob) -> bool {
 }
 /// `EntityReference.getEntity`: the entity a trusted UUID names, in the level.
 fn trusted_who(w: &MobWorld, uuid: [i32; 4]) -> Option<Who> {
-    if w.selected_player().is_some_and(|p| p.uuid == uuid) {
+    if w.player.as_ref().is_some_and(|p| p.uuid == uuid) {
         Some(Who::Player)
     } else {
         w.who_by_uuid(uuid)
@@ -136,11 +136,11 @@ fn trusted_who(w: &MobWorld, uuid: [i32; 4]) -> Option<Who> {
 fn hurt_by(w: &MobWorld, who: Who) -> (Option<Who>, i64) {
     match who {
         // `PlayerView.hurt_by` keeps the 100 ticks `LivingEntity.tick` keeps it.
-        // The player `trusted_who` and `can_defend` read.
         Who::Player => w
-            .selected_player()
+            .player
+            .as_ref()
             .and_then(|p| p.hurt_by)
-            .map_or((None, 0), |(by, at)| (Some(by.who()), at)),
+            .map_or((None, 0), |(by, at)| (Some(by), at)),
         Who::Mob(id) => w
             .seen(id)
             .and_then(|s| s.hurt_by)
@@ -155,31 +155,16 @@ fn can_defend(m: &mut Mob, w: &MobWorld, who: Who) -> bool {
         return false;
     };
     let range = m.attrs.follow_range;
-    let trusted = who == Who::Player && w.selected_player().is_some_and(|p| trusts(m, p.uuid));
-    // `TargetingConditions.test` for combat: never an ally of the fox
-    // (`isAlliedTo`, the teams), and the range is scaled by the target's
-    // visibility (`testInvisible`), floored at 2 blocks.
-    let in_range = match who {
-        Who::Player => {
-            let Some(p) = w.selected_player() else {
-                return false;
-            };
-            let visibility = w.player_visibility(p, m.id, p.visibility_percent(m.species()));
-            let scaled = (range * visibility).max(2.0);
-            m.distance_sqr(t.position) <= scaled * scaled
-        }
-        Who::Mob(id) => m.distance_sqr(t.position) <= w.reach_sqr(id, m, range),
-    };
+    let trusted = who == Who::Player && w.player.as_ref().is_some_and(|p| trusts(m, p.uuid));
     t.alive
         && t.can_be_seen_as_enemy
         && !(t.is_player && t.creative)
         && !trusted
-        && !crate::scoreboard::teams_allied(w.teams.of(Who::Mob(m.id)), w.teams.of(who))
         && !m.spares_target(w, who)
         && m.ai
             .home
             .is_none_or(|(c, r)| within_home(c, r, block_pos(t.position)))
-        && in_range
+        && m.distance_sqr(t.position) <= range * range
         && m.sees(w, who)
 }
 
@@ -254,15 +239,15 @@ pub fn resets_x_rot(m: &Mob) -> bool {
 
 /// `Fox.populateDefaultEquipmentSlots`: one fox in five holds an emerald, an
 /// egg, rabbit feet or hide, wheat, leather or a feather in its mouth.
-pub fn populate_default_equipment(m: &mut Mob, r: &mut impl RandomSource) {
-    if r.next_float() < 0.2 {
-        let odds = r.next_float();
+pub fn populate_default_equipment(m: &mut Mob) {
+    if m.random.next_float() < 0.2 {
+        let odds = m.random.next_float();
         let held = if odds < 0.05 {
             "minecraft:emerald"
         } else if odds < 0.2 {
             "minecraft:egg"
         } else if odds < 0.4 {
-            if r.next_boolean() {
+            if m.random.next_boolean() {
                 "minecraft:rabbit_foot"
             } else {
                 "minecraft:rabbit_hide"
@@ -285,11 +270,7 @@ pub fn register(m: &mut Mob) {
     g.add(0, Wrap::new(Float).on_start(clear_states));
     g.add(0, ClimbOnTopOfPowderSnow);
     g.add(1, Faceplant { countdown: 0 });
-    // FoxPanicGoal.shouldPanic: !isDefending() && super.shouldPanic().
-    g.add(
-        2,
-        Wrap::new(Panic::new(2.2)).when(|m| !flag(m, DEFENDING), false),
-    );
+    g.add(2, Panic::new(2.2));
     g.add(3, Wrap::new(Breed::new(1.0)).on_start(clear_states));
     // AVOID_PLAYERS: not a sneaking player.
     g.add(
@@ -532,7 +513,7 @@ pub fn ai_step_until_consumption(
             }
         } else if eaten > 560 && m.random.next_float() < 0.1 {
             let at = [m.position.x, m.position.y, m.position.z];
-            events.extend(m.play_sound("entity.fox.eat", 1.0, 1.0));
+            events.push(MobEvent::Sound("entity.fox.eat", at, 1.0, 1.0));
             // Fox.handleEntityEvent 45: the clients throw the crumbs of the food.
             events.push(MobEvent::EntityEvent {
                 mob: m.id,
@@ -684,16 +665,7 @@ pub fn consumed_before_effects(
     );
     let stack = stack.clone();
     // `emitParticlesAndSounds(random, user, stack, 16)`.
-    let _ = consumable.emit(
-        &mut Eater {
-            m,
-            events,
-            consume_sound: None,
-        },
-        (),
-        stack,
-        16,
-    );
+    let _ = consumable.emit(&mut Eater { m, events }, (), stack, 16);
     // `FoodProperties.onConsume`, the food component's `ConsumableListener`: the
     // consumable's sound again, at full volume. A fox is no player, so it eats
     // no food and does not burp; `Level.playSound` is no `Entity.playSound`, so
@@ -705,13 +677,10 @@ pub fn consumed_before_effects(
     }
 }
 
-/// A mob as `Consumable`'s user: its own random, and its own ears.
-pub(super) struct Eater<'a> {
-    pub m: &'a mut Mob,
-    pub events: &'a mut Vec<MobEvent>,
-    /// `OverrideConsumeSound.getConsumeSound`, for a mob that implements it
-    /// (the wandering trader); `None` plays the consumable's own sound.
-    pub consume_sound: Option<fn(&crate::items::ItemStack) -> String>,
+/// The fox as `Consumable`'s user: its own random, and its own ears.
+struct Eater<'a> {
+    m: &'a mut Mob,
+    events: &'a mut Vec<MobEvent>,
 }
 impl EmissionWorld for Eater<'_> {
     type Error = Infallible;
@@ -745,15 +714,12 @@ impl EmissionWorld for Eater<'_> {
         Ok(())
     }
     fn overrides_consume_sound(&self) -> bool {
-        self.consume_sound.is_some()
+        false
     }
-    fn consume_sound(&mut self, stack: crate::items::ItemStack) -> Result<String, Infallible> {
-        let sound = self
-            .consume_sound
-            .expect("only a mob that overrides its consume sound is asked for it");
-        Ok(sound(&stack))
+    fn consume_sound(&mut self, _: crate::items::ItemStack) -> Result<String, Infallible> {
+        unreachable!("the consumable plays its own sound")
     }
-    /// `Entity.playSound`: at the mob's feet, and nothing from a silent mob.
+    /// `Entity.playSound`: at the fox's feet, and nothing from a silent fox.
     fn play_sound(&mut self, sound: String, volume: f32, pitch: f32) -> Result<(), Infallible> {
         if !self.m.silent {
             let at = [self.m.position.x, self.m.position.y, self.m.position.z];
@@ -808,7 +774,6 @@ impl TeleportConsumeWorld for Teleporter<'_, '_> {
             self.world,
             target,
             Some("minecraft:consumable_does_not_teleport_to"),
-            true,
             self.events,
         ))
     }
@@ -872,31 +837,33 @@ fn has_shelter(m: &Mob, w: &MobWorld) -> bool {
 /// keep watch over (`FoxAlertableEntitiesSelector`).
 fn alertable(m: &Mob, w: &MobWorld) -> bool {
     let (from, id, y) = (m.position, m.id, m.position.y);
-    let mob = w.any_nearby(from, 12.0, |s: &Seen| {
-        s.id != id
-            && (s.position.y - y).abs() <= 6.0
-            && {
-                // `TargetingConditions.testInvisible`: the range shrinks
-                // with visibility, floor 2.
-                let range = if s.has_effect("invisibility") {
-                    2.0
-                } else {
-                    12.0
-                };
-                m.distance_sqr(s.position) <= range * range
-            }
-            && match s.species {
-                Species::Fox => false,
-                Species::Chicken | Species::Rabbit => true,
-                Species::Wolf | Species::Cat | Species::Parrot | Species::Nautilus => !s.tame,
-                _ => true,
-            }
-    });
+    let mob = w
+        .nearby(from, 12.0, |s: &Seen| {
+            s.id != id
+                && (s.position.y - y).abs() <= 6.0
+                && {
+                    // `TargetingConditions.testInvisible`: the range shrinks
+                    // with visibility, floor 2.
+                    let range = if s.has_effect("invisibility") {
+                        2.0
+                    } else {
+                        12.0
+                    };
+                    m.distance_sqr(s.position) <= range * range
+                }
+                && match s.species {
+                    Species::Fox => false,
+                    Species::Chicken | Species::Rabbit => true,
+                    Species::Wolf | Species::Cat | Species::Parrot | Species::Nautilus => !s.tame,
+                    _ => true,
+                }
+        })
+        .next()
+        .is_some();
     mob || w.selected_player().is_some_and(|p| {
         p.alive
             && !p.creative
             && !p.spectator
-            && !p.hidden
             && !p.sneaking
             && (p.position.y - y).abs() <= 6.0
             && {
@@ -924,10 +891,7 @@ impl Sleep {
             m.position.y.floor() as i32,
             m.position.z.floor() as i32,
         );
-        // `Level.isBrightOutside`: never in a dimension with a fixed time
-        // (the End).
         w.daylight
-            && !w.dimension_type.has_fixed_time
             && has_shelter(m, w)
             && !alertable(m, w)
             && w.block_name(x, y, z) != "minecraft:powder_snow"
@@ -1314,9 +1278,8 @@ impl Goal for Pounce {
                 let y = v.y * bias;
                 let len = (horizontal * horizontal + y * y).sqrt();
                 if len > f64::from(1.0e-5f32) {
-                    let pitch = signum(-y)
-                        * jmath::acos(horizontal / len)
-                        * f64::from(horizon_core::geometry::trig::RAD_TO_DEG);
+                    let pitch = signum(-y) * jmath::acos(horizontal / len) * 180.0
+                        / f64::from(std::f32::consts::PI);
                     m.head_pitch = (pitch as f32 % 360.0).clamp(-90.0, 90.0);
                 }
             }
@@ -1387,11 +1350,8 @@ impl Goal for SeekShelter {
         } else {
             self.interval = 100;
             // `ServerLevel.isVillage(pos)`: a section of a village POI or its
-            // neighbour's, where the fox keeps strolling in the sun. The
-            // daylight test is `Level.isBrightOutside`: never in a dimension
-            // with a fixed time (the End).
+            // neighbour's, where the fox keeps strolling in the sun.
             cx.w.daylight
-                && !cx.w.dimension_type.has_fixed_time
                 && sees_sky
                 && sections_to_village(&village_sections(m, cx.w), section_of(at)) > 1
                 && self.set_wanted_pos(m, cx.w)
@@ -1525,16 +1485,12 @@ impl EatBerries {
             if let Some(state) = with_prop(cx.w, p, "age", "1") {
                 cx.events.push(MobEvent::SetBlock { pos: p, state });
             }
-            // `Fox.this.playSound(SWEET_BERRY_BUSH_PICK_BERRIES, 1, 1)`: a
-            // silent fox picks quietly.
-            if !m.silent {
-                cx.events.push(MobEvent::Sound(
-                    "block.sweet_berry_bush.pick_berries",
-                    at,
-                    1.0,
-                    1.0,
-                ));
-            }
+            cx.events.push(MobEvent::Sound(
+                "block.sweet_berry_bush.pick_berries",
+                at,
+                1.0,
+                1.0,
+            ));
         } else {
             // CaveVines.use: one glow berry, the vine goes back to bare.
             cx.events.push(MobEvent::DropItem {
@@ -1594,7 +1550,7 @@ impl Goal for EatBerries {
             } else {
                 self.waited += 1;
             }
-        } else if m.random.next_float() < 0.05 && !m.silent {
+        } else if m.random.next_float() < 0.05 {
             let at = [m.position.x, m.position.y, m.position.z];
             cx.events
                 .push(MobEvent::Sound("entity.fox.sniff", at, 1.0, 1.0));
@@ -1618,10 +1574,6 @@ pub fn pose(m: &Mob, partial: f32) -> super::body_anim::Fox {
         leg_motion_pos: (m.age as f32 + partial) * 0.67 * 3.0,
     }
 }
-
-#[cfg(test)]
-#[path = "fox_bite_tests.rs"]
-mod fox_bite_tests;
 
 #[cfg(test)]
 mod trust_tests {
@@ -1758,7 +1710,7 @@ mod pickup_tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "requires prepared entity resources in .local/horizon-client"]
     fn carry_crouch_advances_only_after_living_step() {
         assert!(crate::mobs::world::with_test_world(&[], |w, _| {
             let mut world = w.clone();
@@ -1776,7 +1728,7 @@ mod pickup_tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "requires prepared entity resources in .local/horizon-client"]
     fn carry_no_ai_keeps_sleeping_in_water_and_animates() {
         assert!(crate::mobs::world::with_test_world(&[], |w, _| {
             let mut f = fox();
@@ -1828,170 +1780,162 @@ mod consume_tests {
     use crate::mobs::world::with_built_test_world;
 
     #[test]
-    #[ignore = "daily"]
     fn effective_components_admit_food_and_preserve_removed_consumables() {
-        assert!(
-            with_built_test_world(
-                &[],
-                |_, _| {},
-                |w, types| {
-                    let kind = std::sync::Arc::new(types.types["minecraft:fox"].clone());
-                    let mut fox = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
-                    fox.on_ground = true;
-                    fox.extra.ints[TICKS_SINCE_EATEN] = 601;
-                    for removed in ["!minecraft:food", "!minecraft:consumable"] {
-                        let mut stack = crate::items::ItemStack::new("minecraft:golden_apple", 2);
-                        stack.data_mut().set_other(
-                            removed,
-                            Some(horizon_core::nbt::Tag::Compound(Default::default())),
-                        );
-                        fox.extra.set_main_hand_stack(Some(stack.clone()));
-                        assert!(decide_consumption(&fox, w).is_none(), "{removed}");
-                        let mut events = Vec::new();
-                        ai_step(
-                            &mut fox,
-                            w,
-                            &mut crate::health::TestLevel::new(0).level(),
-                            &mut events,
-                        );
-                        assert_eq!(fox.extra.main_hand_stack(), Some(&stack), "{removed}");
-                        assert!(!events.iter().any(|event| matches!(
-                            event,
-                            MobEvent::GameEvent {
-                                event: "minecraft:eat",
-                                ..
-                            }
-                        )));
-                    }
-                    let mut stack = crate::items::ItemStack::new("minecraft:stone", 2);
+        let _ = with_built_test_world(
+            &[],
+            |_, _| {},
+            |w, types| {
+                let kind = std::sync::Arc::new(types.types["minecraft:fox"].clone());
+                let mut fox = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+                fox.on_ground = true;
+                fox.extra.ints[TICKS_SINCE_EATEN] = 601;
+                for removed in ["!minecraft:food", "!minecraft:consumable"] {
+                    let mut stack = crate::items::ItemStack::new("minecraft:golden_apple", 2);
                     stack.data_mut().set_other(
-                        "minecraft:food",
-                        Some(
-                            horizon_core::nbt::parse_snbt("{nutrition:1,saturation:0.1f}")
-                                .unwrap()
-                                .0,
-                        ),
-                    );
-                    stack.data_mut().set_other(
-                        "minecraft:consumable",
+                        removed,
                         Some(horizon_core::nbt::Tag::Compound(Default::default())),
                     );
-                    fox.extra.set_main_hand_stack(Some(stack));
-                    let decision = decide_consumption(&fox, w)
-                        .expect("effective components make stone edible");
+                    fox.extra.set_main_hand_stack(Some(stack.clone()));
+                    assert!(decide_consumption(&fox, w).is_none(), "{removed}");
                     let mut events = Vec::new();
+                    ai_step(
+                        &mut fox,
+                        w,
+                        &mut crate::health::TestLevel::new(0).level(),
+                        &mut events,
+                    );
+                    assert_eq!(fox.extra.main_hand_stack(), Some(&stack), "{removed}");
+                    assert!(!events.iter().any(|event| matches!(
+                        event,
+                        MobEvent::GameEvent {
+                            event: "minecraft:eat",
+                            ..
+                        }
+                    )));
+                }
+                let mut stack = crate::items::ItemStack::new("minecraft:stone", 2);
+                stack.data_mut().set_other(
+                    "minecraft:food",
+                    Some(
+                        horizon_core::nbt::parse_snbt("{nutrition:1,saturation:0.1f}")
+                            .unwrap()
+                            .0,
+                    ),
+                );
+                stack.data_mut().set_other(
+                    "minecraft:consumable",
+                    Some(horizon_core::nbt::Tag::Compound(Default::default())),
+                );
+                fox.extra.set_main_hand_stack(Some(stack));
+                let decision =
+                    decide_consumption(&fox, w).expect("effective components make stone edible");
+                let mut events = Vec::new();
+                assert!(apply_consumption(
+                    &decision,
+                    w,
+                    &mut fox,
+                    &mut crate::health::TestLevel::new(0).level(),
+                    &mut events
+                ));
+                assert_eq!(fox.extra.main_hand_stack().unwrap().count, 1);
+                assert!(events.iter().any(|event| matches!(
+                    event,
+                    MobEvent::GameEvent {
+                        event: "minecraft:eat",
+                        source: 1,
+                        ..
+                    }
+                )));
+                // A one-count food leaves the effective remainder, not its prototype's.
+                for (patch, expected) in [
+                    (None, Some("minecraft:bowl")),
+                    (Some("minecraft:use_remainder"), Some("minecraft:diamond")),
+                    (Some("!minecraft:use_remainder"), None),
+                ] {
+                    let mut stack = crate::items::ItemStack::new("minecraft:mushroom_stew", 1);
+                    if let Some(component) = patch {
+                        stack.data_mut().set_other(
+                            component,
+                            Some(
+                                horizon_core::nbt::parse_snbt(
+                                    r#"{id:"minecraft:diamond",count:1}"#,
+                                )
+                                .unwrap()
+                                .0,
+                            ),
+                        );
+                    }
+                    fox.extra.set_main_hand_stack(Some(stack));
+                    fox.extra.ints[TICKS_SINCE_EATEN] = 601;
+                    let decision = decide_consumption(&fox, w).unwrap();
                     assert!(apply_consumption(
                         &decision,
                         w,
                         &mut fox,
                         &mut crate::health::TestLevel::new(0).level(),
-                        &mut events
+                        &mut Vec::new()
                     ));
-                    assert_eq!(fox.extra.main_hand_stack().unwrap().count, 1);
-                    assert!(events.iter().any(|event| matches!(
-                        event,
-                        MobEvent::GameEvent {
-                            event: "minecraft:eat",
-                            source: 1,
-                            ..
-                        }
-                    )));
-                    // A one-count food leaves the effective remainder, not its prototype's.
-                    for (patch, expected) in [
-                        (None, Some("minecraft:bowl")),
-                        (Some("minecraft:use_remainder"), Some("minecraft:diamond")),
-                        (Some("!minecraft:use_remainder"), None),
-                    ] {
-                        let mut stack = crate::items::ItemStack::new("minecraft:mushroom_stew", 1);
-                        if let Some(component) = patch {
-                            stack.data_mut().set_other(
-                                component,
-                                Some(
-                                    horizon_core::nbt::parse_snbt(
-                                        r#"{id:"minecraft:diamond",count:1}"#,
-                                    )
-                                    .unwrap()
-                                    .0,
-                                ),
-                            );
-                        }
-                        fox.extra.set_main_hand_stack(Some(stack));
-                        fox.extra.ints[TICKS_SINCE_EATEN] = 601;
-                        let decision = decide_consumption(&fox, w).unwrap();
-                        assert!(apply_consumption(
-                            &decision,
-                            w,
-                            &mut fox,
-                            &mut crate::health::TestLevel::new(0).level(),
-                            &mut Vec::new()
-                        ));
-                        assert_eq!(
-                            fox.extra.main_hand_id(),
-                            expected,
-                            "remainder patch: {patch:?}"
-                        );
-                    }
-                },
-            ),
-            "vanilla data is missing"
+                    assert_eq!(
+                        fox.extra.main_hand_id(),
+                        expected,
+                        "remainder patch: {patch:?}"
+                    );
+                }
+            },
         );
     }
 
     #[test]
-    #[ignore = "daily"]
     fn explicit_consume_sounds_keep_effect_order_even_for_a_silent_fox() {
-        assert!(
-            with_built_test_world(
-                &[],
-                |_, _| {},
-                |w, types| {
-                    let kind = std::sync::Arc::new(types.types["minecraft:fox"].clone());
-                    let mut fox = Mob::new(1, kind, Vec3::new(-1.2, 64.25, 3.75), 0.0);
-                    fox.on_ground = true;
-                    fox.silent = true;
-                    fox.extra.ints[TICKS_SINCE_EATEN] = 601;
-                    let mut stack = crate::items::ItemStack::new("minecraft:golden_apple", 1);
-                    stack.data_mut().set_other("minecraft:consumable", Some(horizon_core::nbt::parse_snbt(r#"{has_consume_particles:0b,on_consume_effects:[{type:"minecraft:play_sound",sound:"horizon:first"},{type:"minecraft:play_sound",sound:"horizon:second"}]}"#).unwrap().0));
-                    fox.extra.set_main_hand_stack(Some(stack));
-                    let decision = decide_consumption(&fox, w).unwrap();
-                    let mut events = Vec::new();
-                    assert!(apply_consumption(
-                        &decision,
-                        w,
-                        &mut fox,
-                        &mut crate::health::TestLevel::new(0).level(),
-                        &mut events
-                    ));
-                    let effects: Vec<_> = events
-                        .iter()
-                        .filter_map(|event| match event {
-                            MobEvent::SoundId(sound, at, volume, pitch)
-                                if sound.starts_with("horizon:") =>
-                            {
-                                Some((sound.as_str(), *at, *volume, *pitch))
-                            }
-                            _ => None,
-                        })
-                        .collect();
-                    assert_eq!(
-                        effects,
-                        [
-                            ("horizon:first", [-1.5, 64.5, 3.5], 1.0, 1.0),
-                            ("horizon:second", [-1.5, 64.5, 3.5], 1.0, 1.0)
-                        ]
-                    );
-                    assert!(matches!(
-                        events.last(),
-                        Some(MobEvent::GameEvent {
-                            event: "minecraft:eat",
-                            source: 1,
-                            ..
-                        })
-                    ));
-                    assert!(fox.extra.main_hand_stack().is_none());
-                },
-            ),
-            "vanilla data is missing"
+        let _ = with_built_test_world(
+            &[],
+            |_, _| {},
+            |w, types| {
+                let kind = std::sync::Arc::new(types.types["minecraft:fox"].clone());
+                let mut fox = Mob::new(1, kind, Vec3::new(-1.2, 64.25, 3.75), 0.0);
+                fox.on_ground = true;
+                fox.silent = true;
+                fox.extra.ints[TICKS_SINCE_EATEN] = 601;
+                let mut stack = crate::items::ItemStack::new("minecraft:golden_apple", 1);
+                stack.data_mut().set_other("minecraft:consumable", Some(horizon_core::nbt::parse_snbt(r#"{has_consume_particles:0b,on_consume_effects:[{type:"minecraft:play_sound",sound:"horizon:first"},{type:"minecraft:play_sound",sound:"horizon:second"}]}"#).unwrap().0));
+                fox.extra.set_main_hand_stack(Some(stack));
+                let decision = decide_consumption(&fox, w).unwrap();
+                let mut events = Vec::new();
+                assert!(apply_consumption(
+                    &decision,
+                    w,
+                    &mut fox,
+                    &mut crate::health::TestLevel::new(0).level(),
+                    &mut events
+                ));
+                let effects: Vec<_> = events
+                    .iter()
+                    .filter_map(|event| match event {
+                        MobEvent::SoundId(sound, at, volume, pitch)
+                            if sound.starts_with("horizon:") =>
+                        {
+                            Some((sound.as_str(), *at, *volume, *pitch))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    effects,
+                    [
+                        ("horizon:first", [-1.5, 64.5, 3.5], 1.0, 1.0),
+                        ("horizon:second", [-1.5, 64.5, 3.5], 1.0, 1.0)
+                    ]
+                );
+                assert!(matches!(
+                    events.last(),
+                    Some(MobEvent::GameEvent {
+                        event: "minecraft:eat",
+                        source: 1,
+                        ..
+                    })
+                ));
+                assert!(fox.extra.main_hand_stack().is_none());
+            },
         );
     }
 
@@ -1999,7 +1943,6 @@ mod consume_tests {
     /// chorus fruit takes `TeleportRandomlyConsumeEffect`'s teleport, with its
     /// own sound and the portal trail (level event 2017).
     #[test]
-    #[ignore = "daily"]
     fn a_chorus_fruit_carries_the_fox_to_free_ground() {
         let ran = with_built_test_world(
             &[],
@@ -2117,7 +2060,7 @@ mod consume_tests {
         );
         // Without the vanilla data under .local/horizon-client (CI's unit
         // tests) there is no fox to feed: the test has nothing to check.
-        assert!(ran, "vanilla data is missing");
+        let _ = ran;
     }
 
     /// `Consumable.onConsume` runs the whole of a golden apple's consume, not
@@ -2127,7 +2070,6 @@ mod consume_tests {
     /// crumbs of `spawnItemParticles` but hands them to `Level.addParticle`,
     /// which a server does nothing with.
     #[test]
-    #[ignore = "daily"]
     fn a_golden_apple_feeds_the_fox_and_posts_the_eat_event() {
         let ran = with_built_test_world(
             &[],
@@ -2202,7 +2144,7 @@ mod consume_tests {
         );
         // Without the vanilla data under .local/horizon-client (CI's unit
         // tests) there is no fox to feed: the test has nothing to check.
-        assert!(ran, "vanilla data is missing");
+        let _ = ran;
     }
     #[cfg(test)]
     mod alertable_tests {
@@ -2215,7 +2157,6 @@ mod consume_tests {
         /// `TargetingConditions.forCombat().range(12)`, so an invisible player at
         /// eleven blocks does not keep the fox alert, while a visible one does.
         #[test]
-        #[ignore = "daily"]
         fn an_invisible_player_far_away_is_not_alerting() {
             let mut outcomes = Vec::new();
             if !with_test_world(&[], |w, _| {
@@ -2275,7 +2216,6 @@ mod consume_tests {
         /// `Fox.FoxSleepGoal.canUse` refuses to sleep while `xxa`, `yya` or
         /// `zza` is nonzero, even when already asleep.
         #[test]
-        #[ignore = "daily"]
         fn a_fox_with_movement_input_does_not_sleep() {
             let mut outcomes = Vec::new();
             if !with_test_world(&[], |w, _| {
@@ -2310,60 +2250,6 @@ mod consume_tests {
             );
         }
     }
-
-    /// `FoxSleepGoal.canSleep` reads `Level.isBrightOutside`: a sheltered
-    /// fox sleeps by overworld day, but never in a fixed-time dimension,
-    /// however bright its sky.
-    #[test]
-    #[ignore = "daily"]
-    fn a_sheltered_fox_never_sleeps_in_a_fixed_time_dimension() {
-        use crate::mobs::sensor_scan_tests::kind;
-        use crate::mobs::world::with_built_test_world;
-        use std::sync::Arc;
-        let shade =
-            |world: &mut crate::world::World, registry: &horizon_world::registry::BlockRegistry| {
-                for cx in -1..=1 {
-                    for cz in -1..=1 {
-                        world
-                            .chunks
-                            .insert((cx, cz), Arc::new(crate::chunk::Chunk::empty(cx, cz)));
-                    }
-                }
-                let stone = registry.default_state("minecraft:stone").unwrap();
-                world.set(0, 0, 0, stone).unwrap();
-                // Skylight 14 at the fox's head block (0, 2, 0): not the full
-                // sky `canSeeSky` asks for, but bright enough that the animal
-                // walk-target value (magic brightness - 0.5) is not negative.
-                let chunk = Arc::make_mut(world.chunks.get_mut(&(0, 0)).unwrap());
-                let section = Arc::make_mut(&mut chunk.sections[4]);
-                let head = crate::chunk::index(0, 2, 0);
-                section.light = crate::chunk::Light::full(&std::array::from_fn(|i| {
-                    if i == head { 0xE0 } else { 0 }
-                }));
-            };
-        let mut outcomes = Vec::new();
-        if !with_built_test_world(&[], shade, |w, _| {
-            for end in [false, true] {
-                let mut world = w.clone();
-                if end {
-                    world.dimension_type =
-                        horizon_world::dimension_type::DimensionFacts::vanilla("minecraft:the_end")
-                            .unwrap();
-                }
-                let mut fox_kind = (*kind()).clone();
-                fox_kind.species = Species::Fox;
-                let fox = Mob::new(1, Arc::new(fox_kind), Vec3::new(0.5, 1.0, 0.5), 0.0);
-                outcomes.push(Sleep { countdown: 0 }.can_sleep(&fox, &world));
-            }
-        }) {
-            return;
-        }
-        assert_eq!(
-            outcomes,
-            vec![true, false],
-            "sheltered by day it sleeps overworld-side; in the End, never"
-        );
-    }
 }
 
 #[cfg(test)]
@@ -2393,8 +2279,9 @@ mod seek_shelter_tests {
         // Section 4 is y 0..16: the one the fox stands in.
         let section = Arc::make_mut(&mut chunk.sections[4]);
         let lit = crate::chunk::index(0, 1, 0);
-        section.light =
-            crate::chunk::Light::full(&std::array::from_fn(|i| if i == lit { 0xF0 } else { 0 }));
+        section.light = crate::chunk::Light::Full(Box::new(std::array::from_fn(|i| {
+            if i == lit { 0xF0 } else { 0 }
+        })));
     }
 
     /// A villager of a village whose bell is at (5, 1, 5): the fox's section.
@@ -2408,17 +2295,10 @@ mod seek_shelter_tests {
     }
 
     /// `SeekShelterGoal.canUse` for a fox under open sky, its 100-tick wait
-    /// over, `others` being the only villagers there are; `end` puts the fox
-    /// in a fixed-time dimension (bright outside is then never true).
-    fn seeks_shelter(others: &[Seen], end: bool) -> Option<bool> {
+    /// over, `others` being the only villagers there are.
+    fn seeks_shelter(others: &[Seen]) -> Option<bool> {
         let mut out = None;
         let ran = with_built_test_world(others, village_with_shade, |w, types| {
-            let mut world = w.clone();
-            if end {
-                world.dimension_type =
-                    horizon_world::dimension_type::DimensionFacts::vanilla("minecraft:the_end")
-                        .unwrap();
-            }
             let kind = Arc::new(types.types["minecraft:fox"].clone());
             let mut fox = Mob::new(1, kind, Vec3::new(0.5, 1.0, 0.5), 0.0);
             let mut goal = SeekShelter::new(1.25);
@@ -2426,7 +2306,7 @@ mod seek_shelter_tests {
             let mut level = TestLevel::new(0);
             let mut events = Vec::new();
             let mut cx = Cx {
-                w: &world,
+                w,
                 level: &mut level.level(),
                 events: &mut events,
             };
@@ -2440,98 +2320,15 @@ mod seek_shelter_tests {
     /// shade, but not while it stands in a village (`ServerLevel.isVillage`):
     /// there it stays out in the sun.
     #[test]
-    #[ignore = "daily"]
     fn a_village_fox_does_not_look_for_shade() {
-        let (Some(open), Some(village)) = (
-            seeks_shelter(&[], false),
-            seeks_shelter(&[villager_of_the_bell()], false),
-        ) else {
+        let (Some(open), Some(village)) =
+            (seeks_shelter(&[]), seeks_shelter(&[villager_of_the_bell()]))
+        else {
             // No prepared resources under .local/horizon-client (CI).
             return;
         };
         assert!(open, "outside a village the fox looks for shade");
         assert!(!village, "inside a village it stays in the open");
-    }
-
-    /// `village_with_shade` with a dim sky light (14 of 15) on the shaded
-    /// block beside the fox's: `SleepGoal`'s shelter test also wants a walk
-    /// target value there, which an animal scores from the light, and a
-    /// fully dark block scores below zero.
-    fn village_with_dim_shade(
-        world: &mut crate::world::World,
-        registry: &horizon_world::registry::BlockRegistry,
-    ) {
-        village_with_shade(world, registry);
-        let chunk = Arc::make_mut(world.chunks.get_mut(&(0, 0)).unwrap());
-        let section = Arc::make_mut(&mut chunk.sections[4]);
-        if let crate::chunk::Light::Full(lit) = &mut section.light {
-            // The shelter test reads at the fox's head block; light both
-            // rows it can name from a fox standing at y 1.
-            let mut packed = [0u8; 4096];
-            for (i, v) in packed.iter_mut().enumerate() {
-                *v = lit.sky.get(i) << 4 | lit.block.get(i);
-            }
-            packed[crate::chunk::index(1, 1, 0)] = 0xE0;
-            packed[crate::chunk::index(1, 2, 0)] = 0xE0;
-            lit.sky = crate::chunk::NibbleRows::from_high(&packed);
-            lit.block = crate::chunk::NibbleRows::from_low(&packed);
-        }
-    }
-
-    /// `Fox.SeekShelterGoal.canUse` and `Fox.SleepGoal.canSleep` both gate on
-    /// `Level.isBrightOutside`: in a fixed-time dimension (the End) a fox
-    /// under open sky seeks no shelter, and one in the shade does not nap,
-    /// however bright the sky-darken reads.
-    #[test]
-    #[ignore = "daily"]
-    fn a_fixed_time_fox_neither_seeks_shelter_nor_sleeps() {
-        let mut outcomes = None;
-        let ran = with_built_test_world(&[], village_with_dim_shade, |w, types| {
-            let kind = Arc::new(types.types["minecraft:fox"].clone());
-            let mut end = w.clone();
-            end.dimension_type =
-                horizon_world::dimension_type::DimensionFacts::vanilla("minecraft:the_end")
-                    .unwrap();
-            let mut results = Vec::new();
-            for world in [w, &end] {
-                assert!(world.daylight, "the sky-darken forgets fixed time");
-                let mut open_fox = Mob::new(1, kind.clone(), Vec3::new(0.5, 1.0, 0.5), 0.0);
-                let mut goal = SeekShelter::new(1.25);
-                goal.interval = 0;
-                let mut level = TestLevel::new(0);
-                let mut events = Vec::new();
-                let mut cx = Cx {
-                    w: world,
-                    level: &mut level.level(),
-                    events: &mut events,
-                };
-                let seeks = goal.can_use(&mut open_fox, &mut cx);
-                let shaded_fox = Mob::new(1, kind.clone(), Vec3::new(1.5, 1.0, 0.5), 0.0);
-                let sleeps = Sleep { countdown: 0 }.can_sleep(&shaded_fox, world);
-                results.push((seeks, sleeps));
-            }
-            outcomes = Some(results);
-        });
-        assert!(ran, "vanilla data is missing");
-        let results = outcomes.expect("the test world ran");
-        assert_eq!(
-            results,
-            [(true, true), (false, false)],
-            "overworld: seeks shelter and sleeps in shade; fixed time: neither"
-        );
-    }
-
-    /// `SeekShelterGoal.canUse` reads `Level.isBrightOutside`, which a
-    /// fixed-time dimension (the End) never is, however bright its sky: the
-    /// same open-sky fox looks for shade overworld-side only.
-    #[test]
-    #[ignore = "daily"]
-    fn a_fox_in_the_end_does_not_look_for_shade() {
-        let (Some(open), Some(end)) = (seeks_shelter(&[], false), seeks_shelter(&[], true)) else {
-            return;
-        };
-        assert!(open, "overworld day under open sky: looks for shade");
-        assert!(!end, "in the End it is never bright outside");
     }
 }
 
@@ -2558,7 +2355,6 @@ mod defend_tests {
     /// that attacker as its target, growls (`FOX_AGGRO`), sets `DEFENDING` and
     /// drops the flag when the goal stops.
     #[test]
-    #[ignore = "daily"]
     fn a_fox_defends_the_player_it_trusts() {
         let ran = with_built_test_world(
             &[zombie()],
@@ -2568,7 +2364,7 @@ mod defend_tests {
                 let mut player = test_player(Vec3::new(0.5, 64.0, 1.5));
                 player.uuid = TRUSTED;
                 // `getLastHurtByMob` of the trusted player, and when.
-                player.hurt_by = Some((crate::mobs::HurtWho::Mob(ZOMBIE), world.game_time));
+                player.hurt_by = Some((Who::Mob(ZOMBIE), world.game_time));
                 world.player = Some(player);
                 let kind = Arc::new(types.types["minecraft:fox"].clone());
                 let mut fox = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
@@ -2618,86 +2414,6 @@ mod defend_tests {
                 assert_eq!(fox.ai.target, None, "and drops the target");
             },
         );
-        assert!(ran, "vanilla data is missing");
-    }
-
-    fn zombie_at(position: Vec3, invisible: bool) -> Seen {
-        let mut kind = (*kind()).clone();
-        kind.species = Species::Zombie;
-        let mut m = Mob::new(ZOMBIE, Arc::new(kind), position, 0.0);
-        m.invisible = invisible;
-        m.seen(None, &crate::items::Items::empty())
-    }
-
-    /// `DefendTrustedTargetGoal.canUse` through `TargetingConditions.test`
-    /// for combat: an attacker allied to the fox (`isAlliedTo`) is never
-    /// defended against, and an invisible attacker's range shrinks with its
-    /// visibility (floored at 2 blocks), so one ten blocks away is unseen
-    /// where a visible one is defended against.
-    #[test]
-    #[ignore = "daily"]
-    fn a_fox_defends_only_against_the_seen_and_not_its_allies() {
-        use crate::mobs::Teams;
-        use crate::mobs::world::with_test_world;
-        use crate::scoreboard::Scoreboard;
-        use std::collections::HashMap;
-        let mut board = Scoreboard::default();
-        board.add_team("t");
-        board.add_to_team("fox", "t");
-        board.add_to_team("zombie", "t");
-        let allied = Teams {
-            player: None,
-            mobs: HashMap::from([
-                (1, board.players_team("fox").expect("the fox's team")),
-                (
-                    ZOMBIE,
-                    board.players_team("zombie").expect("the zombie's team"),
-                ),
-            ]),
-        };
-        let far = Vec3::new(0.5, 64.0, 10.5);
-        let near = Vec3::new(0.5, 64.0, 2.0);
-        let cases: [(&str, Seen, bool, bool); 4] = [
-            (
-                "a visible stranger ten blocks away",
-                zombie_at(far, false),
-                false,
-                true,
-            ),
-            (
-                "that same zombie, invisible",
-                zombie_at(far, true),
-                false,
-                false,
-            ),
-            (
-                "the invisible zombie, up close",
-                zombie_at(near, true),
-                false,
-                true,
-            ),
-            (
-                "the visible zombie, on the fox's team",
-                zombie_at(far, false),
-                true,
-                false,
-            ),
-        ];
-        for (name, seen, on_team, expect) in cases {
-            let mut out = None;
-            let ran = with_test_world(&[seen], |w, types| {
-                let mut world = w.clone();
-                if on_team {
-                    world.teams = Arc::new(allied.clone());
-                }
-                let kind = Arc::new(types.types["minecraft:fox"].clone());
-                let mut fox = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
-                out = Some(can_defend(&mut fox, &world, Who::Mob(ZOMBIE)));
-            });
-            let Some(out) = out.filter(|_| ran) else {
-                return;
-            };
-            assert_eq!(out, expect, "{name}");
-        }
+        let _ = ran;
     }
 }

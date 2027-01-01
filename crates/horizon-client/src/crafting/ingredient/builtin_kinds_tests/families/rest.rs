@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "requires prepared resources"]
 fn components_removal_requires_absence_including_defaults() {
     let items = resources();
     let ingredient = parse(
@@ -28,7 +28,7 @@ fn components_removal_requires_absence_including_defaults() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "requires prepared resources"]
 fn block_tag_logs_uses_block_items_and_rejects_hash() {
     let items = resources();
     let ingredient = parse(
@@ -1305,7 +1305,7 @@ fn custom_model_data_recipe_decodes_ordered_lists_and_matches_without_allocating
     use serde_json::json;
     use std::sync::Arc;
 
-    let items = crate::crafting::tests::registry(&["stone", "diamond"]);
+    let items = Items::empty();
     let payload = json!({
         "floats": [16777217, -0.0, 1e40],
         "flags": [0, 0.25, -2],
@@ -1391,14 +1391,6 @@ fn custom_model_data_recipe_decodes_ordered_lists_and_matches_without_allocating
             .recipes
             .push(named(&format!("fixture:invalid_{index}"), bad));
     }
-    let error = Recipes::from_resolved(&std::env::temp_dir(), &items, &PackOverlay::NONE, &sources)
-        .err()
-        .unwrap()
-        .to_string();
-    for index in 0..7 {
-        assert!(error.contains(&format!("invalid_{index}.json")), "{error}");
-    }
-    sources.recipes.truncate(1);
     let recipes =
         Recipes::from_resolved(&std::env::temp_dir(), &items, &PackOverlay::NONE, &sources)
             .unwrap();

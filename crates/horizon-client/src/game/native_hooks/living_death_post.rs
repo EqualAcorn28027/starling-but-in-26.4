@@ -34,7 +34,6 @@ mod tests {
         entity: Option<u32>,
         damage_type: Option<String>,
         attacker: Option<u32>,
-        drops_source: Option<String>,
         drops_before: bool,
         experience_before: bool,
     }
@@ -63,7 +62,6 @@ mod tests {
         fn living_drops(&self, _: &mut dyn ServerHost, event: &mut LivingDropsEvent<'_>) -> Flow {
             self.heard.lock().unwrap().push("loot");
             self.drops.store(event.drops.len(), Ordering::SeqCst);
-            self.post.lock().unwrap().drops_source = Some(event.source.damage_type.to_owned());
             Flow::Continue
         }
         fn living_experience_drop(
@@ -104,7 +102,7 @@ mod tests {
     /// hook names the same last hurt `living_death` heard. A cancelled death
     /// is not told. The kill-blow hook heard before, the notice comes after.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn living_death_post_fires_once_after_each_finished_death() {
         let heard = Arc::new(Mutex::new(Vec::new()));
         let cancel = Arc::new(AtomicBool::new(false));
@@ -131,8 +129,6 @@ mod tests {
                     attacker: Some(Who::Player),
                     from: Some([0.0; 3]),
                     attacker_species: None,
-                    direct: false,
-                    direct_on_fire: false,
                 };
                 let mut mob = sheep(game, player_blow);
                 // The last hurt by a player, so the death rolls experience.
@@ -143,7 +139,7 @@ mod tests {
                 game.mob_died(&mob);
                 assert_eq!(
                     *heard.lock().unwrap(),
-                    ["killed", "death", "xp", "loot", "post"]
+                    ["killed", "death", "loot", "xp", "post"]
                 );
                 {
                     let post = post.lock().unwrap();
@@ -167,8 +163,6 @@ mod tests {
                     attacker: None,
                     from: None,
                     attacker_species: None,
-                    direct: false,
-                    direct_on_fire: false,
                 };
                 let mob = sheep(game, fall);
                 game.mob_died(&mob);
@@ -187,8 +181,6 @@ mod tests {
                         attacker: None,
                         from: None,
                         attacker_species: None,
-                        direct: false,
-                        direct_on_fire: false,
                     },
                 );
                 mob.health = 20.0;
@@ -211,8 +203,6 @@ mod tests {
                         attacker: Some(Who::Player),
                         from: Some([0.0; 3]),
                         attacker_species: None,
-                        direct: false,
-                        direct_on_fire: false,
                     },
                 );
                 game.mob_died(&mob);
@@ -227,10 +217,9 @@ mod tests {
     }
 
     /// A server player's death is told at `ServerPlayer.die`'s tail too: after
-    /// its death message, the inventory drops and the experience. A death with
-    /// no recorded hit still has a source, so its drop list is heard too.
+    /// its death message, the inventory drops and the experience.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn living_death_post_hears_a_player_death_after_the_message_and_loot() {
         use crate::game::native_player_death::tests::add_guest;
         let heard = Arc::new(Mutex::new(Vec::new()));
@@ -263,8 +252,8 @@ mod tests {
 
                 assert_eq!(
                     *heard.lock().unwrap(),
-                    ["death", "xp", "loot", "post"],
-                    "the experience, the inventory drop and the message ran before it"
+                    ["death", "xp", "post"],
+                    "the inventory drop, the message and the experience ran before it"
                 );
                 let post = post.lock().unwrap();
                 assert_eq!(post.entity, Some(id));
@@ -278,129 +267,6 @@ mod tests {
                     "the inventory was dropped before it"
                 );
             });
-        });
-    }
-
-    struct OnlyMobDied(Arc<Mutex<Vec<u32>>>);
-
-    #[mod_api::__subscriptions]
-    impl Hooks for OnlyMobDied {
-        fn mob_died(&self, _: &mut dyn ServerHost, event: &mut mod_api::MobDiedEvent<'_>) {
-            self.0.lock().unwrap().push(event.entity);
-        }
-    }
-
-    /// A mod that subscribes to `mob_died` alone still hears a mob's death.
-    #[test]
-    #[ignore = "daily"]
-    fn mob_died_is_heard_without_a_living_death_subscription() {
-        let heard = Arc::new(Mutex::new(Vec::new()));
-        let mods = vec![ModEntry::new("only", Box::new(OnlyMobDied(heard.clone())))].into();
-        mod_platform::testing::with_mods(mods, || {
-            with_game(|game| {
-                game.load_server_loot();
-                let fall = Damage {
-                    kind: DamageKind::Fall,
-                    attacker: None,
-                    from: None,
-                    attacker_species: None,
-                    direct: false,
-                    direct_on_fire: false,
-                };
-                let mob = sheep(game, fall);
-                game.mob_died(&mob);
-                assert_eq!(*heard.lock().unwrap(), [mob.id]);
-            });
-        });
-    }
-
-    /// `/kill` on a player records no combat hit, yet `dropAllDeathLoot` still
-    /// gets its generic_kill source: with mods loaded the drop list is heard
-    /// with that source, the one `living_death_post` names too.
-    #[test]
-    #[ignore = "daily"]
-    fn living_drops_hears_a_killed_players_drops_with_generic_kill() {
-        use crate::game::native_player_death::tests::add_guest;
-        let heard = Arc::new(Mutex::new(Vec::new()));
-        let post = Arc::new(Mutex::new(Post::default()));
-        let mods = vec![ModEntry::new(
-            "deaths",
-            Box::new(Observer {
-                heard: heard.clone(),
-                cancel: Arc::new(AtomicBool::new(false)),
-                drops: Arc::new(AtomicUsize::new(0)),
-                experience: Arc::new(AtomicBool::new(false)),
-                post: post.clone(),
-            }),
-        )]
-        .into();
-        mod_platform::testing::with_mods(mods, || {
-            with_game(|game| {
-                game.load_server_loot();
-                add_guest(game);
-                game.lan.as_mut().unwrap().hub.guests.update(0, |guest| {
-                    guest.loaded = true;
-                    guest.load_timeout = 0;
-                    guest.inventory[0] =
-                        Some(horizon_client::items::ItemStack::new("minecraft:stone", 1));
-                });
-
-                game.kill_target(crate::game::commands::Target::Guest(1));
-                game.guest_die(0, 1);
-
-                assert_eq!(*heard.lock().unwrap(), ["death", "xp", "loot", "post"]);
-                let post = post.lock().unwrap();
-                assert_eq!(
-                    post.drops_source.as_deref(),
-                    Some("minecraft:generic_kill"),
-                    "the drop list hears /kill's source"
-                );
-                assert_eq!(post.damage_type.as_deref(), Some("minecraft:generic_kill"));
-            });
-        });
-    }
-
-    /// `LivingEntity.die` calls `stopUsingItem` and logs a named entity's
-    /// death: a sheep killed mid-use dies with its synced using flag cleared,
-    /// and its log line names it in `Entity.toString` form.
-    #[test]
-    #[ignore = "daily"]
-    fn a_mob_killed_mid_use_stops_using_and_its_death_line_names_it() {
-        with_game(|game| {
-            game.load_server_loot();
-            let mut mob = sheep(
-                game,
-                Damage {
-                    kind: DamageKind::Generic,
-                    attacker: None,
-                    from: None,
-                    attacker_species: None,
-                    direct: false,
-                    direct_on_fire: false,
-                },
-            );
-            mob.custom_name = Some("Bessie".into());
-            game.mobs.last_mut().unwrap().custom_name = Some("Bessie".into());
-            game.mobs.last_mut().unwrap().extra.using_item = 3;
-            game.mob_died(&mob);
-            assert_eq!(
-                game.mobs.last().unwrap().extra.using_item,
-                0,
-                "stopUsingItem ends the use"
-            );
-            // Java's `%.2f` rounds half-up on the shortest decimal (1.005 ->
-            // 1.01, 0.125 -> 0.13) and spells infinity `Infinity`; Rust's
-            // `{:.2}` gives 1.00 / 0.12 / inf.
-            mob.position.x = 1.005;
-            mob.position.y = f64::INFINITY;
-            mob.position.z = 0.125;
-            assert_eq!(
-                crate::game::combat::named_death_line(&mob, "world", "Bessie was slain"),
-                format!(
-                    "Named entity Sheep['Bessie'/{}, l='ServerLevel[world]', x=1.01, y=Infinity, z=0.13] died: Bessie was slain",
-                    mob.id
-                )
-            );
         });
     }
 }

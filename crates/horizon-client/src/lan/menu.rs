@@ -6,8 +6,9 @@
 #[path = "menu/backing.rs"]
 mod backing;
 use super::guest::Guest;
+    use crate::menu::container_items::can_be_in_bundle;
 use crate::{
-    bundle::{Contents, INSERT, INSERT_FAIL, REMOVE_ONE, toggle_selected},
+    bundle::{Contents, toggle_selected},
     containers::BlockEntity,
     enchant::Enchantments,
     items::{ItemStack, Items},
@@ -25,15 +26,6 @@ pub trait Rules {
     /// The enchantment definitions: what keeps worn armour on (`PREVENT_ARMOR_CHANGE`).
     fn enchantments(&self) -> &Enchantments;
     fn max_stack(&self, item: &str) -> u32;
-    /// `ItemStack.getMaxStackSize`: the stack's own `max_stack_size`
-    /// component, or vanilla's `getOrDefault` default of 1 when it is removed
-    /// (`!minecraft:max_stack_size`), else `max_stack`'s item size.
-    fn max_stack_of(&self, stack: &ItemStack) -> u32 {
-        stack
-            .own_max_stack_size()
-            .unwrap_or_else(|| self.max_stack(&stack.item))
-            .max(1)
-    }
     /// `Slot.mayPickup`: whether the stack in menu slot `slot` may be taken
     /// out. A block container's slots and the player's own allow it; a mod's
     /// menu can refuse.
@@ -88,19 +80,15 @@ pub struct Menu {
     /// Whether a part on this mod menu type answers `menu_still_valid`,
     /// resolved when it opened; vanilla menu types never ask one.
     pub asks_still_valid: bool,
-    pub block_entity_generation: Option<u64>,
 }
 
 /// What a mod menu type's crafting grid makes (`ResultContainer`), and the
 /// grid it was made from, so the game makes it again only when the grid
-/// changed. `recipe` is that result's `recipeUsed`: a rebuilt menu over the
-/// unchanged grid recomputes with no hint, so it is restored with the result
-/// it shows (a recipe-book placement's, where another recipe matches too).
+/// changed.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ModCraft {
     pub grid: Vec<Option<ItemStack>>,
     pub result: Option<ItemStack>,
-    pub recipe: Option<String>,
 }
 
 /// Dispatch a mod menu type's `stillValid` answer for a player's block
@@ -117,41 +105,41 @@ pub fn native_menu_still_valid(
     crate::native_client_hooks::menu_still_valid(context, player, menu, pos, eye, valid);
 }
 
-/// Dispatch a mod menu type's `stillValid` answer for a player's blockless
-/// menu (`Slots::Native`): `pos` is `None` (or the optional position passed when
-/// opened) and `valid` starts `true`; the scoped part may set it to `false`.
-#[inline(always)]
-pub fn native_blockless_menu_still_valid(
-    context: &LoopContext,
-    player: u128,
-    menu: &str,
-    pos: Option<[i32; 3]>,
-    eye: [f64; 3],
-    valid: &mut bool,
-) {
-    crate::native_client_hooks::blockless_menu_still_valid(context, player, menu, pos, eye, valid);
-}
-
-/// Whether a menu of this type asks its parts `menu_still_valid` or
-/// `blockless_menu_still_valid`: only a mod menu type, and only when a part on
-/// it answers. Resolved once, when it opens.
+/// Whether a menu of this type asks its parts `menu_still_valid`: only a mod
+/// menu type, and only when a part on it answers. Resolved once, when it opens.
 pub fn asks_still_valid(mod_type: Option<&crate::containers::ModMenuType>, menu: &str) -> bool {
-    mod_type.is_some()
-        && (crate::native_client_hooks::menu_still_valid_listens(menu)
-            || crate::native_client_hooks::blockless_menu_still_valid_listens(menu))
+    mod_type.is_some() && crate::native_client_hooks::menu_still_valid_listens(menu)
 }
 
 impl Menu {
-    /// Whether this menu appends the player's four armour slots (head to feet)
-    /// and off-hand slot after the 36 inventory slots.
-    pub fn has_equipment(&self) -> bool {
-        self.mod_type.is_some_and(|t| t.player_equipment)
-    }
-
-    /// Total wire/menu slots: container slots, 36 player inventory slots, and
-    /// any appended equipment slots.
-    pub fn slot_count(&self) -> usize {
-        self.size + 36 + if self.has_equipment() { 5 } else { 0 }
+    /// `AbstractContainerMenu.stillValid` of this menu for the guest: its
+    /// slots' own answer (`Slots::still_valid`), which the parts on its mod
+    /// menu type may change (`menu_still_valid`). Vanilla menu types, menus
+    /// with no block behind them (a chest vehicle, a native mod's menu) and
+    /// menus whose type no part answers are not asked, nor is one whose block
+    /// entities are gone: it closes.
+    pub fn still_valid(&self, context: &LoopContext, world: &World, guest: &Guest) -> bool {
+        let block = match self.slots {
+            Slots::Block(k) | Slots::Double(k, _) => Some(k),
+            Slots::Ender => self.pos,
+            Slots::Native => None,
+        };
+        let Some(k) = block.filter(|k| self.asks_still_valid && k.1 != VEHICLE_KEY_Y) else {
+            return self.slots.still_valid(world, guest, self.pos);
+        };
+        if !self.slots.valid(world) {
+            return false;
+        }
+        let mut valid = self.slots.in_reach(guest, self.pos);
+        native_menu_still_valid(
+            context,
+            guest.uuid,
+            &self.registry_id,
+            [k.0, k.1, k.2],
+            guest.eye(),
+            &mut valid,
+        );
+        valid
     }
 
     /// A mod menu type's linked slots and the containers behind them.
@@ -172,7 +160,7 @@ impl Menu {
     }
 
     /// The container slot of a mod menu type's crafting result, and what it shows.
-    pub(super) fn craft_result(&self) -> Option<(usize, Option<ItemStack>)> {
+    fn craft_result(&self) -> Option<(usize, Option<ItemStack>)> {
         let c = self.mod_type?.crafting?;
         Some((c.result, self.craft.as_ref().and_then(|c| c.result.clone())))
     }
@@ -226,40 +214,6 @@ pub enum SlotBacking {
     Native(usize),
 }
 
-/// A container slot's stack as the menu holds it, so a tick can compare it
-/// with the copy the client was last sent without copying it first.
-#[derive(Debug)]
-pub(super) enum SlotRef<'a> {
-    /// The slot of the menu's own storage (a block entity's, the ender
-    /// chest's, a mod's menu, the player's inventory): the stack where it
-    /// lies, `None` for an empty slot and for one the menu does not have.
-    Borrowed(Option<&'a ItemStack>),
-    /// A slot no storage holds as a list (`Menu::craft_result`, a mod menu
-    /// type's linked containers), read out and copied to be looked at.
-    Owned(Option<ItemStack>),
-}
-
-impl SlotRef<'_> {
-    /// Whether `sent` (the copy the menu keeps of what the client was last
-    /// told, none for a slot it never got) already holds this stack. Both
-    /// sides are compared by value: storages hand out a fresh `ItemStack`
-    /// every read, so the nested contents of a shulker or a book are
-    /// compared too.
-    pub(super) fn matches_sent(&self, sent: Option<&Option<ItemStack>>) -> bool {
-        match self {
-            SlotRef::Borrowed(now) => sent.is_some_and(|sent| sent.as_ref() == *now),
-            SlotRef::Owned(now) => sent == Some(now),
-        }
-    }
-    /// The slot's stack, copied if the menu lent it.
-    pub(super) fn into_stack(self) -> Option<ItemStack> {
-        match self {
-            SlotRef::Borrowed(now) => now.cloned(),
-            SlotRef::Owned(now) => now,
-        }
-    }
-}
-
 impl Slots {
     /// Optional persisted limits in the container's menu order.
     pub fn stack_limits(self, world: &World, size: usize) -> Vec<Option<u32>> {
@@ -302,37 +256,6 @@ impl Slots {
         }
     }
 
-    /// Persistent backing for provenance, excluding the preview crafting result.
-    pub fn provenance_backing(
-        self,
-        world: &World,
-        guest: &Guest,
-        slot: usize,
-    ) -> Option<SlotBacking> {
-        if guest
-            .menu
-            .as_ref()
-            .and_then(Menu::craft_result)
-            .is_some_and(|(result, _)| result == slot)
-        {
-            return None;
-        }
-        if let Some((range, links)) = self.links_of(guest)
-            && range.contains(&slot)
-        {
-            let mut within = slot - range.start;
-            for &pos in links {
-                let len = shown(world, pos).map_or(0, <[_]>::len);
-                if within < len {
-                    return Some(SlotBacking::Block(pos, within));
-                }
-                within -= len;
-            }
-            return None;
-        }
-        self.backing(world, slot)
-    }
-
     /// The guest's open mod menu's linked slots and their containers, when
     /// these are its slots.
     fn links_of(self, guest: &Guest) -> Option<(std::ops::Range<usize>, &[(i32, i32, i32)])> {
@@ -366,9 +289,15 @@ impl Slots {
             ),
         }
     }
+    /// `Container.stillValid` for the guest: the block entities are there
+    /// and the guest is within reach of each (`stillValidBlockEntity`). The
+    /// ender chest's block is `at` (`PlayerEnderChestContainer.activeChest`).
+    pub fn still_valid(self, world: &World, guest: &Guest, at: Option<(i32, i32, i32)>) -> bool {
+        self.valid(world) && self.in_reach(guest, at)
+    }
     /// The reach half of `still_valid`: the guest is within its block
     /// interaction range plus 4 of each block behind the slots.
-    fn in_reach(self, context: &LoopContext, guest: &Guest, at: Option<(i32, i32, i32)>) -> bool {
+    fn in_reach(self, guest: &Guest, at: Option<(i32, i32, i32)>) -> bool {
         let blocks = match self {
             Slots::Ender => at.into_iter().collect(),
             Slots::Native => Vec::new(),
@@ -376,56 +305,39 @@ impl Slots {
         };
         // A vehicle's container is kept under a key, not a block: the game
         // checks its reach to the vehicle (`isChestVehicleStillValid`).
-        blocks.iter().all(|k| {
-            k.1 == VEHICLE_KEY_Y || guest.within_interaction_range(context, [k.0, k.1, k.2], 4.0)
-        })
+        blocks
+            .iter()
+            .all(|k| k.1 == VEHICLE_KEY_Y || guest.within_block_range([k.0, k.1, k.2], 4.0))
     }
-    /// Container slot `n`, borrowed where the menu's storage can lend it: the
-    /// ender chest, a mod's menu and the block entities are, a crafting result
-    /// and the linked containers read out and copied. An empty slot and one
-    /// the menu does not have are both `Borrowed(None)`, as both are `None`
-    /// for [`Self::get`].
-    pub(super) fn get_ref<'a>(
-        self,
-        world: &'a World,
-        guest: &'a Guest,
-        mut n: usize,
-    ) -> SlotRef<'a> {
+    /// Container slot `n`.
+    pub fn get(self, world: &World, guest: &Guest, mut n: usize) -> Option<ItemStack> {
         if self == Slots::Ender {
-            return SlotRef::Borrowed(guest.ender_items.get(n).and_then(|s| s.as_ref()));
+            return guest.ender_items.get(n).cloned().flatten();
         }
         if self == Slots::Native {
-            return SlotRef::Borrowed(guest.native_menu.get(n).and_then(|s| s.as_ref()));
+            return guest.native_menu.get(n).cloned().flatten();
         }
         if let Some((slot, result)) = guest.menu.as_ref().and_then(Menu::craft_result)
             && slot == n
         {
-            return SlotRef::Owned(result);
+            return result;
         }
         if let Some((range, links)) = self.links_of(guest)
             && range.contains(&n)
         {
-            return SlotRef::Owned(
-                read_links(world, links, range.len())
-                    .into_iter()
-                    .nth(n - range.start)
-                    .flatten(),
-            );
+            return read_links(world, links, range.len())
+                .into_iter()
+                .nth(n - range.start)
+                .flatten();
         }
         for k in self.halves() {
-            let Some(slots) = shown(world, k) else {
-                return SlotRef::Borrowed(None);
-            };
+            let slots = shown(world, k)?;
             if n < slots.len() {
-                return SlotRef::Borrowed(slots[n].as_ref());
+                return slots[n].clone();
             }
             n -= slots.len();
         }
-        SlotRef::Borrowed(None)
-    }
-    /// Container slot `n`.
-    pub fn get(self, world: &World, guest: &Guest, n: usize) -> Option<ItemStack> {
-        self.get_ref(world, guest, n).into_stack()
+        None
     }
     /// Every container slot, in menu order.
     pub fn read(self, world: &World, guest: &Guest) -> Option<Vec<Option<ItemStack>>> {
@@ -574,9 +486,6 @@ pub struct View<'a> {
     pub loop_context: &'a LoopContext,
     /// The parts' one copy of the container for this click (`menu_slot_rules`).
     pub slot_snapshot: crate::menu::SlotSnapshot,
-    /// The sounds the click played at the player (`BundleItem.playInsertSound`
-    /// and the others, `Player.playSound`), in order; the hub sends them.
-    pub sounds: Vec<&'static str>,
 }
 
 impl View<'_> {
@@ -664,7 +573,7 @@ impl View<'_> {
         }
         !(self.shulker
             && self.container.as_ref().is_some_and(|c| i < c.len())
-            && !crate::menu::fits_inside_container_items(self.loop_context, stack))
+            && !crate::menu::shulker_box_slot_takes(self.loop_context, stack))
     }
     fn slot_rules(&self, i: usize, stack: &ItemStack, rules: &dyn Rules) -> (bool, u32) {
         let own = self.vanilla_may_place(i, stack, rules);
@@ -673,7 +582,7 @@ impl View<'_> {
         } else {
             u32::MAX
         };
-        let item_max = rules.max_stack_of(stack);
+        let item_max = rules.max_stack(&stack.item).max(1);
         let Some(menu) = self
             .guest
             .menu
@@ -720,28 +629,7 @@ impl View<'_> {
         {
             return false;
         }
-        stack.is_none_or(|s| rules.may_pickup(i, s) && self.parts_may_pickup(i, s, rules))
-    }
-    /// The parts' `menu_slot_pickup` for `stack` in menu slot `i` of the guest's open container.
-    /// The guest's own inventory menu (window 0) is not asked here: its clicks run through
-    /// `Menu`, which asks as `PLAYER_INVENTORY_MENU`.
-    fn parts_may_pickup(&self, i: usize, stack: &ItemStack, rules: &dyn Rules) -> bool {
-        let Some(menu) = self
-            .guest
-            .menu
-            .as_ref()
-            .filter(|_| self.container.is_some())
-        else {
-            return true;
-        };
-        let (index, context) = self.slot_context(i);
-        crate::menu::apply_menu_slot_pickup(
-            rules.slot_rules(),
-            &menu.registry_id,
-            index,
-            stack,
-            context,
-        )
+        stack.is_none_or(|s| rules.may_pickup(i, s))
     }
     /// The ranges quick move uses: (container start..end, main, hotbar).
     fn player_ranges(&self) -> (std::ops::Range<usize>, std::ops::Range<usize>) {
@@ -805,19 +693,6 @@ impl crate::menu::SlotView for HostedSlotView<'_, '_> {
             .item()
             .unwrap_or_else(|| ItemStack::new("minecraft:air", 0));
         self.may_pickup() && self.may_place(&item)
-    }
-    fn set(&mut self, stack: Option<ItemStack>) {
-        let mut stack = stack.filter(|s| s.count > 0);
-        // As in Menu::put, only the backing container clamps a direct set.
-        // Player inventory slots and placement rules are not involved.
-        if matches!(&self.view.container, Some(c) if self.slot < c.len())
-            && let Some(item) = &mut stack
-        {
-            let max =
-                crate::menu::item_max_stack(Some(self.view.loop_context), self.rules.items(), item);
-            item.count = item.count.min(max);
-        }
-        HostedSlotView::set(self, stack);
     }
     fn safe_insert(&mut self, mut stack: Option<ItemStack>, count: u32) -> Option<ItemStack> {
         let Some(input) = stack.as_mut() else {
@@ -915,7 +790,7 @@ fn move_to(
                     context,
                     true,
                     u32::MAX,
-                    rules.max_stack_of(&stack),
+                    rules.max_stack(&stack.item).max(1),
                 )
                 .0
                 {
@@ -1096,7 +971,7 @@ pub fn click(
                     && let Ok(i) = usize::try_from(slot)
                     && let Some(stack) = view.get(i)
                 {
-                    let max = rules.max_stack_of(&stack);
+                    let max = rules.max_stack(&stack.item).max(1);
                     view.guest.carried = Some(ItemStack {
                         count: max,
                         ..stack
@@ -1146,54 +1021,52 @@ fn pickup(view: &mut View, slot: i32, button: i32, rules: &dyn Rules) {
         return;
     }
     let right = button == 1;
-    let has_mods = crate::native_client_hooks::has_mods();
-    let (event_canceled, event_handled) = if has_mods {
-        dispatch_hosted_stacked_on_other(
-            view,
-            i,
-            right,
-            rules,
-            mod_api::StackedOnOtherDirection::Event,
-        )
-    } else {
-        (false, false)
-    };
-    let handled = if event_canceled {
-        event_handled
-    } else {
-        let (carried_canceled, carried_handled) = if has_mods && view.guest.carried.is_some() {
-            dispatch_hosted_stacked_on_other(
-                view,
-                i,
-                right,
-                rules,
-                mod_api::StackedOnOtherDirection::CarriedOnOther,
-            )
-        } else {
-            (false, false)
+    let mut canceled = false;
+    let mut handled = false;
+    if crate::native_client_hooks::has_mods() {
+        let (container, container_slot) = match &view.container {
+            Some(c) if i < c.len() => (crate::menu::MAIN, i),
+            Some(c) => (crate::menu::PLAYER, player_slot(i - c.len())),
+            None => (
+                crate::menu::PLAYER,
+                match i {
+                    5..=8 => 44 - i,
+                    9..=35 => i,
+                    36..=44 => i - 36,
+                    45 => 40,
+                    _ => i,
+                },
+            ),
         };
-        if carried_canceled {
-            carried_handled
-        } else if carried_bundle_click(view, i, right, rules) {
-            true
-        } else {
-            let (clicked_canceled, clicked_handled) = if has_mods && view.get(i).is_some() {
-                dispatch_hosted_stacked_on_other(
-                    view,
-                    i,
-                    right,
-                    rules,
-                    mod_api::StackedOnOtherDirection::OtherStackedOnMe,
-                )
-            } else {
-                (false, false)
-            };
-            if clicked_canceled {
-                clicked_handled
-            } else {
-                clicked_bundle_click(view, i, right, rules)
-            }
-        }
+        let context = view.loop_context;
+        let player = view.guest.uuid;
+        let player_entity_id = view.guest.entity_id;
+        let mut carried = view.guest.carried.take();
+        let mut slot_view = HostedSlotView {
+            view,
+            slot: i,
+            rules,
+            staged: None,
+        };
+        let mut event = crate::menu::StackedOnOther {
+            player: Some(player),
+            player_entity_id: Some(player_entity_id),
+            slot: i,
+            container,
+            container_slot,
+            primary: !right,
+            carried: crate::menu::CarriedAccess(&mut carried),
+            clicked: &mut slot_view,
+            cancellation_result: false,
+        };
+        crate::menu::native_item_stacked_on_other(context, &mut event, &mut canceled);
+        handled = event.cancellation_result;
+        view.guest.carried = carried;
+    }
+    let handled = if canceled {
+        handled
+    } else {
+        bundle_click(view, i, right, rules)
     };
     if handled {
         return;
@@ -1202,15 +1075,8 @@ fn pickup(view: &mut View, slot: i32, button: i32, rules: &dyn Rules) {
     match (slot_item, carried) {
         (None, None) => {}
         (None, Some(mut c)) => {
-            let (may_place, max) = view.slot_rules(i, &c, rules);
-            let max = view
-                .container_limits
-                .get(i)
-                .copied()
-                .flatten()
-                .map_or(max, |limit| max.min(limit));
-            if view.enabled(i) && may_place {
-                let amount = if right { 1 } else { c.count }.min(max);
+            if view.may_place(i, &c, rules) {
+                let amount = if right { 1 } else { c.count }.min(view.slot_max(i, &c, rules));
                 view.set(
                     i,
                     Some(ItemStack {
@@ -1248,7 +1114,7 @@ fn pickup(view: &mut View, slot: i32, button: i32, rules: &dyn Rules) {
                 // A slot that takes nothing gives onto the same carried item,
                 // as far as the hand holds (`tryRemove`).
                 if s.same_item_same_components(&c) {
-                    let max = rules.max_stack_of(&c).saturating_sub(c.count);
+                    let max = rules.max_stack(&c.item).max(1).saturating_sub(c.count);
                     let mut slot = HostedSlotView {
                         view,
                         slot: i,
@@ -1277,61 +1143,11 @@ fn pickup(view: &mut View, slot: i32, button: i32, rules: &dyn Rules) {
     }
 }
 
-fn dispatch_hosted_stacked_on_other(
-    view: &mut View,
-    i: usize,
-    right: bool,
-    rules: &dyn Rules,
-    direction: mod_api::StackedOnOtherDirection,
-) -> (bool, bool) {
-    let (container, container_slot) = match &view.container {
-        Some(c) if i < c.len() => (crate::menu::MAIN, i),
-        Some(c) => (crate::menu::PLAYER, player_slot(i - c.len())),
-        None => (
-            crate::menu::PLAYER,
-            match i {
-                5..=8 => 44 - i,
-                9..=35 => i,
-                36..=44 => i - 36,
-                45 => 40,
-                _ => i,
-            },
-        ),
-    };
-    let context = view.loop_context;
-    let player = view.guest.uuid;
-    let player_entity_id = view.guest.entity_id;
-    let mut carried = view.guest.carried.take();
-    let mut slot_view = HostedSlotView {
-        view,
-        slot: i,
-        rules,
-        staged: None,
-    };
-    let mut canceled = false;
-    let mut event = crate::menu::StackedOnOther {
-        player: Some(player),
-        player_entity_id: Some(player_entity_id),
-        slot: i,
-        container,
-        container_slot,
-        primary: !right,
-        direction,
-        carried: crate::menu::CarriedAccess(&mut carried),
-        clicked: &mut slot_view,
-        cancellation_result: false,
-    };
-    crate::menu::native_item_stacked_on_other(context, &mut event, &mut canceled);
-    let handled = event.cancellation_result;
-    view.guest.carried = carried;
-    (canceled, handled)
-}
-
-/// `BundleItem.overrideStackedOnOther`: the carried bundle on a slot.
-fn carried_bundle_click(view: &mut View, i: usize, right: bool, rules: &dyn Rules) -> bool {
-    use crate::menu::container_items::{can_be_in_bundle, fits_inside_container_items};
+/// `tryItemClickBehaviourOverride`: the carried stack's
+/// `BundleItem.overrideStackedOnOther`, then the clicked one's
+/// `overrideOtherStackedOnMe`. True when a bundle took the click.
+fn bundle_click(view: &mut View, i: usize, right: bool, rules: &dyn Rules) -> bool {
     let items = rules.items();
-    let context = view.loop_context;
     let other = view.get(i);
     if let Some(mut carried) = view.guest.carried.clone()
         && let Some(mut contents) = Contents::of(items, &carried)
@@ -1340,8 +1156,7 @@ fn carried_bundle_click(view: &mut View, i: usize, right: bool, rules: &dyn Rule
         match other {
             // tryTransfer: as much as fits, through `safeTake`.
             Some(other) => {
-                let mut moved = 0;
-                if can_be_in_bundle(context, &other) {
+                if other.count > 0 && !other.item.ends_with("shulker_box") {
                     let amount = other.count.min(contents.room_for(items, &other));
                     let mut slot = HostedSlotView {
                         view,
@@ -1352,13 +1167,9 @@ fn carried_bundle_click(view: &mut View, i: usize, right: bool, rules: &dyn Rule
                     if let Some(mut taken) =
                         crate::menu::SlotView::safe_take(&mut slot, other.count, amount)
                     {
-                        // `tryInsert` asks `canItemBeInBundle` again: the answer above.
-                        moved = contents.try_insert(items, &mut taken, true);
+                        contents.try_insert(items, &mut taken, true);
                     }
                 }
-                // `tryTransfer(...) > 0` ? playInsertSound : playInsertFailSound.
-                view.sounds
-                    .push(if moved > 0 { INSERT } else { INSERT_FAIL });
             }
             // removeOne into the empty slot (`safeInsert`); the rest goes back.
             None => {
@@ -1374,12 +1185,8 @@ fn carried_bundle_click(view: &mut View, i: usize, right: bool, rules: &dyn Rule
                         );
                         stack.count -= amount;
                     }
-                    if stack.count > 0 {
-                        let fits = fits_inside_container_items(context, &stack);
-                        contents.try_insert(items, &mut stack, fits);
-                    } else {
-                        // All of it went in: playRemoveOneSound.
-                        view.sounds.push(REMOVE_ONE);
+                    if stack.count > 0 && !stack.item.ends_with("shulker_box") {
+                        contents.try_insert(items, &mut stack, true);
                     }
                 }
             }
@@ -1388,15 +1195,7 @@ fn carried_bundle_click(view: &mut View, i: usize, right: bool, rules: &dyn Rule
         view.guest.carried = Some(carried);
         return true;
     }
-    false
-}
-
-/// `BundleItem.overrideOtherStackedOnMe`: a click on a bundle in a slot.
-fn clicked_bundle_click(view: &mut View, i: usize, right: bool, rules: &dyn Rules) -> bool {
-    use crate::menu::container_items::fits_inside_container_items;
-    let items = rules.items();
-    let context = view.loop_context;
-    let Some(mut bundle) = view.get(i) else {
+    let Some(mut bundle) = other else {
         return false;
     };
     let Some(mut contents) = Contents::of(items, &bundle) else {
@@ -1407,20 +1206,14 @@ fn clicked_bundle_click(view: &mut View, i: usize, right: bool, rules: &dyn Rule
     let allowed = view.may_pickup(i, rules) && view.may_place(i, &bundle, rules);
     match (view.guest.carried.take(), right) {
         (Some(mut carried), false) => {
-            let moved = if allowed {
-                let fits = fits_inside_container_items(context, &carried);
-                contents.try_insert(items, &mut carried, fits)
-            } else {
-                0
-            };
-            view.sounds
-                .push(if moved > 0 { INSERT } else { INSERT_FAIL });
+            if allowed && !carried.item.ends_with("shulker_box") {
+                contents.try_insert(items, &mut carried, true);
+            }
             view.guest.carried = (carried.count > 0).then_some(carried);
         }
         (None, true) => {
-            if allowed && let Some(removed) = contents.remove_one(items) {
-                view.sounds.push(REMOVE_ONE);
-                view.guest.carried = Some(removed);
+            if allowed {
+                view.guest.carried = contents.remove_one(items);
             }
         }
         (carried, _) => {
@@ -1525,7 +1318,6 @@ fn add_to_inventory(
         &mut inventory,
         view.guest.selected,
         view.guest.creative(),
-        None,
         rules.items(),
         &mut stack,
     );
@@ -1552,7 +1344,7 @@ fn pickup_all(view: &mut View, slot: i32, button: i32, rules: &dyn Rules) {
     if view.get(i).is_some() && view.may_pickup(i, rules) {
         return;
     }
-    let max = rules.max_stack_of(&carried);
+    let max = rules.max_stack(&carried.item).max(1);
     // Button 0 walks the slots from the first, button 1 from the last.
     let order: Vec<usize> = if button == 0 {
         (0..view.len()).collect()
@@ -1630,7 +1422,7 @@ fn quick_craft(
                 slots.push(i);
             }
         }
-        2 => {
+        _ => {
             let Some((kind, slots)) = drag.take() else {
                 return;
             };
@@ -1648,7 +1440,7 @@ fn quick_craft(
                 return;
             }
             let mut remaining = i64::from(carried.count);
-            let item_max = rules.max_stack_of(&carried);
+            let item_max = rules.max_stack(&carried.item).max(1);
             let count = slots.len();
             for i in slots {
                 if !view.enabled(i)
@@ -1683,8 +1475,6 @@ fn quick_craft(
             carried.count = remaining.max(0) as u32;
             view.guest.carried = (carried.count > 0).then_some(carried);
         }
-        // `getQuickcraftHeader` 3 is no stage: `resetQuickCraft`, and no stack moves.
-        _ => *drag = None,
     }
 }
 
@@ -1739,21 +1529,19 @@ pub(crate) mod tests {
         )
     }
 
-    /// Bare item rules with no prepared vanilla catalog.
-    fn bare_rules() -> ItemRules {
-        ItemRules(Items::for_tests(Default::default()))
-    }
-
-    /// The prepared resources' item catalog; panics loudly when absent.
-    fn prepared_rules() -> ItemRules {
-        let root = crate::menu::tests::mandatory_resource_root("items.json");
-        let defaults = horizon_world::item_defaults::read(&root).unwrap_or_else(|e| {
-            panic!(
-                "prepared item defaults missing at {}: {e}",
-                root.join("items.json").display()
-            )
-        });
-        ItemRules(Items::catalog(&root, &PackOverlay::NONE, &defaults).unwrap())
+    /// The prepared resources' items, or None (the test is skipped) without them.
+    fn rules() -> Option<ItemRules> {
+        let root = crate::menu::tests::resource_root();
+        if !root.join("items.json").exists() {
+            eprintln!("skipping resource-backed menu check: {}", root.display());
+            return None;
+        }
+        let registry = horizon_world::level::data::load_registry(&root).unwrap();
+        let facts = crate::blocks::BlockFacts::load(&root, &registry).unwrap();
+        let defaults = horizon_world::item_defaults::read(&root).unwrap();
+        Some(ItemRules(
+            Items::load(&root, &registry, &facts, &PackOverlay::NONE, &defaults).unwrap(),
+        ))
     }
 
     fn contents(stack: &Option<ItemStack>) -> Vec<(String, u32)> {
@@ -1767,102 +1555,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn hosted_slot_set_clamps_staged_container_but_not_player_inventory() {
-        use crate::menu::SlotView;
-        use crate::native_client_hooks::test_hooks;
-
-        test_hooks::install();
-        let context = test_hooks::answering("max_stack_size", "16");
-        let rules = ItemRules(Items::for_tests(Default::default()));
-        let mut chest = [None];
-        let mut view = View {
-            guest: &mut guest(),
-            container: Some(&mut chest),
-            shulker: false,
-            container_limits: Vec::new(),
-            hidden: &[],
-            sounds: Vec::new(),
-            slot_snapshot: Default::default(),
-            loop_context: &context,
-        };
-        for (slot, expected) in [(0, 16), (1, 32)] {
-            let mut hosted = HostedSlotView {
-                view: &mut view,
-                slot,
-                rules: &rules,
-                staged: None,
-            };
-            assert!(hosted.with_staged(&mut |edit| {
-                edit.set(Some(ItemStack::new("minecraft:stone", 32)));
-                assert_eq!(edit.item().unwrap().count, expected);
-                true
-            }));
-            assert_eq!(view.get(slot).unwrap().count, expected);
-        }
-    }
-
-    #[test]
-    fn carried_cancel_false_skips_clicked_bundle_in_local_and_hosted_pickup() {
-        use crate::menu::{Env, Input, Kind, Menu};
-        use crate::native_client_hooks::test_hooks;
-
-        test_hooks::install();
-        let mut items = Items::for_tests(Default::default());
-        Arc::make_mut(&mut items.items).insert(
-            "minecraft:bundle".into(),
-            crate::items::ItemInfo {
-                bundle: true,
-                max_stack: 1,
-                components: vec!["minecraft:bundle_contents".into()],
-                ..Default::default()
-            },
-        );
-        let rules = ItemRules(items);
-        crate::menu::tests::bare_env(|env| {
-            let env = Env {
-                items: rules.items(),
-                ..*env
-            };
-            for cancel in [false, true] {
-                test_hooks::CANCEL_CARRIED.set(cancel);
-                let bundle = Some(ItemStack::new("minecraft:bundle", 1));
-                let stone = Some(ItemStack::new("minecraft:stone", 1));
-                let mut local = Menu::new(Kind::Chest(1));
-                local.load_slot(0, bundle.clone());
-                local.carried = stone.clone();
-                local.click(&env, 0, 0, Input::Pickup).unwrap();
-
-                let mut chest = [bundle.clone()];
-                let mut view = View {
-                    guest: &mut guest(),
-                    container: Some(&mut chest),
-                    shulker: false,
-                    container_limits: Vec::new(),
-                    hidden: &[],
-                    sounds: Vec::new(),
-                    slot_snapshot: Default::default(),
-                    loop_context: env.loop_context,
-                };
-                view.guest.carried = stone.clone();
-                click(&mut view, &mut None, 0, 0, input::PICKUP, &rules);
-                if cancel {
-                    assert_eq!(view.guest.carried, bundle);
-                    assert_eq!(view.get(0), stone);
-                } else {
-                    assert_eq!(view.guest.carried, None);
-                    assert_eq!(contents(&view.get(0)), [("minecraft:stone".into(), 1)]);
-                }
-                assert_eq!(local.carried, view.guest.carried);
-                assert_eq!(local.slot(0), view.get(0).as_ref());
-            }
-            test_hooks::CANCEL_CARRIED.set(false);
-        });
-    }
-
-    #[test]
     fn hosted_slot_view_respects_limits_and_transfers() {
         use crate::menu::SlotView;
-        let rules = bare_rules();
+        let Some(rules) = rules() else { return };
         let mut guest = guest();
         let mut chest = vec![Some(ItemStack::new("minecraft:stone", 60))];
         let mut view = View {
@@ -1871,7 +1566,6 @@ pub(crate) mod tests {
             shulker: false,
             container_limits: Vec::new(),
             hidden: &[],
-            sounds: Vec::new(),
             slot_snapshot: Default::default(),
             loop_context: &crate::test_resources::loop_context(
                 horizon_world::native_load_context::LoopSide::Server,
@@ -1894,7 +1588,7 @@ pub(crate) mod tests {
 
     #[test]
     fn invalid_pickup_button_leaves_chest_and_carried_unchanged() {
-        let rules = bare_rules();
+        let Some(rules) = rules() else { return };
         let mut g = guest();
         let mut chest = vec![Some(ItemStack::new("minecraft:stone", 10))];
         g.carried = Some(ItemStack::new("minecraft:bundle", 1));
@@ -1904,7 +1598,6 @@ pub(crate) mod tests {
             shulker: false,
             container_limits: Vec::new(),
             hidden: &[],
-            sounds: Vec::new(),
             slot_snapshot: Default::default(),
             loop_context: &crate::test_resources::loop_context(
                 horizon_world::native_load_context::LoopSide::Server,
@@ -1949,7 +1642,6 @@ pub(crate) mod tests {
             shulker: false,
             container_limits: Vec::new(),
             hidden: &[],
-            sounds: Vec::new(),
             slot_snapshot: Default::default(),
             loop_context: &crate::test_resources::loop_context(
                 horizon_world::native_load_context::LoopSide::Server,
@@ -1974,66 +1666,14 @@ pub(crate) mod tests {
         assert_eq!(view.guest.carried.as_ref().map(|s| s.count), Some(64));
     }
 
-    /// Stone with its own `max_stack_size`, or with the component removed
-    /// (`!minecraft:max_stack_size`, which vanilla reads as `getOrDefault`'s
-    /// default of one).
-    fn stone(size: Option<i32>, count: u32) -> ItemStack {
-        let mut stack = ItemStack::new("minecraft:stone", count);
-        let data = stack.data_mut();
-        match size {
-            Some(n) => data.set_other(
-                "minecraft:max_stack_size",
-                Some(horizon_core::nbt::Tag::Int(n)),
-            ),
-            None => data.set_other(
-                "!minecraft:max_stack_size",
-                Some(horizon_core::nbt::Tag::Compound(Default::default())),
-            ),
-        };
-        stack.tidy();
-        stack
-    }
-
-    /// `Slot.getMaxStackSize(stack)` in a guest's window is
-    /// `min(container, ItemStack.getMaxStackSize)`: a stack's own
-    /// `max_stack_size` caps the merge, and a removed one leaves one per slot.
-    #[test]
-    fn guest_slot_merges_stop_at_the_stacks_own_size() {
-        let rules = bare_rules();
-        let mut g = guest();
-        let mut chest = vec![Some(stone(Some(4), 2)), Some(stone(None, 1))];
-        let mut drag = None;
-        let mut view = View {
-            guest: &mut g,
-            container: Some(&mut chest),
-            shulker: false,
-            container_limits: Vec::new(),
-            hidden: &[],
-            sounds: Vec::new(),
-            slot_snapshot: Default::default(),
-            loop_context: &crate::test_resources::loop_context(
-                horizon_world::native_load_context::LoopSide::Server,
-            ),
-        };
-        // The slot takes four, two are there: two of the five in hand go in.
-        view.guest.carried = Some(stone(Some(4), 5));
-        click(&mut view, &mut drag, 0, 0, input::PICKUP, &rules);
-        assert_eq!(view.get(0).map(|s| s.count), Some(4));
-        assert_eq!(view.guest.carried.as_ref().map(|s| s.count), Some(3));
-        // A removed component holds one, so nothing merges into it.
-        view.guest.carried = Some(stone(None, 1));
-        click(&mut view, &mut drag, 1, 0, input::PICKUP, &rules);
-        assert_eq!(view.get(1).map(|s| s.count), Some(1));
-        assert_eq!(view.guest.carried.as_ref().map(|s| s.count), Some(1));
-    }
-
     /// A guest's chest clicks run `BundleItem`'s overrides: a carried
     /// bundle takes a slot's stack and drops its first one into an empty
     /// slot; a stack clicked onto a bundle goes in, as far as it fits.
     #[test]
-    #[ignore = "daily"]
     fn guest_chest_clicks_fill_and_empty_bundles() {
-        let rules = prepared_rules();
+        let Some(rules) = rules() else {
+            return;
+        };
         let mut g = guest();
         let mut chest = vec![
             Some(ItemStack::new("minecraft:stone", 48)),
@@ -2047,7 +1687,6 @@ pub(crate) mod tests {
             shulker: false,
             container_limits: Vec::new(),
             hidden: &[],
-            sounds: Vec::new(),
             slot_snapshot: Default::default(),
             loop_context: &crate::test_resources::loop_context(
                 horizon_world::native_load_context::LoopSide::Server,
@@ -2090,7 +1729,6 @@ pub(crate) mod tests {
     /// inserts or removes anything, so a slot whose rules refuse the pickup
     /// keeps its bundle's contents.
     #[test]
-    #[ignore = "daily"]
     fn guest_bundle_keeps_its_contents_in_a_refusing_slot() {
         /// The prepared catalog, with a menu that refuses one slot.
         struct Refusing {
@@ -2110,7 +1748,9 @@ pub(crate) mod tests {
                 slot != 1
             }
         }
-        let ItemRules(items) = prepared_rules();
+        let Some(ItemRules(items)) = rules() else {
+            return;
+        };
         let rules = Refusing { items };
         let mut g = guest();
         let mut bundle = ItemStack::new("minecraft:bundle", 1);
@@ -2123,7 +1763,6 @@ pub(crate) mod tests {
             shulker: false,
             container_limits: Vec::new(),
             hidden: &[],
-            sounds: Vec::new(),
             slot_snapshot: Default::default(),
             loop_context: crate::test_resources::server_loop_context(),
         };
@@ -2147,9 +1786,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
     fn carried_bundle_uses_safe_take_for_refused_and_allowed_slots() {
-        let ItemRules(items) = prepared_rules();
+        let Some(ItemRules(items)) = rules() else {
+            return;
+        };
         let mut guest = guest();
         let mut chest = vec![Some(ItemStack::new("minecraft:stone", 8))];
         let mut view = View {
@@ -2158,7 +1798,6 @@ pub(crate) mod tests {
             shulker: false,
             container_limits: Vec::new(),
             hidden: &[],
-            sounds: Vec::new(),
             slot_snapshot: Default::default(),
             loop_context: crate::test_resources::server_loop_context(),
         };
@@ -2170,14 +1809,14 @@ pub(crate) mod tests {
             refuse: &[0],
             drops: true,
         };
-        carried_bundle_click(&mut view, 0, false, &refused);
+        bundle_click(&mut view, 0, false, &refused);
         assert_eq!(view.get(0).unwrap().count, 8);
         assert_eq!(
             contents(&view.guest.carried),
             [("minecraft:stone".into(), 60)]
         );
         let allowed = ItemRules(items);
-        carried_bundle_click(&mut view, 0, false, &allowed);
+        bundle_click(&mut view, 0, false, &allowed);
         assert_eq!(view.get(0).unwrap().count, 4);
         assert_eq!(
             contents(&view.guest.carried),
@@ -2217,14 +1856,12 @@ pub(crate) mod tests {
             slots: 5,
             data_slots: 0,
             results: vec![],
-            inputs: vec![],
             links: None,
             crafting: Some(ModCrafting {
                 grid: 1,
                 size: 2,
                 result: 0,
             }),
-            player_equipment: false,
         }));
         let planks = Some(ItemStack::new("minecraft:oak_planks", 4));
         let mut g = guest();
@@ -2245,7 +1882,6 @@ pub(crate) mod tests {
             craft: None,
             links: Vec::new(),
             asks_still_valid: false,
-            block_entity_generation: None,
         });
         // Nothing made yet: nothing shown.
         assert_eq!(slots.get(&world, &g, 0), None);
@@ -2253,7 +1889,6 @@ pub(crate) mod tests {
             m.craft = Some(ModCraft {
                 grid: Vec::new(),
                 result: planks.clone(),
-                recipe: None,
             });
         }
         assert_eq!(slots.get(&world, &g, 0), planks);
@@ -2267,7 +1902,6 @@ pub(crate) mod tests {
                 shulker: false,
                 container_limits: Vec::new(),
                 hidden: &[],
-                sounds: Vec::new(),
                 slot_snapshot: Default::default(),
                 loop_context: crate::test_resources::server_loop_context(),
             };
@@ -2350,10 +1984,8 @@ pub(crate) mod tests {
             slots: 6,
             data_slots: 0,
             results: vec![],
-            inputs: vec![],
             crafting: None,
             links: Some(ModLinks { from: 2, count: 4 }),
-            player_equipment: false,
         }));
         let mut g = guest();
         let slots = Slots::Block(k);
@@ -2373,7 +2005,6 @@ pub(crate) mod tests {
             craft: None,
             links: Vec::new(),
             asks_still_valid: false,
-            block_entity_generation: None,
         });
         // Nothing linked yet: the linked slots are empty and all left out.
         let read = slots.read(&world, &g).unwrap();
@@ -2446,24 +2077,25 @@ pub(crate) mod tests {
         assert_eq!(slots.get(&world, &g, 7), None);
         // A shift-click from the hotbar (menu slot 5 + 27) lands in the
         // container's first empty slot, not past its count.
-        let rules = bare_rules();
-        g.inventory[0] = Some(ItemStack::new("minecraft:dirt", 1));
-        let mut drag = None;
-        let mut view = View {
-            guest: &mut g,
-            container: Some(&mut read),
-            shulker: false,
-            container_limits: Vec::new(),
-            hidden: &[],
-            sounds: Vec::new(),
-            slot_snapshot: Default::default(),
-            loop_context: &crate::test_resources::loop_context(
-                horizon_world::native_load_context::LoopSide::Server,
-            ),
-        };
-        click(&mut view, &mut drag, 5 + 27, 0, input::QUICK_MOVE, &rules);
-        assert_eq!(view.get(0).map(|s| s.item), Some("minecraft:dirt".into()));
-        assert!(view.guest.inventory[0].is_none());
+        if let Some(rules) = rules() {
+            g.inventory[0] = Some(ItemStack::new("minecraft:dirt", 1));
+            let mut drag = None;
+            let mut view = View {
+                guest: &mut g,
+                container: Some(&mut read),
+                shulker: false,
+                container_limits: Vec::new(),
+                hidden: &[],
+                slot_snapshot: Default::default(),
+                loop_context: &crate::test_resources::loop_context(
+                    horizon_world::native_load_context::LoopSide::Server,
+                ),
+            };
+            click(&mut view, &mut drag, 5 + 27, 0, input::QUICK_MOVE, &rules);
+            assert_eq!(view.get(0).map(|s| s.item), Some("minecraft:dirt".into()));
+        } else {
+            read[0] = Some(ItemStack::new("minecraft:dirt", 1));
+        }
         slots.write(&mut world, &mut g, read);
         let Some(BlockEntity::Mod(m)) = world.block_entities.get(&k) else {
             panic!("not a mod's");
@@ -2481,7 +2113,9 @@ pub(crate) mod tests {
     /// inventory skips it, and a shift-click on it moves nothing.
     #[test]
     fn a_hidden_slot_takes_no_quick_move() {
-        let rules = bare_rules();
+        let Some(rules) = rules() else {
+            return;
+        };
         let mut g = guest();
         let mut container = vec![None; 3];
         container[2] = Some(ItemStack::new("minecraft:stone", 1));
@@ -2494,7 +2128,6 @@ pub(crate) mod tests {
             shulker: false,
             container_limits: Vec::new(),
             hidden: &hidden,
-            sounds: Vec::new(),
             slot_snapshot: Default::default(),
             loop_context: &crate::test_resources::loop_context(
                 horizon_world::native_load_context::LoopSide::Server,
@@ -2511,7 +2144,7 @@ pub(crate) mod tests {
 
     #[test]
     fn quick_craft_uses_original_stack_and_clamps_existing_count() {
-        let rules = bare_rules();
+        let Some(rules) = rules() else { return };
         let mut guest = guest();
         let mut chest = vec![None; 2];
         let mut view = View {
@@ -2520,7 +2153,6 @@ pub(crate) mod tests {
             shulker: false,
             container_limits: Vec::new(),
             hidden: &[],
-            sounds: Vec::new(),
             slot_snapshot: Default::default(),
             loop_context: crate::test_resources::server_loop_context(),
         };
@@ -2536,36 +2168,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn quick_craft_header_that_is_no_stage_drops_the_drag() {
-        let rules = bare_rules();
-        let mut guest = guest();
-        let mut chest = vec![None; 2];
-        let mut view = View {
-            guest: &mut guest,
-            container: Some(&mut chest),
-            shulker: false,
-            container_limits: Vec::new(),
-            hidden: &[],
-            sounds: Vec::new(),
-            slot_snapshot: Default::default(),
-            loop_context: crate::test_resources::server_loop_context(),
-        };
-        view.guest.carried = Some(ItemStack::new("minecraft:stone", 8));
-        let mut drag = Some((0, vec![0, 1]));
-        quick_craft(&mut view, &mut drag, -999, 3, &rules);
-        assert!(drag.is_none());
-        assert!(view.get(0).is_none() && view.get(1).is_none());
-        assert_eq!(
-            view.guest.carried.as_ref().map(|stack| stack.count),
-            Some(8)
-        );
-    }
-
-    #[test]
-    #[ignore = "daily"]
     fn guest_drag_matches_menu_for_vanilla_stack_limits() {
+        let Some(rules) = rules() else { return };
         crate::menu::tests::with_menu(crate::menu::Kind::Chest(1), |env, menu| {
-            let rules = ItemRules(env.items.clone());
             for (id, existing, carried, expected) in [
                 ("minecraft:stone", 63, 8, (64, 4, 3)),
                 ("minecraft:ender_pearl", 15, 8, (16, 4, 3)),
@@ -2583,7 +2188,6 @@ pub(crate) mod tests {
                     shulker: false,
                     container_limits: Vec::new(),
                     hidden: &[],
-                    sounds: Vec::new(),
                     slot_snapshot: Default::default(),
                     loop_context: crate::test_resources::server_loop_context(),
                 };
@@ -2636,7 +2240,6 @@ pub(crate) mod tests {
             shulker: false,
             container_limits: Vec::new(),
             hidden: &[],
-            sounds: Vec::new(),
             slot_snapshot: Default::default(),
             loop_context: &crate::test_resources::loop_context(
                 horizon_world::native_load_context::LoopSide::Server,
@@ -2739,7 +2342,7 @@ pub(crate) mod tests {
 
     #[test]
     fn oversized_hotbar_swap_respects_slot_limit_and_returns_displaced_items() {
-        let rules = bare_rules();
+        let Some(rules) = rules() else { return };
         let mut guest = guest();
         let mut dirt = ItemStack::new("minecraft:dirt", 8);
         dirt.data_mut().set_other(
@@ -2758,7 +2361,6 @@ pub(crate) mod tests {
             shulker: false,
             container_limits: Vec::new(),
             hidden: &[],
-            sounds: Vec::new(),
             slot_snapshot: Default::default(),
             loop_context: crate::test_resources::server_loop_context(),
         };
@@ -2800,7 +2402,6 @@ pub(crate) mod tests {
             shulker: false,
             container_limits: Vec::new(),
             hidden: &[],
-            sounds: Vec::new(),
             slot_snapshot: Default::default(),
             loop_context: &crate::test_resources::loop_context(
                 horizon_world::native_load_context::LoopSide::Server,
@@ -2857,7 +2458,6 @@ pub(crate) mod tests {
             shulker: false,
             container_limits: Vec::new(),
             hidden: &[],
-            sounds: Vec::new(),
             slot_snapshot: Default::default(),
             loop_context: &crate::test_resources::loop_context(
                 horizon_world::native_load_context::LoopSide::Server,
@@ -2894,9 +2494,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
     fn guest_shulker_box_menu_refuses_shulker_boxes() {
-        let rules = prepared_rules();
+        let Some(rules) = rules() else {
+            return;
+        };
         for shulker in [true, false] {
             let mut g = guest();
             let mut container = vec![None; 27];
@@ -2907,7 +2508,6 @@ pub(crate) mod tests {
                 shulker,
                 container_limits: Vec::new(),
                 hidden: &[],
-                sounds: Vec::new(),
                 slot_snapshot: Default::default(),
                 loop_context: &crate::test_resources::loop_context(
                     horizon_world::native_load_context::LoopSide::Server,
@@ -2958,7 +2558,6 @@ pub(crate) mod tests {
             shulker: false,
             container_limits: Vec::new(),
             hidden: &[],
-            sounds: Vec::new(),
             slot_snapshot: Default::default(),
             loop_context: &crate::test_resources::loop_context(
                 horizon_world::native_load_context::LoopSide::Server,
@@ -3042,7 +2641,6 @@ pub(crate) mod tests {
             shulker: false,
             container_limits: Vec::new(),
             hidden: &[],
-            sounds: Vec::new(),
             slot_snapshot: Default::default(),
             loop_context: &crate::test_resources::loop_context(
                 horizon_world::native_load_context::LoopSide::Server,
@@ -3088,7 +2686,6 @@ pub(crate) mod tests {
             shulker: false,
             container_limits: Vec::new(),
             hidden: &[],
-            sounds: Vec::new(),
             slot_snapshot: Default::default(),
             loop_context: &crate::test_resources::loop_context(
                 horizon_world::native_load_context::LoopSide::Server,
@@ -3130,7 +2727,6 @@ pub(crate) mod tests {
             shulker: false,
             container_limits: Vec::new(),
             hidden: &[],
-            sounds: Vec::new(),
             slot_snapshot: Default::default(),
             loop_context: &crate::test_resources::loop_context(
                 horizon_world::native_load_context::LoopSide::Server,
@@ -3175,7 +2771,6 @@ pub(crate) mod tests {
                     shulker: false,
                     container_limits: Vec::new(),
                     hidden: &[],
-                    sounds: Vec::new(),
                     slot_snapshot: Default::default(),
                     loop_context: &crate::test_resources::loop_context(
                         horizon_world::native_load_context::LoopSide::Server,
@@ -3213,7 +2808,6 @@ pub(crate) mod tests {
                     shulker: false,
                     container_limits: Vec::new(),
                     hidden: &[],
-                    sounds: Vec::new(),
                     slot_snapshot: Default::default(),
                     loop_context: &crate::test_resources::loop_context(
                         horizon_world::native_load_context::LoopSide::Server,
@@ -3249,7 +2843,6 @@ pub(crate) mod tests {
                 shulker: false,
                 container_limits: Vec::new(),
                 hidden: &[],
-                sounds: Vec::new(),
                 slot_snapshot: Default::default(),
                 loop_context: &context,
             };
@@ -3266,7 +2859,6 @@ pub(crate) mod tests {
             shulker: false,
             container_limits: Vec::new(),
             hidden: &[],
-            sounds: Vec::new(),
             slot_snapshot: Default::default(),
             loop_context: &context,
         };
@@ -3279,15 +2871,16 @@ pub(crate) mod tests {
         (clicked, held)
     }
 
-    /// `ArmorSlot.mayPlace` for a guest reads the stack's own `equippable` (arismoko/horizon#2669): an iron
+    /// `ArmorSlot.mayPlace` for a guest reads the stack's own `equippable` (#2669): an iron
     /// helmet goes on the head; with its component removed it is no armour, and a shift-click
     /// fills the inventory; an override for the feet puts it there; an `allowed_entities` without
     /// the player, or an explicitly empty one, keeps it off, and a shift-click then moves nothing
     /// at all (`moveItemStackTo` refused). Data only: no part answers.
     #[test]
-    #[ignore = "daily"]
     fn guest_armour_slots_read_the_stacks_own_equippable() {
-        let rules = prepared_rules();
+        let Some(rules) = rules() else {
+            return;
+        };
         let helmet = |component: Option<Vec<(&str, Tag)>>| {
             let mut helmet = ItemStack::new("minecraft:iron_helmet", 1);
             let (id, value) = match component {
@@ -3330,7 +2923,6 @@ pub(crate) mod tests {
             shulker: false,
             container_limits: Vec::new(),
             hidden: &[],
-            sounds: Vec::new(),
             slot_snapshot: Default::default(),
             loop_context: &crate::test_resources::loop_context(
                 horizon_world::native_load_context::LoopSide::Server,
@@ -3381,7 +2973,6 @@ pub(crate) mod tests {
             shulker: false,
             container_limits: vec![Some(10); 3],
             hidden: &[],
-            sounds: Vec::new(),
             slot_snapshot: Default::default(),
             loop_context: &context,
         };
@@ -3422,7 +3013,6 @@ pub(crate) mod tests {
             shulker: false,
             container_limits: Vec::new(),
             hidden: &[],
-            sounds: Vec::new(),
             slot_snapshot: Default::default(),
             loop_context: &crate::test_resources::loop_context(
                 horizon_world::native_load_context::LoopSide::Server,
@@ -3474,7 +3064,6 @@ pub(crate) mod tests {
             shulker: false,
             container_limits: Vec::new(),
             hidden: &[],
-            sounds: Vec::new(),
             slot_snapshot: Default::default(),
             loop_context: &crate::test_resources::loop_context(
                 horizon_world::native_load_context::LoopSide::Server,

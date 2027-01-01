@@ -396,18 +396,14 @@ fn publish(game: &mut crate::game::Game<'_>) {
         horizon_world::native_worldgen_hooks::NativeWorldgenHooks {
             alter_ground: crate::game::api_values::alter_ground,
             on_tree_grow: crate::game::native_tree_grow::on_tree_grow,
-            mirror: crate::game::native_mirror::mirror,
             rotate: super::rotate,
-            can_survive: crate::game::native_survival::can_survive_v2,
-            may_place_on: crate::game::native_survival::may_place_on_v2,
-            can_sustain_plant: crate::game::native_survival::can_sustain_plant_v2,
             feature: native_worldgen_parts::feature,
         },
     );
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn position_sensitive_part_connects_at_built_height_in_both_assemblers() {
     let _publishing = native_worldgen_parts::PUBLISHING
         .lock()
@@ -570,7 +566,7 @@ fn saved(pieces: &[PoolPiece]) -> Vec<u8> {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn no_part_fixed_seed_layout_bytes_and_draws_stay_unchanged() {
     let _publishing = native_worldgen_parts::PUBLISHING
         .lock()
@@ -679,7 +675,7 @@ fn no_part_fixed_seed_layout_bytes_and_draws_stay_unchanged() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn placed_palette_keeps_connector_identity_and_named_start_requirement() {
     let _publishing = native_worldgen_parts::PUBLISHING
         .lock()

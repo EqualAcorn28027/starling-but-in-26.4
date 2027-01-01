@@ -3,7 +3,7 @@ RegionFileVersion.register	skip:data		static version table; Horizon's codecs are
 RegionFileVersion.wrap	port	crates/horizon-world/src/compression.rs::Compression::encode	whole-buffer codec; output side (input side is Compression::decode)
 RegionStorageInfo.withTypeSuffix	port	crates/horizon-client/src/save.rs::Folder::name	folder name per region kind; only the fixed region, entities and poi folders exist, none is suffixed
 EntityLookup.add	skip:java		index insert; Horizon keeps entities in per-kind Vecs (game.rs) and a uuid map (game/world/persist.rs)
-EntityLookup.getEntities	port	crates/horizon-client/src/mobs/seen_grid.rs::SeenGrid::candidates	returns the candidates of the snapshot the grid indexed (mobs for the entity lookup, minecart carts and boats for their collisions); callers test the boxes exactly
+EntityLookup.getEntities	port	crates/horizon-client/src/mobs/seen_grid.rs::SeenGrid::candidates	gap: minor: returns mob candidates only (only mobs are indexed); callers test the boxes exactly
 EntityLookup.getEntity	skip:java		lookup by id or uuid over Horizon's per-kind lists and the uuid map
 EntityLookup.remove	skip:java		index removal; Horizon removes the entity from its per-kind list
 EntitySection	skip:java		section container; Horizon has no section index, only the mob grid (mobs/seen_grid.rs)
@@ -12,8 +12,8 @@ EntityTickList	skip:java		ticking list; Horizon ticks its per-kind Vecs in order
 LevelEntityGetterAdapter	skip:java		adapter over the section storage; no equivalent needed
 PersistentEntitySectionManager.addEntity	skip:java		section and visibility bookkeeping; Horizon spawns entities into its per-kind Vecs (game.rs)
 PersistentEntitySectionManager.addEntityUuid	skip:java		uuid set kept in persist.uuids (game/world/persist.rs)
-PersistentEntitySectionManager.addLegacyChunkEntities	port	crates/horizon-client/src/game/world/persist/loaded_pass.rs::Game::spawn_loaded_entities	saved chunk entity tags queued in world.loaded_entities spawn here; addEntity's loaded flag is the from_disk (not fresh) test in spawn_loaded_entity_inner
-PersistentEntitySectionManager.addWorldGenChunkEntities	port	crates/horizon-client/src/game/world/persist/loaded_pass.rs::Game::spawn_loaded_entities	worldgen entities arrive as saved tags in loaded_entities and spawn the same way, the fresh tag carrying addEntity's not-loaded side
+PersistentEntitySectionManager.addLegacyChunkEntities	port	crates/horizon-client/src/game/world/persist.rs::Game::spawn_loaded_entities	saved chunk entity tags are spawned here once the chunk's entities arrive
+PersistentEntitySectionManager.addWorldGenChunkEntities	port	crates/horizon-client/src/game/world/persist.rs::Game::spawn_loaded_entities	worldgen entities arrive as saved tags and are spawned the same way
 PersistentEntitySectionManager.canPositionTick	port	crates/horizon-client/src/ticket_levels.rs::Levels::entity_ticking_at	a position ticks entities when its chunk is entity ticking
 PersistentEntitySectionManager.dumpSections	skip:debug		section dump for debugging
 PersistentEntitySectionManager.ensureChunkQueuedForLoad	skip:other		async load queue; Horizon's streaming hands the saved entity tags over with the chunk

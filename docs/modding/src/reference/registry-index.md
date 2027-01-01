@@ -1,8 +1,8 @@
 # The registry index and `.hpack`
 
-Use the registry to distribute content, WebAssembly and native mods (`.hmod`), modpacks (`.hpack`),
+Use the registry to distribute content and native mods (`.hmod`), modpacks (`.hpack`),
 resource packs, data packs, shaders-folder packs and Horizon shader packs (`.hshader`).
-Submit your project page and version file in a pull request on horizon-mods ([Publishing your mod](../how-to/publish.md)).
+Submit your project page and version file through the registry submission form.
 Versions are pinned by SHA-256. The launcher and website read schema 1 of `index.json`.
 The format is defined by `horizon_mod_package::index` and `horizon_mod_package::modpack`.
 
@@ -39,7 +39,7 @@ entry leaves out.
 | --- | --- |
 | `schema` | 1. A reader refuses a higher number with "update Horizon" rather than misread it. |
 | `projects[].id` | `[a-z0-9_]{1,64}`, unique; a mod's is its manifest's `id`. |
-| `kind` | `mod` (a `.hmod` without `[native]`: content or WebAssembly), `native-mod` (a `.hmod` with `[native]`), `modpack`, `resourcepack`, `shader` (Horizon `.hshader`), `shaderpack` (a `shaders/`-folder zip), `datapack` (a data-pack zip). Other kinds (worlds, themes) may come without a new schema: a reader keeps a kind it doesn't know and doesn't offer it. |
+| `kind` | `mod` (content), `native-mod`, `modpack`, `resourcepack`, `shader` (Horizon `.hshader`), `shaderpack` (a `shaders/`-folder zip), `datapack` (a data-pack zip). Other kinds (worlds, themes) may come without a new schema: a reader keeps a kind it doesn't know and doesn't offer it. |
 | `summary`, `description` | Required summary of at most 160 characters for lists; Markdown for the project's page, required for a listed project and 50–10,000 characters after trimming. |
 | `owners` | GitHub logins allowed to publish updates. |
 | `license`, `source` | An SPDX expression and an `https://` address of the source code: both required. |
@@ -47,7 +47,6 @@ entry leaves out.
 | `categories` | 1–3 from the kind’s category list for a listed project. |
 | `tags` | Up to 10 lowercase tags. |
 | `screenshots` | Optional, up to 8 HTTPS PNG or JPEG URLs in the generated index, from files kept in the registry under `screenshots/<id>/`. |
-| `companion_of` | The id of the primary project this package is grouped under (one card lists its companion packages), or absent for a primary project. The primary must itself have no `companion_of`, and the two projects must share an owner; the registry refuses the index otherwise, and a reader drops a link that no longer holds instead of the package. Each package keeps its id, versions, signature and installs, so existing links and modpack references keep working by id. |
 | `key` | The author's [minisign](https://jedisct1.github.io/minisign/) public key. When set, every version must be signed with it; an update signed with another key is refused. Absent: the project is unsigned and the launcher says so. |
 | `versions` | Newest first, at least one. |
 | `downloads` | How many times its files were downloaded, every version together: GitHub's count of each release asset, summed across release assets. Absent when no file has been downloaded. Read-only: never in an entry. |
@@ -60,15 +59,8 @@ entry leaves out.
 | `file` | A plain name with the kind's extension (`.hmod`, `.hpack`, `.zip`, `.hshader`), an `https://` URL (the registry's release `https://github.com/horizon-rust/horizon-mods/releases/download/<id>-<version>/<name>`, or an asset of the project's own repository, `https://github.com/<owner>/<repo>/releases/download/<tag>/<name>`: the launcher accepts exactly these shapes), the size (at most 64 MiB), the lowercase hex SHA-256, and the `.minisig` text when the project has a key. |
 | `revoked` | Files taken down: one file by `sha256`, or every version of `id` without it. The launcher refuses to install them and turns installed copies off with the reason. |
 
-Companion packages are declared the same way in a registry entry (`mods/<id>.toml` in horizon-mods): set `companion_of = "<primary id>"` there, and the generated index carries it. Changing a project's group is pointed out to reviewers like an owners or key change.
-
 Readers ignore fields they don't know, so an optional field can be added to schema 1. Renaming or removing a field, or
 changing what one means, makes schema 2.
-
-The registry's CI holds the whole index to these rules. A reader keeps what passes them: a version that breaks one is
-left out with its reason, a project left with no version goes too, a modpack version whose mod was left out goes with
-it, and an id listed twice leaves out every project with that id. The rest of the index still loads; only text that is
-not an index, or a newer schema, fails as a whole.
 
 Each version may list `native_binaries`, an array of records with `build` (the
 exact game build ID, at most 128 bytes with no ASCII control characters), `target` (the canonical Rust target triple), and `file`.
@@ -88,8 +80,8 @@ game; registry-built native binaries are not used.
 1. Its size and SHA-256 are the ones the entry lists, and it isn't revoked.
 2. With a project key: its signature verifies with that key (minisign's prehashed and legacy signatures both).
 3. What the file says matches the entry: a mod's `horizon-mod.toml` (id, version, API, side, capabilities) and its
-   content's fence ([making a content mod](../how-to/content-mods.md#content-mods-api-02)); for native code, the same manifest's `[native]`
-   (game, the exact Horizon and horizon-mixins revisions) and checked root Cargo project; for WebAssembly, its `[wasm]` table and `mod.wasm`; a modpack's manifest (id, version, format, game,
+   content's fence ([making a content mod](../how-to/content-mods.md#content-mods-api-02)); for code, the same manifest's `[native]`
+   (game, the exact Horizon and horizon-mixins revisions) and checked root Cargo project; a modpack's manifest (id, version, format, game,
    mods); a resource pack's `pack.mcmeta`; a shader pack's `horizon_shader_api::check` and manifest (id, version,
    shader API).
 4. A kind this build can't install is refused with "this Horizon can't install a … yet".
@@ -122,8 +114,10 @@ them into the profile's game folder.
 
 ## Submitting a project
 
-Submit a pull request on [horizon-rust/horizon-mods](https://github.com/horizon-rust/horizon-mods) ([Publishing your mod](../how-to/publish.md)); the
-submission form can't take `.hmod` files made with this SDK yet. Your page needs:
+> **This book documents the fork's mod API.** A code mod (native or wasm) that uses it runs on the fork's builds, not on upstream Horizon, so do not submit it to the registry at playhorizon.dev: the registry serves upstream's players, who could not load it. A content-only mod loads there only if it uses nothing the fork added. Until the mod API ships in a joint release, share the `.hmod` file ([installing by hand](../start/installing.md)) or your mod's GitHub repository: the fork's launcher installs a native mod from it with **Add from GitHub** and marks it "Not reviewed by the Horizon registry" ([Install from GitHub](../how-to/native-mods/08-install-from-github.md)).
+
+Submit through [playhorizon.dev/mods/submit](https://playhorizon.dev/mods/submit) ([Publishing your mod](../how-to/publish.md)); the service opens a pull request on
+[horizon-rust/horizon-mods](https://github.com/horizon-rust/horizon-mods). Your page needs:
 
 - A description of 50–10,000 characters after trimming.
 - 1–3 categories from your project kind’s list and up to 10 lowercase tags.
@@ -152,7 +146,7 @@ Run these commands in your native mod’s project folder.
 | --- | --- |
 | `cargo horizon-mod internals sync` | Explicitly checks a native mod's library through the launcher against an isolated copy of its pinned game source, then replaces top-level `internals` with compiler-discovered paths, kinds and hashes. Handles globs and macros, removes unused declarations, preserves retained entries and prints additions/removals. Requires a trusted mod and `horizon-launcher` on `PATH` (or `HORIZON_LAUNCHER` set to its executable). Never runs automatically on build. |
 | `cargo horizon-mod internals add <path>…` | Adds each declared internal and its tool-written hash to top-level `internals` in your mod's `horizon-mod.toml`. Without support modules, reads `internals.json` from the build data of the native mod's pinned SDK; with `[[native.module]]` tables it asks the launcher for a discovery catalog of the pinned source with those modules applied (trusted native code required). Unknown paths, shape-only entries and paths available only under a `cfg` are refused before the manifest is changed. Existing declarations are refreshed, not duplicated. |
-| `cargo horizon-mod update [--horizon <build>]` | Moves the mod's pin to the current Nightly's build (or the build given: `nightly-<date>` or a sha): a native mod's `[native] horizon`, a wasm mod's `sdk` under `[package.metadata.horizon]`. The next command fetches that build's SDK into `.horizon/sdk/`. `Cargo.toml` names the SDK by path, so its dependency does not change. For a native mod, for every declared internal, prints `missing`, `changed` (old signature → new signature), or `unchanged`, then refreshes the available hashes. Missing or gated declarations keep their old hash and must be removed or replaced before building. Build names: [the pin](sdk/03-in-a-project.md#the-pin). |
+| `cargo horizon-mod update [--horizon <build>]` | Moves the native game's pin to the current Nightly's build (or the build given: `nightly-<date>` or a sha); the next command fetches its SDK into `.horizon/sdk/`. `Cargo.toml` names the SDK by path, so it does not change. For every declared internal, prints `missing`, `changed` (old signature → new signature), or `unchanged`, then refreshes the available hashes. Missing or gated declarations keep their old hash and must be removed or replaced before building. Build names: [the pin](sdk/03-in-a-project.md#the-pin). |
 
 The native-mod commands run in the mod's project folder and preserve the manifest's comments and
 layout. `sync` performs a metadata-only `cargo check` on the current host, using default features;
@@ -165,22 +159,16 @@ metadata-check game dependencies; it does not compile or link a game executable.
 check cache is not a native mod build route. `[[native.state]]` is refused with
 `E_MIXIN_STATE_LAYOUT`; use attachments for per-object mod data.
 
-Without support modules, `internals add` and `update` read `internals.json` from the build data (`build-data.tar.xz`) of each pin's SDK release, `sdk-<build id>`, fetched and
+Without support modules, `internals add`, `inject add`, `inject update` and `update` read `internals.json` and
+`points.json` from the build data (`build-data.tar.xz`) of each pin's SDK release, `sdk-<build id>`, fetched and
 checked against its signed `SHA256SUMS` as every SDK is, from `HORIZON_SDK_BASE` when it is set. A build with no
 SDK release is refused by name; there is no other source. No game or mod code is run. With support modules, they run
 `horizon-launcher native-build --catalog` (which needs trusted native code), stage the pinned source with the
 modules, and keep the discovery catalog under `target/horizon-mod/catalog-snapshots/`; the game and the mod do not
 run. Each build's data is kept in
-`.horizon/cache/<build id>/build-data-<archive>/`, so `update` can show the old signatures after that release expires, while
-the build's kept `sdk.json` still checks under today's release keys. When no build data kept for a build can be used
-(kept from before its archive stamp, `.archive.sha256`, or no longer vouched for, or none kept) and every host answers
-that its release or its `build-data.tar.xz` is gone, it is refused, and the error names a newer build to move to.
-`update` itself moves past such an old catalog, since nothing can verify it any more: it says why once and reads
-nothing from it. Each declaration the new catalog resolves is reported as `not compared`,
-and its pinned fingerprint is refreshed; one the new catalog lacks is reported as `missing`. An old release that is
-still served but fails its checks, or hosts that can't be reached, stop the command instead. If the new catalog is
-neither cached nor downloadable, or an old one that is read is refused, the command fails without changing the pin or
-declarations. A mod with no declared internals needs no catalogs to update. Quote paths containing
+`.horizon/cache/<build id>/build-data/`, so `update` can show the old signatures after that release expires.
+If a needed catalog is neither cached nor downloadable, the command fails without changing the pin
+or declarations. A mod with no declared internals needs no catalogs to update. Quote paths containing
 Rust lifetimes or other shell metacharacters, for example:
 
 ```sh

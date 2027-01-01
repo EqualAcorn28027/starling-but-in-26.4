@@ -1,23 +1,11 @@
 use super::*;
 
-/// The content mods' data files over the prepared root (`ResourceRoot::data_changes`), as the
-/// window's own tables read them.
-pub(super) fn content_files(
-    changes: &horizon_assets::resource_source::ResourceSource,
-) -> Vec<(String, Vec<Vec<u8>>)> {
-    let content =
-        horizon_client::datapack::DataPack::from_source("horizon-content".into(), changes.clone());
-    horizon_client::datapack::DataStore::load(&[&content])
-        .files
-        .into_iter()
-        .collect()
-}
-
 pub(super) fn load_world_rest(
     resource_root: &horizon_assets::resource_source::ResourceRoot,
     resources: &Resources,
     assets: &Assets,
-    behaviour_sources: Option<&resource_load::BehaviourSources>,
+    behaviour_json: &serde_json::Value,
+    gameplay_projection: &[horizon_client::blocks::GameplayProjection],
     entity_models: Option<&horizon_client::mobs::EntityModelDocument>,
     item_defaults: &horizon_world::item_defaults::ItemDefaults,
     visibility: horizon_world::block_render::FaceVisibility,
@@ -32,9 +20,14 @@ pub(super) fn load_world_rest(
     let biomes = resources.biomes();
     let threads = resources.threads();
     let registry = assets.registry;
-    // The world tables of this root tick this registry: it takes the root's own mod owners.
-    crate::game::code_block_owners::bind(registry, root);
-    let files = content_files(resource_root.data_changes());
+    let content = horizon_client::datapack::DataPack::from_source(
+        "horizon-content".into(),
+        resource_root.data_changes().clone(),
+    );
+    let files = horizon_client::datapack::DataStore::load(&[&content])
+        .files
+        .into_iter()
+        .collect::<Vec<_>>();
     let inventory = horizon_mod_package::enabled::EnabledMods::read(root)?;
     let conditions = horizon_world::conditions::LoadConditions::new(inventory.server_ids());
     let overlay = &horizon_world::loot::PackOverlay {
@@ -57,12 +50,17 @@ pub(super) fn load_world_rest(
         // hold its files so it is read once.
         let _recipe_files = horizon_client::json_folder::read(&root.join("data/minecraft/recipe"));
         let sources = startup::time("rest.recipe_sources", || {
-            lan::sync::initial_sources(root, &resources.core.item_data, overlay)
+            lan::sync::load_sources(
+                root,
+                &resources.core.item_data,
+                resources.core.item_data.context().origin(),
+                overlay,
+            )
         })?;
         let recipes = startup::time("rest.recipes", || {
             Recipes::from_resolved(root, &items, overlay, &sources)
         })?;
-        let mut stations = startup::time("rest.stations", || {
+        let stations = startup::time("rest.stations", || {
             horizon_client::stations::StationData::from_sources(
                 root,
                 &items,
@@ -71,33 +69,11 @@ pub(super) fn load_world_rest(
                 (&sources, &recipes),
             )
         });
-        stations.trades.professions = stations.professions.clone();
-        Ok((
-            items,
-            recipes,
-            stations,
-            class_tags::used_by_recipes(&sources),
-        ))
+        Ok((items, recipes, stations))
     };
     let load_behaviours = || {
-        // The core collision step resolved `cached-collision.nbt` already;
-        // the behaviours read its shapes from there instead of the table again.
-        let shapes = resources.collision().cached_shapes();
         startup::time("rest.behaviours", || {
-            match behaviour_sources {
-                Some((behaviour_json, gameplay_projection)) => {
-                    Behaviours::load_with_gameplay_and_shapes(
-                        registry,
-                        root,
-                        behaviour_json,
-                        gameplay_projection,
-                        shapes,
-                    )
-                }
-                // The block facts came from their snapshot: the behaviours
-                // take theirs, or read the sources themselves.
-                None => Behaviours::load_with_shapes(registry, root, shapes),
-            }
+            Behaviours::load_with_gameplay(registry, root, behaviour_json, gameplay_projection)
         })
     };
     let load_block_entity_render = || -> Result<_> {
@@ -131,7 +107,7 @@ pub(super) fn load_world_rest(
         } else {
             MobTypes::load_for_server(root, catalog)?
         };
-        // arismoko/horizon#845: the declared sets take their types' rows — the merged rows
+        // #845: the declared sets take their types' rows — the merged rows
         // the live attribute map's catalog took in core (the template's with
         // the declared set on top) — as their attribute map and spawn
         // fields, so a mob of the type spawns with what the map answers.
@@ -149,7 +125,7 @@ pub(super) fn load_world_rest(
                 ),
             }
         }
-        // arismoko/horizon#846: the types mods added attributes to take their grown rows the
+        // #846: the types mods added attributes to take their grown rows the
         // same way, so a new mob of the type spawns with them.
         resource_load::take_modified_attribute_rows(
             &mut types.types,
@@ -162,7 +138,7 @@ pub(super) fn load_world_rest(
             .map(|(k, v)| (k, Arc::new(v)))
             .collect();
         let mut mob_data = horizon_client::mobs::MobData::load(resource_root, facts);
-        // arismoko/horizon#847: the mods' spawn rules (`RegisterSpawnPlacementsEvent`) take
+        // #847: the mods' spawn rules (`RegisterSpawnPlacementsEvent`) take
         // their types' placement, heightmap and predicate here, once, so a
         // spawn check reads one table with no pass over the mods.
         for declaration in mod_api::__private::spawn_placement_declarations() {
@@ -175,9 +151,6 @@ pub(super) fn load_world_rest(
             }
             mob_data.register_mod_spawn(&declaration.id, &declaration.rule);
         }
-        crate::game::entity_part_state::refuse_entity_part_state_kinds(|kind| {
-            mob_types.contains_key(kind)
-        })?;
         mob_data.cem = std::sync::RwLock::new(Arc::new(if draws {
             horizon_client::mobs::cem::CemModels::load(resource_root.source(), &mob_types)
         } else {
@@ -189,17 +162,6 @@ pub(super) fn load_world_rest(
     let load_transformers = || -> Result<_> {
         let _step = startup::step("rest.transformers_models");
         let transformers = horizon_client::block_transform::Transformers::load(root, registry)?;
-        // A dedicated server draws no player, arm or riptide model: without the
-        // client's parsed document each of them read `entity-models.json` anew.
-        if !draws {
-            let models = (
-                Some(perspective::server_player_type()),
-                [None, None],
-                [None, None],
-                None,
-            );
-            return Ok((transformers, models));
-        }
         let player_type = match entity_models {
             Some(document) => perspective::player_type_with_document(root, document),
             None => perspective::player_type(root),
@@ -319,7 +281,7 @@ pub(super) fn load_world_rest(
             }),
         )
     };
-    let (items, recipes, stations, recipes_use_class_tags) = items?;
+    let (items, recipes, stations) = items?;
     let (animate, fog) = animate?;
     let (mob_types, mob_data) = mobs?;
     let (transformers, (player_type, player_arm, player_arm_slim, spin_attack)) = transformers?;
@@ -334,17 +296,57 @@ pub(super) fn load_world_rest(
         threads
     );
     progress.set(8);
+    // Content mods' kinetic blocks (none without them): their networks (game/kinetics.rs).
+    let kinetics =
+        horizon_client::kinetics::KineticTable::load(root, registry).unwrap_or_else(|e| {
+            log::warn!("Horizon: kinetic parts not loaded: {e}");
+            Default::default()
+        });
+    // Create's basin recipes, with the crafting ones a mixer or a press takes (game/basins.rs).
+    let basin_recipes = if kinetics.is_empty() {
+        basins::BasinRecipes::default()
+    } else {
+        let crafting: Vec<basins::CraftingRecipe> = recipes
+            .crafting
+            .iter()
+            .filter_map(|(_, r)| {
+                use horizon_client::crafting::Recipe as R;
+                let set = |i: &horizon_client::crafting::Ingredient| {
+                    i.items.iter().map(|s| Arc::from(s.as_str())).collect()
+                };
+                let (shapeless, ingredients, result) = match r {
+                    R::Shapeless {
+                        ingredients,
+                        result,
+                    } => (true, ingredients.iter().map(set).collect(), result),
+                    R::Shaped { cells, result, .. } => {
+                        (false, cells.iter().flatten().map(set).collect(), result)
+                    }
+                    R::Special(_) | R::Mod(_) => return None,
+                };
+                Some(basins::CraftingRecipe {
+                    shapeless,
+                    ingredients,
+                    result: result.item.clone()?,
+                    count: result.count,
+                })
+            })
+            .collect();
+        let fluid_tags = basins::fluid_tags(root);
+        basins::BasinRecipes::load(
+            root,
+            &|t| items.item_tag_order.get(t).cloned().unwrap_or_default(),
+            &|t| fluid_tags.get(t).cloned().unwrap_or_default(),
+            &crafting,
+        )
+    };
     Ok(WorldRest {
-        table_inputs: WorldTableInputs {
-            root: root.to_owned(),
-            content: resource_root.data_changes().clone(),
-            conditions,
-            registry,
-            recipes_use_class_tags,
-        },
-        stations: Arc::new(stations),
-        items: Arc::new(items),
-        recipes: Arc::new(recipes),
+        kinetics,
+        basin_recipes,
+        create_recipes: kinetic_machines::Recipes::load(root, &items),
+        stations,
+        items,
+        recipes,
         transformers,
         providers,
         block_entity_render: block_entity_render?,

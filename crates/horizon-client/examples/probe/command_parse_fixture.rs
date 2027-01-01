@@ -36,20 +36,13 @@ fn parser_id(ty: &ArgType) -> String {
     match ty {
         ArgType::Bool => "brigadier:bool".into(),
         ArgType::Integer { .. } => "brigadier:integer".into(),
-        ArgType::Long { .. } => "brigadier:long".into(),
         ArgType::Float { .. } => "brigadier:float".into(),
         ArgType::Double { .. } => "brigadier:double".into(),
         ArgType::Word | ArgType::Str | ArgType::Greedy => "brigadier:string".into(),
         // A mod's registered type never appears in vanilla's tree; it goes over the wire as the
-        // vanilla parser it degrades to.
+        // Brigadier string it degrades to.
         ArgType::Custom(custom) => match custom.kind() {
-            CustomArgumentKind::Word
-            | CustomArgumentKind::Greedy
-            | CustomArgumentKind::Token
-            | CustomArgumentKind::Quotable => "brigadier:string".into(),
-            CustomArgumentKind::Integer { .. } => "brigadier:integer".into(),
-            CustomArgumentKind::Long { .. } => "brigadier:long".into(),
-            CustomArgumentKind::Id => "minecraft:resource_location".into(),
+            CustomArgumentKind::Word | CustomArgumentKind::Greedy => "brigadier:string".into(),
         },
         ArgType::Entity { .. } => "minecraft:entity".into(),
         ArgType::BlockPos => "minecraft:block_pos".into(),
@@ -62,7 +55,6 @@ fn parser_id(ty: &ArgType) -> String {
         ArgType::BlockPredicate => "minecraft:block_predicate".into(),
         ArgType::Resource(_) => "minecraft:resource".into(),
         ArgType::Id(_) => "minecraft:resource_location".into(),
-        ArgType::Identifier => "minecraft:resource_location".into(),
         ArgType::Res(_) => "minecraft:resource".into(),
         ArgType::ResKey(_) => "minecraft:resource_key".into(),
         ArgType::ResOrTag(_) => "minecraft:resource_or_tag".into(),
@@ -100,7 +92,7 @@ fn parser_id(ty: &ArgType) -> String {
         ArgType::FloatRange => "minecraft:float_range".into(),
         ArgType::NbtPath => "minecraft:nbt_path".into(),
         ArgType::NbtTag => "minecraft:nbt_tag".into(),
-        ArgType::Vec2 { .. } => "minecraft:vec2".into(),
+        ArgType::Vec2 => "minecraft:vec2".into(),
         ArgType::ColumnPos => "minecraft:column_pos".into(),
         ArgType::Particle => "minecraft:particle".into(),
         ArgType::Enum(words) => format!("enum:{}", words.join("|")),
@@ -117,7 +109,6 @@ fn parser_id(ty: &ArgType) -> String {
             "minecraft:dialog" => "minecraft:dialog".into(),
             _ => "minecraft:feature".into(),
         },
-        ArgType::ServerLootTable => "minecraft:loot_table".into(),
     }
 }
 
@@ -233,17 +224,7 @@ pub fn main() -> horizon_client::Result<()> {
     reg.loot_tables = reg.ids("minecraft:loot_table").to_vec();
     reg.predicates = reg.ids("minecraft:predicate").to_vec();
     reg.item_modifiers = reg.ids("minecraft:item_modifier").to_vec();
-    let mut dispatcher = vanilla::release_dispatcher().clone();
-    let root = dispatcher.literal(0, "boundedlong");
-    let value = dispatcher.argument(
-        root,
-        "value",
-        ArgType::Long {
-            min: 0,
-            max: 5_000_000_000,
-        },
-    );
-    dispatcher.executes(value, "boundedlong");
+    let dispatcher = vanilla::release_dispatcher();
     let mut out = String::new();
     for input in fs::read_to_string(&args[3])?.lines() {
         let parse = dispatcher.parse(input, &reg);

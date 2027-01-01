@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "requires prepared resources"]
 fn a_biome_the_world_lacks_is_saved_back_unchanged() {
     let Some(root) = std::env::var_os("HORIZON_TEST_RESOURCES") else {
         return;
@@ -76,7 +76,7 @@ fn a_biome_the_world_lacks_is_saved_back_unchanged() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "requires prepared resources"]
 fn vanilla_biome_palettes_are_byte_identical_after_reload() {
     let root = PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").expect("resources"));
     let assets = crate::assets::Assets::load(&root).expect("assets");
@@ -185,13 +185,10 @@ fn an_exhausted_biome_table_refuses_every_save_before_touching_the_world() {
     refused(save.save_protos(Vec::new(), registry, &biomes).unwrap_err());
     // A record that reaches the writer thread is refused too, without a file.
     let encoding = Arc::new(Encoding {
-        provenance: false,
         registry,
         biomes: biomes.clone(),
         tables: None,
         shape: save.shape,
-        section_palettes: None,
-        block_entities: None,
     });
     let record = Record::Chunk(Arc::new(Chunk::empty(1, 0)), encoding, None);
     match &compress_records(&[((1, 0), &record)], 0)[0] {

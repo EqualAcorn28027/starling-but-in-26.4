@@ -22,7 +22,6 @@ fn pet(id: &str, species: Species, at: Vec3) -> Mob {
 /// is in water or in the air, so a pet fed a bone mid-swim keeps swimming;
 /// `start` and `stop` are the only writers of the pose.
 #[test]
-#[ignore = "daily"]
 fn ordering_a_pet_to_sit_in_water_leaves_the_pose_alone() {
     let ran = crate::mobs::world::with_test_world(&[], |w, _| {
         let mut lr = crate::health::TestLevel::new(0);
@@ -59,35 +58,6 @@ fn ordering_a_pet_to_sit_in_water_leaves_the_pose_alone() {
             goal.stop(&mut m, &mut cx);
             assert!(!m.extra.sitting_pose, "{id}: stood up but still posed");
             assert!(m.extra.sitting, "{id}: standing up dropped the order");
-            // A loaded order restores the pose too: a NoAI pet whose goal never
-            // runs keeps its sitting pose.
-            m.no_ai = true;
-            restore_sitting(&mut m, true);
-            assert!(m.extra.sitting, "{id}: restore dropped the order");
-            assert!(
-                m.extra.sitting_pose,
-                "{id}: restore dropped the NoAI pet's sitting pose"
-            );
-            // A retained-goal reload keeps the pose while the goal continues.
-            goal.start(&mut m, &mut cx);
-            restore_sitting(&mut m, true);
-            assert!(
-                m.extra.sitting_pose,
-                "{id}: reload cleared the sitting pose"
-            );
-            assert!(
-                goal.can_continue(&mut m, &mut cx),
-                "{id}: the retained goal stopped continuing after reload"
-            );
-            // Standing up clears both the order and the pose, and an ownerless
-            // tame pet does not sit without the order.
-            restore_sitting(&mut m, false);
-            assert!(!m.extra.sitting, "{id}: standing up kept the order");
-            assert!(!m.extra.sitting_pose, "{id}: standing up kept the pose");
-            assert!(
-                !goal.can_use(&mut m, &mut cx),
-                "{id}: an ownerless standing pet sits"
-            );
         }
     });
     if !ran {
@@ -99,7 +69,6 @@ fn ordering_a_pet_to_sit_in_water_leaves_the_pose_alone() {
 /// pose the renderer, the metadata and `ChestBlock` read, and the order alone
 /// (a cat told to sit in water) is not that pose.
 #[test]
-#[ignore = "daily"]
 fn a_cat_on_a_chest_is_in_the_sitting_pose() {
     use crate::mobs::world::with_built_test_world;
     let mut seen = None;

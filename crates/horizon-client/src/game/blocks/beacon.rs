@@ -216,8 +216,8 @@ impl Game<'_> {
         let keys: Vec<_> = self
             .world
             .block_entities
-            .listed(horizon_client::block_entities::Listed::Beacon)
-            .map(|(k, _)| *k)
+            .iter()
+            .filter_map(|(k, e)| matches!(e, BlockEntity::Beacon(_)).then_some(*k))
             .collect();
         for key in keys {
             let Some((lease, BlockEntity::Beacon(mut b))) = self.world.block_entities.take(&key)
@@ -532,14 +532,13 @@ impl Game<'_> {
         if select_sound {
             self.beacon_sound(pos, "minecraft:block.beacon.power_select");
         }
-        self.world.mark_dirty((pos[0] >> 4, pos[2] >> 4));
+        self.world.modified.insert((pos[0] >> 4, pos[2] >> 4));
     }
     /// `BeaconScreen`: background, labels, payment icons, power buttons.
     pub(super) fn draw_beacon(&mut self, batch: &mut HudBatch) {
-        let cursor = self.cursor.pixel();
         let (ox, oy) = self.inventory_origin(batch);
         let (bx, by) = (ox + SHIFT, oy);
-        let local = (cursor.0 - bx, cursor.1 - by);
+        let local = (self.cursor.0 - bx, self.cursor.1 - by);
         let levels = self.beacon_levels();
         let sel = self.station.as_ref().map_or([None; 2], |s| s.beacon);
         let paid = self.station.as_ref().is_some_and(|s| s.inputs[0].is_some());
@@ -552,14 +551,12 @@ impl Game<'_> {
         });
         self.render_transparent_background("beacon", batch);
         let atlas = &self.gui.atlas;
-        // `BeaconScreen.extractBackground`.
-        batch.texture_blit_baked(
-            atlas,
-            "gui/container/beacon",
-            [bx, by, 230.0, HEIGHT],
-            [0.0; 2],
-            [256.0; 2],
-        );
+        if let Some(mut r) = atlas.sprites.get("gui/container/beacon").copied() {
+            let (du, dv) = ((r.u1 - r.u0) / r.w as f32, (r.v1 - r.v0) / r.h as f32);
+            r.u1 = r.u0 + 230.0 * du;
+            r.v1 = r.v0 + HEIGHT * dv;
+            batch.rect_uv(bx, by, 230.0, HEIGHT, r, u32::MAX);
+        }
         self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Background);
         let label = 0xFFE0_E0E0;
         for (key, fallback, cx) in [
@@ -648,10 +645,7 @@ impl Game<'_> {
             false,
             "gui/sprites/container/beacon/cancel",
         );
-        let slots: Vec<usize> = (0..36)
-            .chain([INPUT])
-            .filter(|&i| !self.screen_slot_hidden(i))
-            .collect();
+        let slots: Vec<usize> = (0..36).chain([INPUT]).collect();
         self.draw_hovered_slot_highlight(batch, false, ox, oy);
         for i in slots {
             let (sx, sy) = self.slot_position(i);
@@ -661,7 +655,7 @@ impl Game<'_> {
         }
         self.draw_hovered_slot_highlight(batch, true, ox, oy);
         let mut stack_tip = None;
-        if let Some(slot) = self.slot_at(batch, cursor.0, cursor.1) {
+        if let Some(slot) = self.slot_at(batch, self.cursor.0, self.cursor.1) {
             stack_tip = self.slot_mut(slot).clone();
         }
         let browser_tip = self.draw_mod_browser(batch);
@@ -669,12 +663,12 @@ impl Game<'_> {
         if self.carried.is_some() {
             self.draw_carried(batch);
             if let Some(stack) = stack_tip.filter(|s| self.tooltip_with_carried(s)) {
-                self.draw_stack_tooltip(batch, &stack, cursor.0, cursor.1);
+                self.draw_stack_tooltip(batch, &stack, self.cursor.0, self.cursor.1);
             }
         } else if let Some(stack) = stack_tip {
-            self.draw_stack_tooltip(batch, &stack, cursor.0, cursor.1);
+            self.draw_stack_tooltip(batch, &stack, self.cursor.0, self.cursor.1);
         } else if let Some(text) = tooltip {
-            self.draw_tooltip_lines(batch, &[(text, u32::MAX)], cursor.0, cursor.1);
+            self.draw_tooltip_lines(batch, &[(text, u32::MAX)], self.cursor.0, self.cursor.1);
         }
         if let Some(tooltip) = browser_tip {
             self.draw_mod_browser_tooltip(batch, tooltip);
@@ -718,24 +712,12 @@ impl Game<'_> {
         }
         let test_beams: Vec<_> = world
             .block_entities
-            .boxes()
+            .iter()
             .filter_map(|(k, e)| Some((*k, self.test_instance_beam(e)?)))
             .collect();
-        for (k, e) in world
-            .block_entities
-            .listed(horizon_client::block_entities::Listed::Beacon)
-        {
+        for (k, e) in &world.block_entities {
             if let Some(sections) = beam(e) {
-                match self.far_beacons.get_mut(k) {
-                    Some(kept) if kept.as_slice() == sections => {}
-                    Some(kept) => {
-                        kept.clear();
-                        kept.extend_from_slice(sections);
-                    }
-                    None => {
-                        self.far_beacons.insert(*k, sections.to_vec());
-                    }
-                }
+                self.far_beacons.insert(*k, sections.to_vec());
             }
         }
         for (k, sections) in test_beams {
@@ -759,7 +741,7 @@ impl Game<'_> {
                 .as_vec3();
             let start = out.len();
             horizon_client::block_entity_render::beacon_beam(origin, sections, time, scale, s, out);
-            // HDR output: the beam shines (entity.wgsl hdr_entity_mark).
+            // HDR output: the beam shines (entity.wgsl fs_hdr_mark).
             for v in &mut out[start..] {
                 v.layer |= u32::from(horizon_client::mesher::BRIGHT) << 16;
             }

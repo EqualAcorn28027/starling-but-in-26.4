@@ -2,9 +2,9 @@ use alloc::{borrow::ToOwned as _, boxed::Box, collections::BTreeMap, sync::Arc, 
 use core::{ffi::CStr, marker::PhantomData};
 
 use ash::{ext, google, khr, vk};
-use wgpu_sync::Mutex;
+use parking_lot::Mutex;
 
-use crate::{vulkan::semaphore_list::SemaphoreList, AllocationSizes};
+use crate::{AllocationSizes, vulkan::semaphore_list::SemaphoreList};
 
 use super::semaphore_list::SemaphoreListMode;
 
@@ -19,100 +19,6 @@ const INDEXING_FEATURES: wgt::Features = wgt::Features::TEXTURE_BINDING_ARRAY
     .union(wgt::Features::STORAGE_TEXTURE_ARRAY_NON_UNIFORM_INDEXING)
     .union(wgt::Features::UNIFORM_BUFFER_BINDING_ARRAYS)
     .union(wgt::Features::PARTIALLY_BOUND_BINDING_ARRAY);
-
-/// Features that need `VK_KHR_ray_tracing_pipeline`, either directly or as a dependency.
-const RAY_TRACING_PIPELINE_FEATURES: wgt::Features =
-    wgt::Features::EXPERIMENTAL_RAY_TRACING_PIPELINES
-        .union(wgt::Features::EXPERIMENTAL_RAY_TRACING_INVOCATION_REORDER)
-        .union(wgt::Features::EXPERIMENTAL_RAY_TRACING_PIPELINES_INDIRECT);
-
-/// `VK_EXT_ray_tracing_invocation_reorder`, which provides `SPV_EXT_shader_invocation_reorder`.
-///
-/// `ash` has no bindings for this, so we create bindings ad-hoc as needed. See also:
-///
-/// - <https://registry.khronos.org/vulkan/specs/latest/man/html/VK_EXT_ray_tracing_invocation_reorder.html>
-mod ray_tracing_invocation_reorder {
-    use ash::vk;
-    use core::{
-        ffi::{c_void, CStr},
-        ptr,
-    };
-
-    pub const NAME: &CStr = c"VK_EXT_ray_tracing_invocation_reorder";
-
-    /// `VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_EXT`.
-    const FEATURES_STRUCTURE_TYPE: vk::StructureType = vk::StructureType::from_raw(1_000_581_000);
-
-    /// `VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_PROPERTIES_EXT`.
-    const PROPERTIES_STRUCTURE_TYPE: vk::StructureType = vk::StructureType::from_raw(1_000_581_001);
-
-    /// `VK_RAY_TRACING_INVOCATION_REORDER_MODE_REORDER_EXT`.
-    const MODE_REORDER: i32 = 1;
-
-    /// <https://registry.khronos.org/vulkan/specs/latest/man/html/VkPhysicalDeviceRayTracingInvocationReorderFeaturesEXT.html>
-    #[repr(C)]
-    #[derive(Clone, Copy, Debug)]
-    pub struct FeaturesEXT {
-        pub s_type: vk::StructureType,
-        pub p_next: *mut c_void,
-        pub ray_tracing_invocation_reorder: vk::Bool32,
-    }
-
-    impl Default for FeaturesEXT {
-        fn default() -> Self {
-            Self {
-                s_type: FEATURES_STRUCTURE_TYPE,
-                p_next: ptr::null_mut(),
-                ray_tracing_invocation_reorder: vk::FALSE,
-            }
-        }
-    }
-
-    // SAFETY: The layout and `structextends` match `vk.xml`. `p_next` is only a chain pointer.
-    unsafe impl vk::ExtendsDeviceCreateInfo for FeaturesEXT {}
-    unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for FeaturesEXT {}
-    unsafe impl Send for FeaturesEXT {}
-    unsafe impl Sync for FeaturesEXT {}
-
-    /// <https://registry.khronos.org/vulkan/specs/latest/man/html/VkPhysicalDeviceRayTracingInvocationReorderPropertiesEXT.html>
-    #[repr(C)]
-    #[derive(Clone, Copy, Debug)]
-    pub struct PropertiesEXT {
-        pub s_type: vk::StructureType,
-        pub p_next: *mut c_void,
-        /// A `VkRayTracingInvocationReorderModeEXT` hint that tells if the implementation is
-        /// likely to reorder invocations.
-        pub ray_tracing_invocation_reorder_reordering_hint: i32,
-        /// Unused: naga exposes no way to set a hit object's shader binding table record index.
-        pub max_shader_binding_table_record_index: u32,
-    }
-
-    impl Default for PropertiesEXT {
-        fn default() -> Self {
-            Self {
-                s_type: PROPERTIES_STRUCTURE_TYPE,
-                p_next: ptr::null_mut(),
-                ray_tracing_invocation_reorder_reordering_hint: 0,
-                max_shader_binding_table_record_index: 0,
-            }
-        }
-    }
-
-    impl PropertiesEXT {
-        pub fn mode(&self) -> wgt::RayTracingInvocationReorderMode {
-            if self.ray_tracing_invocation_reorder_reordering_hint == MODE_REORDER {
-                wgt::RayTracingInvocationReorderMode::Reorder
-            } else {
-                wgt::RayTracingInvocationReorderMode::None
-            }
-        }
-    }
-
-    // SAFETY: The layout and `structextends` match `vk.xml`. `p_next` is only a chain pointer.
-    unsafe impl vk::ExtendsPhysicalDeviceProperties2 for PropertiesEXT {}
-    unsafe impl Send for PropertiesEXT {}
-    unsafe impl Sync for PropertiesEXT {}
-}
 #[expect(rustdoc::private_intra_doc_links)]
 /// Features supported by a [`vk::PhysicalDevice`] and its extensions.
 ///
@@ -197,9 +103,6 @@ pub struct PhysicalDeviceFeatures {
     /// Features provided by `VK_KHR_ray_tracing_pipeline`.
     ray_tracing_pipeline: Option<vk::PhysicalDeviceRayTracingPipelineFeaturesKHR<'static>>,
 
-    /// Features provided by `VK_EXT_ray_tracing_invocation_reorder`.
-    ray_tracing_invocation_reorder: Option<ray_tracing_invocation_reorder::FeaturesEXT>,
-
     /// Features provided by `VK_KHR_zero_initialize_workgroup_memory`, promoted
     /// to Vulkan 1.3.
     zero_initialize_workgroup_memory:
@@ -243,6 +146,9 @@ pub struct PhysicalDeviceFeatures {
     vulkan_memory_model: Option<vk::PhysicalDeviceVulkanMemoryModelFeaturesKHR<'static>>,
 
     shader_draw_parameters: Option<vk::PhysicalDeviceShaderDrawParametersFeatures<'static>>,
+
+    /// Starling: features provided by `VK_KHR_fragment_shading_rate`.
+    fragment_shading_rate: Option<vk::PhysicalDeviceFragmentShadingRateFeaturesKHR<'static>>,
 }
 
 impl PhysicalDeviceFeatures {
@@ -295,9 +201,6 @@ impl PhysicalDeviceFeatures {
         if let Some(ref mut feature) = self.ray_tracing_pipeline {
             info = info.push_next(feature);
         }
-        if let Some(ref mut feature) = self.ray_tracing_invocation_reorder {
-            info = info.push_next(feature);
-        }
         if let Some(ref mut feature) = self.shader_atomic_int64 {
             info = info.push_next(feature);
         }
@@ -335,6 +238,9 @@ impl PhysicalDeviceFeatures {
             info = info.push_next(feature);
         }
         if let Some(ref mut feature) = self.shader_draw_parameters {
+            info = info.push_next(feature);
+        }
+        if let Some(ref mut feature) = self.fragment_shading_rate {
             info = info.push_next(feature);
         }
         info
@@ -463,7 +369,6 @@ impl PhysicalDeviceFeatures {
                 //.shader_resource_residency(requested_features.contains(wgt::Features::SHADER_RESOURCE_RESIDENCY))
                 .geometry_shader(requested_features.contains(wgt::Features::PRIMITIVE_INDEX))
                 .depth_clamp(requested_features.contains(wgt::Features::DEPTH_CLIP_CONTROL))
-                .depth_bias_clamp(downlevel_flags.contains(wgt::DownlevelFlags::DEPTH_BIAS_CLAMP))
                 .dual_src_blend(requested_features.contains(wgt::Features::DUAL_SOURCE_BLENDING)),
             descriptor_indexing: if requested_features.intersects(INDEXING_FEATURES) {
                 Some(
@@ -586,23 +491,8 @@ impl PhysicalDeviceFeatures {
             ray_tracing_pipeline: if enabled_extensions.contains(&khr::ray_tracing_pipeline::NAME) {
                 Some(
                     vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::default()
-                        .ray_tracing_pipeline(true)
-                        .ray_tracing_pipeline_trace_rays_indirect(
-                            requested_features.contains(
-                                wgt::Features::EXPERIMENTAL_RAY_TRACING_PIPELINES_INDIRECT,
-                            ),
-                        ),
+                        .ray_tracing_pipeline(true),
                 )
-            } else {
-                None
-            },
-            ray_tracing_invocation_reorder: if enabled_extensions
-                .contains(&ray_tracing_invocation_reorder::NAME)
-            {
-                Some(ray_tracing_invocation_reorder::FeaturesEXT {
-                    ray_tracing_invocation_reorder: vk::TRUE,
-                    ..Default::default()
-                })
             } else {
                 None
             },
@@ -717,15 +607,24 @@ impl PhysicalDeviceFeatures {
                 None
             },
             portability_subset: if enabled_extensions.contains(&khr::portability_subset::NAME) {
-                let image_view_format_swizzle_needed =
-                    requested_features.intersects(wgt::Features::TEXTURE_COMPONENT_SWIZZLE);
                 let multisample_array_needed =
                     requested_features.intersects(wgt::Features::MULTISAMPLE_ARRAY);
 
                 Some(
                     vk::PhysicalDevicePortabilitySubsetFeaturesKHR::default()
-                        .image_view_format_swizzle(image_view_format_swizzle_needed)
                         .multisample_array_image(multisample_array_needed),
+                )
+            } else {
+                None
+            },
+            fragment_shading_rate: if enabled_extensions.contains(&khr::fragment_shading_rate::NAME)
+                && phd_features
+                    .fragment_shading_rate
+                    .is_some_and(|f| f.pipeline_fragment_shading_rate != 0)
+            {
+                Some(
+                    vk::PhysicalDeviceFragmentShadingRateFeaturesKHR::default()
+                        .pipeline_fragment_shading_rate(true),
                 )
             } else {
                 None
@@ -787,46 +686,35 @@ impl PhysicalDeviceFeatures {
     ) -> (wgt::Features, wgt::DownlevelFlags) {
         use wgt::{DownlevelFlags as Df, Features as F};
         let mut features = F::empty()
+            | F::MAPPABLE_PRIMARY_BUFFERS
+            | F::IMMEDIATES
             | F::ADDRESS_MODE_CLAMP_TO_BORDER
             | F::ADDRESS_MODE_CLAMP_TO_ZERO
+            | F::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
             | F::CLEAR_TEXTURE
-            | F::IMMEDIATES
-            | F::MAPPABLE_PRIMARY_BUFFERS
-            | F::MEMORY_DECORATION_COHERENT
-            | F::MEMORY_DECORATION_VOLATILE
-            | F::PASSTHROUGH_SHADERS
             | F::PIPELINE_CACHE
             | F::SHADER_EARLY_DEPTH_TEST
-            | F::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
             | F::TEXTURE_ATOMIC
-            | F::UNRESTRICTED_BYTES_PER_ROW;
+            | F::PASSTHROUGH_SHADERS
+            | F::MEMORY_DECORATION_COHERENT
+            | F::MEMORY_DECORATION_VOLATILE;
 
-        let mut dl_flags = Df::empty()
-            | Df::ARBITRARY_BINDING_VIEW_DIMENSIONS
+        let mut dl_flags = Df::COMPUTE_SHADERS
             | Df::BASE_VERTEX
-            | Df::BUFFER_BINDINGS_NOT_16_BYTE_ALIGNED
-            | Df::COMPARISON_SAMPLERS
-            | Df::COMPUTE_SHADERS
-            | Df::DEPTH_TEXTURE_AND_BUFFER_COPIES
-            | Df::FRAGMENT_STORAGE
-            | Df::INDIRECT_EXECUTION
-            | Df::LINEAR_INTERPOLATION
-            | Df::MSL2_1
-            | Df::NONBLOCKING_QUERY_RESOLVE
+            | Df::READ_ONLY_DEPTH_STENCIL
             | Df::NON_POWER_OF_TWO_MIPMAPPED_TEXTURES
-            | Df::UNRESTRICTED_EXTERNAL_TEXTURE_COPIES
-            | Df::UNRESTRICTED_INDEX_BUFFER
+            | Df::COMPARISON_SAMPLERS
             | Df::VERTEX_STORAGE
-            | Df::VIEW_FORMATS;
-
-        // `VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL`
-        // and `VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL`
-        // is required for separate read-only depth stencil.
-        dl_flags.set(
-            Df::READ_ONLY_DEPTH_STENCIL,
-            caps.device_api_version >= vk::API_VERSION_1_1
-                || caps.supports_extension(khr::maintenance2::NAME),
-        );
+            | Df::FRAGMENT_STORAGE
+            | Df::DEPTH_TEXTURE_AND_BUFFER_COPIES
+            | Df::BUFFER_BINDINGS_NOT_16_BYTE_ALIGNED
+            | Df::UNRESTRICTED_INDEX_BUFFER
+            | Df::INDIRECT_EXECUTION
+            | Df::VIEW_FORMATS
+            | Df::UNRESTRICTED_EXTERNAL_TEXTURE_COPIES
+            | Df::NONBLOCKING_QUERY_RESOLVE
+            | Df::SHADER_F16_IN_F32
+            | Df::MSL2_1;
 
         dl_flags.set(
             Df::SURFACE_VIEW_FORMATS,
@@ -1118,22 +1006,6 @@ impl PhysicalDeviceFeatures {
                         // Same reason as for ray queries.
                         | F::EXTENDED_ACCELERATION_STRUCTURE_VERTEX_FORMATS,
             );
-
-            // Hit objects only exist in ray tracing pipeline stages, so this is of no use
-            // without `EXPERIMENTAL_RAY_TRACING_PIPELINES`.
-            if let Some(ref reorder) = self.ray_tracing_invocation_reorder {
-                features.set(
-                    F::EXPERIMENTAL_RAY_TRACING_INVOCATION_REORDER,
-                    reorder.ray_tracing_invocation_reorder != 0,
-                );
-            }
-
-            if let Some(ref ray_tracing_pipeline) = self.ray_tracing_pipeline {
-                features.set(
-                    F::EXPERIMENTAL_RAY_TRACING_PIPELINES_INDIRECT,
-                    ray_tracing_pipeline.ray_tracing_pipeline_trace_rays_indirect != 0,
-                );
-            }
         }
 
         let rg11b10ufloat_renderable = supports_format(
@@ -1192,6 +1064,25 @@ impl PhysicalDeviceFeatures {
         }
 
         features.set(
+            F::VULKAN_GOOGLE_DISPLAY_TIMING,
+            caps.supports_extension(google::display_timing::NAME),
+        );
+
+        features.set(
+            F::VULKAN_EXTERNAL_MEMORY_WIN32,
+            caps.supports_extension(khr::external_memory_win32::NAME),
+        );
+        features.set(
+            F::VULKAN_EXTERNAL_MEMORY_FD,
+            caps.supports_extension(khr::external_memory_fd::NAME),
+        );
+        features.set(
+            F::VULKAN_EXTERNAL_MEMORY_DMA_BUF,
+            caps.supports_extension(khr::external_memory_fd::NAME)
+                && caps.supports_extension(ext::external_memory_dma_buf::NAME)
+                && caps.supports_extension(ext::image_drm_format_modifier::NAME),
+        );
+        features.set(
             F::EXPERIMENTAL_MESH_SHADER,
             caps.supports_extension(ext::mesh_shader::NAME),
         );
@@ -1208,18 +1099,11 @@ impl PhysicalDeviceFeatures {
 
         // Not supported by default by `VK_KHR_portability_subset`, which we use on apple platforms.
         features.set(
-            F::TEXTURE_COMPONENT_SWIZZLE,
-            self.portability_subset
-                .map(|p| p.image_view_format_swizzle == vk::TRUE)
-                .unwrap_or(true),
-        );
-        features.set(
             F::MULTISAMPLE_ARRAY,
             self.portability_subset
                 .map(|p| p.multisample_array_image == vk::TRUE)
                 .unwrap_or(true),
         );
-
         // Enable cooperative matrix if any configuration is supported. The SPIR-V
         // we emit for it uses `Device`-scope atomics under the Vulkan memory model,
         // so the device must also support `vulkanMemoryModelDeviceScope`, otherwise
@@ -1238,12 +1122,6 @@ impl PhysicalDeviceFeatures {
             self.shader_draw_parameters
                 .is_some_and(|a| a.shader_draw_parameters != 0)
                 || caps.supports_extension(c"VK_KHR_shader_draw_parameters"),
-        );
-
-        features.set(
-            F::DEBUG_PRINTF,
-            caps.device_api_version >= vk::API_VERSION_1_3
-                || caps.supports_extension(khr::shader_non_semantic_info::NAME),
         );
 
         (features, dl_flags)
@@ -1289,10 +1167,6 @@ pub struct PhysicalDeviceProperties {
     maintenance_4: Option<vk::PhysicalDeviceMaintenance4Properties<'static>>,
 
     /// Additional `vk::PhysicalDevice` properties from the
-    /// `VK_KHR_maintenance5` extension, promoted to Vulkan 1.4.
-    maintenance_5: Option<vk::PhysicalDeviceMaintenance5PropertiesKHR<'static>>,
-
-    /// Additional `vk::PhysicalDevice` properties from the
     /// `VK_EXT_descriptor_indexing` extension, promoted to Vulkan 1.2.
     descriptor_indexing: Option<vk::PhysicalDeviceDescriptorIndexingPropertiesEXT<'static>>,
 
@@ -1303,10 +1177,6 @@ pub struct PhysicalDeviceProperties {
     /// Additional `vk::PhysicalDevice` properties from the
     /// `VK_KHR_ray_tracing_pipeline` extension.
     ray_tracing_pipeline: Option<vk::PhysicalDeviceRayTracingPipelinePropertiesKHR<'static>>,
-
-    /// Additional `vk::PhysicalDevice` properties from the
-    /// `VK_EXT_ray_tracing_invocation_reorder` extension.
-    ray_tracing_invocation_reorder: Option<ray_tracing_invocation_reorder::PropertiesEXT>,
 
     /// Additional `vk::PhysicalDevice` properties from the
     /// `VK_KHR_driver_properties` extension, promoted to Vulkan 1.2.
@@ -1333,10 +1203,6 @@ pub struct PhysicalDeviceProperties {
 
     /// `VK_EXT_pci_bus_info` extension.
     pci_bus_info: Option<vk::PhysicalDevicePCIBusInfoPropertiesEXT<'static>>,
-
-    /// Device identity properties from Vulkan 1.1, including the device LUID used to
-    /// match the Vulkan physical device against a DXGI adapter for interop.
-    id: Option<vk::PhysicalDeviceIDProperties<'static>>,
 
     /// The device API version.
     ///
@@ -1448,16 +1314,20 @@ impl PhysicalDeviceProperties {
                 extensions.push(khr::shader_float16_int8::NAME);
             }
 
-            // `SPV_EXT_mesh_shader`, `SPV_KHR_ray_tracing` and
-            // `SPV_EXT_shader_invocation_reorder` all require SPIR-V 1.4.
-            if requested_features
-                .intersects(wgt::Features::EXPERIMENTAL_MESH_SHADER | RAY_TRACING_PIPELINE_FEATURES)
-            {
+            if requested_features.intersects(wgt::Features::EXPERIMENTAL_MESH_SHADER) {
                 extensions.push(khr::spirv_1_4::NAME);
             }
 
             //extensions.push(khr::sampler_mirror_clamp_to_edge::NAME);
             //extensions.push(ext::sampler_filter_minmax::NAME);
+        }
+
+        // Starling: only when asked, while it is being measured.
+        if self.device_api_version >= vk::API_VERSION_1_2
+            && std::env::var_os("HORIZON_PACK_VRS").is_some()
+            && self.supports_extension(khr::fragment_shading_rate::NAME)
+        {
+            extensions.push(khr::fragment_shading_rate::NAME);
         }
 
         if self.device_api_version < vk::API_VERSION_1_3 {
@@ -1480,49 +1350,11 @@ impl PhysicalDeviceProperties {
             if self.supports_extension(khr::shader_integer_dot_product::NAME) {
                 extensions.push(khr::shader_integer_dot_product::NAME);
             }
-
-            // Optional `VK_KHR_dynamic_rendering`.
-            // Depends on:
-            // - `VK_KHR_get_physical_device_properties2` or Vulkan 1.1, and `VK_KHR_depth_stencil_resolve`
-            // - or Vulkan 1.2
-            //
-            // We only check Vulkan 1.2 for now, as `VK_KHR_depth_stencil_resolve`
-            // also depends a bunch of extensions.
-            if self.device_api_version >= vk::API_VERSION_1_2
-                && self.supports_extension(khr::dynamic_rendering::NAME)
-            {
-                extensions.push(khr::dynamic_rendering::NAME);
-            }
-
-            // Optional `VK_KHR_load_store_op_none`
-            if self.supports_extension(khr::load_store_op_none::NAME) {
-                extensions.push(khr::load_store_op_none::NAME);
-            }
-
-            // Optional `VK_QCOM_render_pass_store_ops`
-            if self.supports_extension(ash::qcom::render_pass_store_ops::NAME) {
-                extensions.push(ash::qcom::render_pass_store_ops::NAME);
-            }
-
-            // Optional `VK_EXT_load_store_op_none`
-            if self.supports_extension(ext::load_store_op_none::NAME) {
-                extensions.push(ext::load_store_op_none::NAME);
-            }
-
-            // Require `VK_KHR_shader_non_semantic_info` if the associated feature was requested
-            if requested_features.contains(wgt::Features::DEBUG_PRINTF) {
-                extensions.push(khr::shader_non_semantic_info::NAME);
-            }
         }
 
         // Optional `VK_KHR_swapchain_mutable_format`
         if self.supports_extension(khr::swapchain_mutable_format::NAME) {
             extensions.push(khr::swapchain_mutable_format::NAME);
-        }
-
-        // Optional `VK_KHR_incremental_present`
-        if self.supports_extension(khr::incremental_present::NAME) {
-            extensions.push(khr::incremental_present::NAME);
         }
 
         // Optional `VK_EXT_robustness2`
@@ -1533,11 +1365,6 @@ impl PhysicalDeviceProperties {
         // Optional `VK_KHR_external_memory_win32`
         if self.supports_extension(khr::external_memory_win32::NAME) {
             extensions.push(khr::external_memory_win32::NAME);
-        }
-
-        // Optional `VK_KHR_external_semaphore_win32`
-        if self.supports_extension(khr::external_semaphore_win32::NAME) {
-            extensions.push(khr::external_semaphore_win32::NAME);
         }
 
         // Optional `VK_KHR_external_memory_fd`
@@ -1555,11 +1382,6 @@ impl PhysicalDeviceProperties {
             extensions.push(ext::image_drm_format_modifier::NAME);
         }
 
-        // Optional `VK_GOOGLE_display_timing`
-        if self.supports_extension(google::display_timing::NAME) {
-            extensions.push(google::display_timing::NAME);
-        }
-
         // Optional `VK_EXT_memory_budget`
         if self.supports_extension(ext::memory_budget::NAME) {
             extensions.push(ext::memory_budget::NAME);
@@ -1575,9 +1397,10 @@ impl PhysicalDeviceProperties {
         }
 
         // Require `VK_KHR_deferred_host_operations`, `VK_KHR_acceleration_structure` `VK_KHR_buffer_device_address` (for acceleration structures) if either `EXPERIMENTAL_RAY_QUERY` or `EXPERIMENTAL_RAY_TRACING_PIPELINES` were requested.
-        if requested_features
-            .intersects(wgt::Features::EXPERIMENTAL_RAY_QUERY | RAY_TRACING_PIPELINE_FEATURES)
-        {
+        if requested_features.intersects(
+            wgt::Features::EXPERIMENTAL_RAY_QUERY
+                | wgt::Features::EXPERIMENTAL_RAY_TRACING_PIPELINES,
+        ) {
             extensions.push(khr::deferred_host_operations::NAME);
             extensions.push(khr::acceleration_structure::NAME);
             extensions.push(khr::buffer_device_address::NAME);
@@ -1588,16 +1411,9 @@ impl PhysicalDeviceProperties {
             extensions.push(khr::ray_query::NAME);
         }
 
-        // Require `VK_KHR_ray_tracing_pipeline` if `EXPERIMENTAL_RAY_TRACING_PIPELINES` was
-        // requested, or `EXPERIMENTAL_RAY_TRACING_INVOCATION_REORDER`, which depends on it.
-        if requested_features.intersects(RAY_TRACING_PIPELINE_FEATURES) {
+        // Require `VK_KHR_ray_tracing_pipeline` if `EXPERIMENTAL_RAY_TRACING_PIPELINES` was requested
+        if requested_features.contains(wgt::Features::EXPERIMENTAL_RAY_TRACING_PIPELINES) {
             extensions.push(khr::ray_tracing_pipeline::NAME);
-        }
-
-        // Require `VK_EXT_ray_tracing_invocation_reorder` if
-        // `EXPERIMENTAL_RAY_TRACING_INVOCATION_REORDER` was requested.
-        if requested_features.contains(wgt::Features::EXPERIMENTAL_RAY_TRACING_INVOCATION_REORDER) {
-            extensions.push(ray_tracing_invocation_reorder::NAME);
         }
 
         if requested_features.contains(wgt::Features::EXPERIMENTAL_RAY_HIT_VERTEX_RETURN) {
@@ -1633,6 +1449,11 @@ impl PhysicalDeviceProperties {
         // Require `VK_EXT_shader_atomic_float` if the associated feature was requested
         if requested_features.contains(wgt::Features::SHADER_FLOAT32_ATOMIC) {
             extensions.push(ext::shader_atomic_float::NAME);
+        }
+
+        // Require VK_GOOGLE_display_timing if the associated feature was requested
+        if requested_features.contains(wgt::Features::VULKAN_GOOGLE_DISPLAY_TIMING) {
+            extensions.push(google::display_timing::NAME);
         }
 
         if requested_features.contains(wgt::Features::EXPERIMENTAL_MESH_SHADER) {
@@ -1916,12 +1737,8 @@ impl PhysicalDeviceProperties {
                 .max_descriptor_set_storage_buffers_dynamic,
             max_samplers_per_shader_stage,
             max_sampled_textures_per_shader_stage,
-            max_storage_buffers_per_shader_stage,
-            max_storage_buffers_in_vertex_stage: 0,
-            max_storage_buffers_in_fragment_stage: 0,
             max_storage_textures_per_shader_stage,
-            max_storage_textures_in_vertex_stage: 0,
-            max_storage_textures_in_fragment_stage: 0,
+            max_storage_buffers_per_shader_stage,
             max_uniform_buffers_per_shader_stage,
             max_vertex_buffers: limits.max_vertex_input_bindings,
             max_buffer_size,
@@ -2078,9 +1895,6 @@ impl super::InstanceShared {
                     || capabilities.supports_extension(khr::maintenance3::NAME);
                 let supports_maintenance4 = capabilities.device_api_version >= vk::API_VERSION_1_3
                     || capabilities.supports_extension(khr::maintenance4::NAME);
-                let supports_maintenance5 = capabilities.device_api_version
-                    >= vk::make_api_version(0, 1, 4, 0) // TODO: Use `vk::API_VERSION_1_4` after `ash` is updated.
-                    || capabilities.supports_extension(khr::maintenance5::NAME);
                 let supports_descriptor_indexing = capabilities.device_api_version
                     >= vk::API_VERSION_1_2
                     || capabilities.supports_extension(ext::descriptor_indexing::NAME);
@@ -2100,9 +1914,6 @@ impl super::InstanceShared {
                 let supports_ray_tracing_pipeline =
                     capabilities.supports_extension(khr::ray_tracing_pipeline::NAME);
 
-                let supports_ray_tracing_invocation_reorder =
-                    capabilities.supports_extension(ray_tracing_invocation_reorder::NAME);
-
                 let supports_mesh_shader = capabilities.supports_extension(ext::mesh_shader::NAME);
 
                 let mut properties2 = vk::PhysicalDeviceProperties2KHR::default();
@@ -2117,13 +1928,6 @@ impl super::InstanceShared {
                     let next = capabilities
                         .maintenance_4
                         .insert(vk::PhysicalDeviceMaintenance4Properties::default());
-                    properties2 = properties2.push_next(next);
-                }
-
-                if supports_maintenance5 {
-                    let next = capabilities
-                        .maintenance_5
-                        .insert(vk::PhysicalDeviceMaintenance5PropertiesKHR::default());
                     properties2 = properties2.push_next(next);
                 }
 
@@ -2145,13 +1949,6 @@ impl super::InstanceShared {
                     let next = capabilities
                         .ray_tracing_pipeline
                         .insert(vk::PhysicalDeviceRayTracingPipelinePropertiesKHR::default());
-                    properties2 = properties2.push_next(next);
-                }
-
-                if supports_ray_tracing_invocation_reorder {
-                    let next = capabilities
-                        .ray_tracing_invocation_reorder
-                        .insert(ray_tracing_invocation_reorder::PropertiesEXT::default());
                     properties2 = properties2.push_next(next);
                 }
 
@@ -2201,13 +1998,6 @@ impl super::InstanceShared {
                     let next = capabilities
                         .multiview
                         .insert(vk::PhysicalDeviceMultiviewProperties::default());
-                    properties2 = properties2.push_next(next);
-                }
-
-                if capabilities.device_api_version >= vk::API_VERSION_1_1 {
-                    let next = capabilities
-                        .id
-                        .insert(vk::PhysicalDeviceIDProperties::default());
                     properties2 = properties2.push_next(next);
                 }
 
@@ -2337,6 +2127,13 @@ impl super::InstanceShared {
                 features2 = features2.push_next(next);
             }
 
+            if capabilities.supports_extension(khr::fragment_shading_rate::NAME) {
+                let next = features
+                    .fragment_shading_rate
+                    .insert(vk::PhysicalDeviceFragmentShadingRateFeaturesKHR::default());
+                features2 = features2.push_next(next);
+            }
+
             if capabilities.supports_extension(khr::_16bit_storage::NAME) {
                 let next = features
                     ._16bit_storage
@@ -2350,24 +2147,10 @@ impl super::InstanceShared {
                 features2 = features2.push_next(next);
             }
 
-            if capabilities.supports_extension(khr::ray_tracing_pipeline::NAME) {
-                let next = features
-                    .ray_tracing_pipeline
-                    .insert(vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::default());
-                features2 = features2.push_next(next);
-            }
-
             if capabilities.supports_extension(khr::ray_tracing_position_fetch::NAME) {
                 let next = features
                     .position_fetch
                     .insert(vk::PhysicalDeviceRayTracingPositionFetchFeaturesKHR::default());
-                features2 = features2.push_next(next);
-            }
-
-            if capabilities.supports_extension(ray_tracing_invocation_reorder::NAME) {
-                let next = features
-                    .ray_tracing_invocation_reorder
-                    .insert(ray_tracing_invocation_reorder::FeaturesEXT::default());
                 features2 = features2.push_next(next);
             }
 
@@ -2555,17 +2338,6 @@ impl super::Instance {
                 super::Workarounds::FORCE_FILL_BUFFER_WITH_SIZE_GREATER_4096_ALIGNED_OFFSET_16,
                 phd_capabilities.properties.vendor_id == db::nvidia::VENDOR,
             );
-            workarounds.set(
-                super::Workarounds::POLYFILL_MESH_TASK_WORKGROUP_ZERO_INIT,
-                phd_capabilities.is_driver(vk::DriverId::AMD_PROPRIETARY),
-            );
-            // Matched by driver ID rather than vendor ID: Mesa's PanVK also reports Arm's
-            // vendor ID and is not affected.
-            workarounds.set(
-                super::Workarounds::DISABLE_TIMELINE_SEMAPHORES,
-                phd_capabilities.is_driver(vk::DriverId::ARM_PROPRIETARY)
-                    && arm_driver_leaks_timeline_semaphores(&info.driver_info),
-            );
         };
 
         if let Some(driver) = phd_capabilities.driver {
@@ -2625,6 +2397,15 @@ impl super::Instance {
             queue_family_properties,
         );
 
+        if phd_capabilities.is_driver(vk::DriverId::MESA_LLVMPIPE) {
+            // The `F16_IN_F32` instructions do not normally require native `F16` support, but on
+            // llvmpipe, they do.
+            downlevel_flags.set(
+                wgt::DownlevelFlags::SHADER_F16_IN_F32,
+                available_features.contains(wgt::Features::SHADER_F16),
+            );
+        }
+
         downlevel_flags.set(
             wgt::DownlevelFlags::TEXTURE_COMPRESSION,
             available_features.contains(wgt::Features::TEXTURE_COMPRESSION_BC)
@@ -2645,21 +2426,12 @@ impl super::Instance {
         let private_caps = super::PrivateCapabilities {
             image_view_usage: phd_capabilities.device_api_version >= vk::API_VERSION_1_1
                 || phd_capabilities.supports_extension(khr::maintenance2::NAME),
-            // Two proprietary drivers advertise timeline semaphores that we can't rely on:
-            // - VeriSilicon's, as on NXP's i.MX 8 SoCs, crashes in `vkQueueSubmit` with them.
-            //   It reports `VK_DRIVER_ID_MESA_RADV` as its driver ID, so only the vendor ID
-            //   identifies it.
-            // - Imagination's, as on TI's AM62P, sometimes returns from `vkWaitSemaphores`
-            //   while `vkGetSemaphoreCounterValue` still reports a lower value.
-            timeline_semaphores: phd_capabilities.properties.vendor_id != db::verisilicon::VENDOR
-                && !phd_capabilities.is_driver(vk::DriverId::IMAGINATION_PROPRIETARY)
-                && !workarounds.contains(super::Workarounds::DISABLE_TIMELINE_SEMAPHORES)
-                && match phd_features.timeline_semaphore {
-                    Some(features) => features.timeline_semaphore == vk::TRUE,
-                    None => phd_features
-                        .timeline_semaphore
-                        .is_some_and(|ext| ext.timeline_semaphore != 0),
-                },
+            timeline_semaphores: match phd_features.timeline_semaphore {
+                Some(features) => features.timeline_semaphore == vk::TRUE,
+                None => phd_features
+                    .timeline_semaphore
+                    .is_some_and(|ext| ext.timeline_semaphore != 0),
+            },
             texture_d24: supports_format(
                 &self.shared.raw,
                 phd,
@@ -2685,17 +2457,14 @@ impl super::Instance {
             max_draw_indirect_count: phd_capabilities.properties.limits.max_draw_indirect_count,
             non_coherent_map_mask: phd_capabilities.properties.limits.non_coherent_atom_size - 1,
             can_present: true,
-            device_luid: phd_capabilities
-                .id
-                .and_then(|id| (id.device_luid_valid == vk::TRUE).then_some(id.device_luid)),
             //TODO: make configurable
             robust_buffer_access: phd_features.core.robust_buffer_access != 0,
-            robust_image_access: phd_features
-                .robustness2
-                .is_some_and(|f| f.robust_image_access2 != 0)
-                || phd_features
+            robust_image_access: match phd_features.robustness2 {
+                Some(ref f) => f.robust_image_access2 != 0,
+                None => phd_features
                     .image_robustness
                     .is_some_and(|ext| ext.robust_image_access != 0),
+            },
             robust_buffer_access2: has_robust_buffer_access2,
             robust_image_access2: phd_features
                 .robustness2
@@ -2717,25 +2486,17 @@ impl super::Instance {
             shader_int8: phd_features
                 .shader_float16_int8
                 .is_some_and(|features| features.shader_int8 != 0),
+            pipeline_fragment_shading_rate: std::env::var_os("HORIZON_PACK_VRS").is_some()
+                && phd_capabilities.device_api_version >= vk::API_VERSION_1_2
+                && phd_features
+                    .fragment_shading_rate
+                    .is_some_and(|f| f.pipeline_fragment_shading_rate != 0),
             multiview_instance_index_limit: phd_capabilities
                 .multiview
                 .map(|a| a.max_multiview_instance_index)
                 .unwrap_or(0),
             scratch_buffer_alignment: alignments.ray_tracing_scratch_buffer_alignment,
-            depth_stencil_swizzle_one_support: phd_capabilities
-                .maintenance_5
-                .map(|maintenance_5| maintenance_5.depth_stencil_swizzle_one_support == vk::TRUE)
-                .unwrap_or(false),
             ray_tracing_pipeline_group_data_size: alignments.ray_tracing_pipeline_group_data_size,
-            shader_binding_table_alignment: alignments.ray_tracing_pipeline_data_offset_alignment,
-            store_op_none: phd_capabilities.device_api_version >= vk::API_VERSION_1_3
-                || (phd_capabilities.device_api_version >= vk::API_VERSION_1_2
-                    && phd_capabilities.supports_extension(khr::dynamic_rendering::NAME))
-                || phd_capabilities.supports_extension(khr::load_store_op_none::NAME)
-                || phd_capabilities.supports_extension(ash::qcom::render_pass_store_ops::NAME)
-                || phd_capabilities.supports_extension(ext::load_store_op_none::NAME),
-            incremental_present: phd_capabilities
-                .supports_extension(khr::incremental_present::NAME),
         };
         let capabilities = crate::Capabilities {
             limits: phd_capabilities.to_wgpu_limits(),
@@ -2746,17 +2507,6 @@ impl super::Instance {
                 shader_model: wgt::ShaderModel::Sm5, //TODO?
             },
             cooperative_matrix_properties: phd_capabilities.cooperative_matrix_properties.clone(),
-            ray_tracing_invocation_reorder_mode: match phd_capabilities
-                .ray_tracing_invocation_reorder
-            {
-                Some(properties)
-                    if available_features
-                        .contains(wgt::Features::EXPERIMENTAL_RAY_TRACING_INVOCATION_REORDER) =>
-                {
-                    properties.mode()
-                }
-                _ => wgt::RayTracingInvocationReorderMode::None,
-            },
         };
 
         let adapter = super::Adapter {
@@ -2773,15 +2523,6 @@ impl super::Instance {
             downlevel_flags,
             private_caps,
             workarounds,
-        };
-
-        let available_features = if crate::auxil::supports_core_features_and_limits(
-            &capabilities.limits,
-            &capabilities.downlevel,
-        ) {
-            available_features | wgt::Features::CORE_FEATURES_AND_LIMITS
-        } else {
-            available_features
         };
 
         Some(crate::ExposedAdapter {
@@ -2883,14 +2624,6 @@ impl super::Adapter {
                     .get_physical_device_memory_properties(self.raw)
             }
         };
-        let queue_flags = unsafe {
-            self.instance
-                .raw
-                .get_physical_device_queue_family_properties(self.raw)
-                .get(family_index as usize)
-                .map(|queue_family_properties| queue_family_properties.queue_flags)
-                .ok_or(crate::DeviceError::Unexpected)?
-        };
         let memory_types = &mem_properties.memory_types_as_slice();
         let valid_ash_memory_types = memory_types.iter().enumerate().fold(0, |u, (i, mem)| {
             if self.known_memory_flags.contains(mem.property_flags) {
@@ -2969,24 +2702,6 @@ impl super::Adapter {
         } else {
             None
         };
-        let external_memory_win32_fn =
-            if enabled_extensions.contains(&khr::external_memory_win32::NAME) {
-                Some(khr::external_memory_win32::Device::new(
-                    &self.instance.raw,
-                    &raw_device,
-                ))
-            } else {
-                None
-            };
-        let external_semaphore_win32_fn =
-            if enabled_extensions.contains(&khr::external_semaphore_win32::NAME) {
-                Some(khr::external_semaphore_win32::Device::new(
-                    &self.instance.raw,
-                    &raw_device,
-                ))
-            } else {
-                None
-            };
 
         let naga_options = {
             use naga::back::spv;
@@ -3058,10 +2773,6 @@ impl super::Adapter {
                 capabilities.push(spv::Capability::Float16);
             }
 
-            if features.contains(wgt::Features::SHADER_F64) {
-                capabilities.push(spv::Capability::Float64);
-            }
-
             if features.contains(wgt::Features::SHADER_I16) {
                 capabilities.push(spv::Capability::Int16);
             }
@@ -3129,9 +2840,6 @@ impl super::Adapter {
             if features.contains(wgt::Features::EXPERIMENTAL_RAY_HIT_VERTEX_RETURN) {
                 capabilities.push(spv::Capability::RayQueryPositionFetchKHR)
             }
-            if features.contains(wgt::Features::EXPERIMENTAL_RAY_TRACING_INVOCATION_REORDER) {
-                capabilities.push(spv::Capability::ShaderInvocationReorderEXT);
-            }
             if features.contains(wgt::Features::EXPERIMENTAL_MESH_SHADER) {
                 capabilities.push(spv::Capability::MeshShadingEXT);
             }
@@ -3154,23 +2862,14 @@ impl super::Adapter {
                 capabilities.extend(&[spv::Capability::Int8]);
             }
             spv::Options {
-                lang_version: {
+                lang_version: match self.phd_capabilities.device_api_version {
                     // Use maximum supported SPIR-V version according to
                     // <https://github.com/KhronosGroup/Vulkan-Docs/blob/19b7651/appendices/spirvenv.adoc?plain=1#L21-L40>.
-                    let version = match self.phd_capabilities.device_api_version {
-                        vk::API_VERSION_1_0..vk::API_VERSION_1_1 => (1, 0),
-                        vk::API_VERSION_1_1..vk::API_VERSION_1_2 => (1, 3),
-                        vk::API_VERSION_1_2..vk::API_VERSION_1_3 => (1, 5),
-                        vk::API_VERSION_1_3.. => (1, 6),
-                        _ => unreachable!(),
-                    };
-                    // `VK_KHR_spirv_1_4` raises that ceiling on pre-1.2 devices, which
-                    // both mesh shaders and ray tracing pipelines need it to do.
-                    if enabled_extensions.contains(&khr::spirv_1_4::NAME) {
-                        version.max((1, 4))
-                    } else {
-                        version
-                    }
+                    vk::API_VERSION_1_0..vk::API_VERSION_1_1 => (1, 0),
+                    vk::API_VERSION_1_1..vk::API_VERSION_1_2 => (1, 3),
+                    vk::API_VERSION_1_2..vk::API_VERSION_1_3 => (1, 5),
+                    vk::API_VERSION_1_3.. => (1, 6),
+                    _ => unreachable!(),
                 },
                 flags,
                 capabilities: Some(capabilities.iter().cloned().collect()),
@@ -3241,11 +2940,30 @@ impl super::Adapter {
                 .map_err(super::map_host_device_oom_err)?
         };
 
+        // Horizon: the pipelines an earlier run compiled, when the application keeps them
+        // (`disk_cache::set_file`). Data the driver turns down starts an empty cache instead.
+        let fallback_pipeline_cache = if super::disk_cache::enabled() {
+            let seed = super::disk_cache::seed(&self.phd_capabilities.properties);
+            let seeded = seed.as_deref().and_then(|data| {
+                let info = vk::PipelineCacheCreateInfo::default().initial_data(data);
+                unsafe { raw_device.create_pipeline_cache(&info, None) }.ok()
+            });
+            seeded
+                .or_else(|| {
+                    unsafe {
+                        raw_device
+                            .create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)
+                    }
+                    .ok()
+                })
+                .unwrap_or(vk::PipelineCache::null())
+        } else {
+            vk::PipelineCache::null()
+        };
+
         let shared = Arc::new(super::DeviceShared {
-            reached: Default::default(),
             raw: raw_device,
             family_index,
-            queue_flags,
             queue_index,
             raw_queue,
             drop_guard,
@@ -3260,8 +2978,6 @@ impl super::Adapter {
                 ray_tracing_pipelines: ray_tracing_pipeline_fns,
                 mesh_shading: mesh_shading_fns,
                 external_memory_fd: external_memory_fd_fn,
-                external_memory_win32: external_memory_win32_fn,
-                external_semaphore_win32: external_semaphore_win32_fn,
             },
             pipeline_cache_validation_key,
             vendor_id: self.phd_capabilities.properties.vendor_id,
@@ -3278,9 +2994,9 @@ impl super::Adapter {
             texture_identity_factory: super::ResourceIdentityFactory::new(),
             texture_view_identity_factory: super::ResourceIdentityFactory::new(),
             empty_descriptor_set_layout,
-            #[cfg(windows)]
-            dxgi_interop: wgpu_sync::OnceCell::new(),
+            fallback_pipeline_cache,
         });
+        super::disk_cache::register(&shared);
 
         let relay_semaphores = super::RelaySemaphores::new(&shared)?;
 
@@ -3291,20 +3007,21 @@ impl super::Adapter {
             relay_semaphores: Mutex::new(relay_semaphores),
             signal_semaphores: Mutex::new(SemaphoreList::new(SemaphoreListMode::Signal)),
             wait_semaphores: Mutex::new(SemaphoreList::new(SemaphoreListMode::Wait)),
-            next_submit_chain: Mutex::new(None),
         };
 
-        let allocation_sizes = AllocationSizes::from_memory_hints(memory_hints);
+        let allocation_sizes = AllocationSizes::from_memory_hints(memory_hints).into();
 
         let buffer_device_address = enabled_extensions.contains(&khr::buffer_device_address::NAME);
 
-        let mem_allocator = super::MemoryAllocators::new(
-            self.instance.raw.clone(),
-            shared.raw.clone(),
-            self.raw,
-            buffer_device_address,
-            allocation_sizes,
-        )?;
+        let mem_allocator =
+            gpu_allocator::vulkan::Allocator::new(&gpu_allocator::vulkan::AllocatorCreateDesc {
+                instance: self.instance.raw.clone(),
+                device: shared.raw.clone(),
+                physical_device: self.raw,
+                debug_settings: Default::default(),
+                buffer_device_address,
+                allocation_sizes,
+            })?;
 
         let desc_allocator = super::descriptor::DescriptorAllocator::new(
             if let Some(di) = self.phd_capabilities.descriptor_indexing {
@@ -3316,7 +3033,7 @@ impl super::Adapter {
 
         let device = super::Device {
             shared,
-            mem_allocator,
+            mem_allocator: Mutex::new(mem_allocator),
             desc_allocator: Mutex::new(desc_allocator),
             valid_ash_memory_types,
             naga_options,
@@ -3346,10 +3063,11 @@ impl super::Adapter {
         let mut enabled_extensions = self.required_device_extensions(features);
         let mut enabled_phd_features = self.physical_device_features(&enabled_extensions, features);
 
-        let default_family_index = 0;
-        let mut family_infos = vec![vk::DeviceQueueCreateInfo::default()
-            .queue_family_index(default_family_index)
-            .queue_priorities(&[1.0])];
+        let family_index = 0; //TODO
+        let family_info = vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(family_index)
+            .queue_priorities(&[1.0]);
+        let mut family_infos = Vec::from([family_info]);
 
         let mut pre_info = vk::DeviceCreateInfo::default();
 
@@ -3403,7 +3121,7 @@ impl super::Adapter {
                 features,
                 limits,
                 memory_hints,
-                family_infos[0].queue_family_index,
+                family_info.queue_family_index,
                 0,
             )
         }
@@ -3484,18 +3202,6 @@ impl crate::Adapter for super::Adapter {
             Tfc::STORAGE_ATOMIC,
             features.intersects(vk::FormatFeatureFlags::STORAGE_IMAGE_ATOMIC),
         );
-        // Multi-planar images are created with `EXTENDED_USAGE`, so views of
-        // the planes are limited by the plane view formats, not by this format.
-        if format.is_multi_planar_format() && !flags.is_empty() {
-            let plane_caps = |aspect| unsafe {
-                self.texture_format_capabilities(format.aspect_specific_format(aspect).unwrap())
-            };
-            return (flags & (Tfc::COPY_SRC | Tfc::COPY_DST))
-                | (plane_caps(wgt::TextureAspect::Plane0)
-                    & plane_caps(wgt::TextureAspect::Plane1)
-                    & Tfc::VALID_FOR_MULTI_PLANAR);
-        }
-
         // Vulkan is very permissive about MSAA
         flags.set(Tfc::MULTISAMPLE_RESOLVE, !format.is_compressed());
 
@@ -3664,7 +3370,7 @@ fn is_float32_blendable_supported(instance: &ash::Instance, phd: vk::PhysicalDev
     })
 }
 
-pub(super) fn supports_format(
+fn supports_format(
     instance: &ash::Instance,
     phd: vk::PhysicalDevice,
     format: vk::Format,
@@ -3779,27 +3485,6 @@ fn is_intel_igpu_outdated_for_robustness2(capabilities: &PhysicalDevicePropertie
         );
     }
     is_outdated
-}
-
-/// Returns `true` if Arm's proprietary driver can leak memory on timeline semaphore signals.
-///
-/// Arm fixed this in `r46`. Rockchip's `g`-numbered drivers have the fix from `g24` at the latest.
-/// If `driver_info` does not start with `v1.r<N>p` or `v1.g<N>p`, this returns `true`.
-fn arm_driver_leaks_timeline_semaphores(driver_info: &str) -> bool {
-    let Some(release) = driver_info.strip_prefix("v1.") else {
-        return true;
-    };
-    let (fixed_in, rest) = if let Some(rest) = release.strip_prefix('r') {
-        (46, rest)
-    } else if let Some(rest) = release.strip_prefix('g') {
-        (24, rest)
-    } else {
-        return true;
-    };
-    match rest.split_once('p') {
-        Some((number, _)) => number.parse::<u32>().map_or(true, |n| n < fixed_in),
-        None => true,
-    }
 }
 
 /// Convert Vulkan component type to wgt::CooperativeScalarType.
@@ -3919,27 +3604,9 @@ fn query_cooperative_matrix_properties(
         });
     }
 
-    log::debug!(
+    log::info!(
         "Found {} cooperative matrix configurations supported by wgpu",
         result.len()
     );
     result
-}
-
-#[cfg(test)]
-mod tests {
-    use super::arm_driver_leaks_timeline_semaphores as leaks;
-
-    #[test]
-    fn arm_timeline_semaphore_driver_versions() {
-        assert!(leaks("v1.g18p0-01eac0.9e534f339477793d151cc7ab4c27f2c0"));
-        assert!(!leaks("v1.g24p0-00eac0.3c7aec95bbe4cb46ae6709632084ff89"));
-        assert!(leaks(
-            "v1.r44p0-wayland-drm-g310-dmaheap-aarch64-d877e132c-18"
-        ));
-        assert!(!leaks("v1.r46p0-01eac0"));
-        assert!(leaks("?"));
-        assert!(leaks("v1.x50p0"));
-        assert!(leaks("v1.r50"));
-    }
 }

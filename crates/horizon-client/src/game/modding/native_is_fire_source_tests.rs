@@ -1,4 +1,4 @@
-//! `is_fire_source` answered by a block Part (arismoko/horizon#3185): stone keeps a fire burning, netherrack
+//! `is_fire_source` answered by a block Part (#3185): stone keeps a fire burning, netherrack
 //! refuses what the overworld's infiniburn tag gives it, and other blocks leave the tag to answer.
 use super::native_entity_refs::tests::with_game;
 use horizon_core::position::BlockPos;
@@ -28,7 +28,7 @@ impl Hooks for FireSourceMod {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_block_part_decides_whether_it_keeps_a_fire_burning() {
     let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
         "fire_source",

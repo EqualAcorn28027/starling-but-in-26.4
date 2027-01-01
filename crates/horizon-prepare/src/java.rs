@@ -5,7 +5,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 pub struct Jdk {
@@ -14,6 +14,22 @@ pub struct Jdk {
 }
 
 const TIMEOUT: Duration = Duration::from_secs(3600);
+
+/// A Java runtime the program running the preparer supplies (Starling on Android, where no Java
+/// is installed and programs run only from the app's own library folder): its `java` and
+/// `javac`, tried before any other, and the environment every Java command gets.
+pub struct Supplied {
+    pub java: PathBuf,
+    pub javac: PathBuf,
+    pub env: Vec<(String, String)>,
+}
+
+static SUPPLIED: std::sync::OnceLock<Supplied> = std::sync::OnceLock::new();
+
+/// Prepare with `runtime` in this process; false when one was supplied already.
+pub fn supply(runtime: Supplied) -> bool {
+    SUPPLIED.set(runtime).is_ok()
+}
 
 /// Options for every JVM preparing starts (the exporters, the data generator, javac with `-J`).
 /// They are short batch jobs that run side by side: the C2 compiler's background work costs
@@ -28,6 +44,62 @@ pub(crate) const BATCH_OPTIONS: [&str; 2] = ["-XX:TieredStopAtLevel=1", "-XX:+Us
 /// selected" (#10067).
 const JVM_OPTION_VARS: [&str; 3] = ["JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS"];
 
+pub(crate) const SMALL_ANDROID: bool =
+    cfg!(all(target_os = "android", target_pointer_width = "32"));
+
+/// 32-bit Android cannot reserve multi-gigabyte heaps. This is a maximum, not
+/// committed memory; smaller exporter requests keep their original limit.
+pub(crate) fn heap_arg(heap: &str) -> String {
+    heap_for(heap, max_heap_mib())
+}
+
+/// Maximum exporter heap on Android 32-bit; other targets retain their requests.
+/// Below 1.5 GiB, leave more RAM for Android and the installer's renderer.
+pub fn max_heap_mib() -> Option<u64> {
+    if !SMALL_ANDROID {
+        return None;
+    }
+    static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    Some(
+        *LIMIT.get_or_init(|| {
+            small_heap_limit(&fs::read_to_string("/proc/meminfo").unwrap_or_default())
+        }),
+    )
+}
+
+fn small_heap_limit(meminfo: &str) -> u64 {
+    let total_kib = meminfo.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        if fields.next()? != "MemTotal:" {
+            return None;
+        }
+        let kib = fields.next()?.parse::<u64>().ok()?;
+        (fields.next()? == "kB").then_some(kib)
+    });
+    if total_kib.is_some_and(|kib| kib >= 1536 * 1024) {
+        512
+    } else {
+        384
+    }
+}
+
+fn heap_for(heap: &str, limit: Option<u64>) -> String {
+    let bytes = heap
+        .strip_suffix(['G', 'g'])
+        .and_then(|n| n.parse::<u64>().ok())
+        .and_then(|n| n.checked_mul(1024 * 1024 * 1024))
+        .or_else(|| {
+            heap.strip_suffix(['M', 'm'])
+                .and_then(|n| n.parse::<u64>().ok())
+                .and_then(|n| n.checked_mul(1024 * 1024))
+        });
+    if let Some(cap) = limit.filter(|cap| bytes.is_none_or(|n| n > cap * 1024 * 1024)) {
+        format!("-Xmx{cap}M")
+    } else {
+        format!("-Xmx{heap}")
+    }
+}
+
 /// Exporters and JDK probes write to pipes or log files: on Windows they open no terminal. They
 /// run with [`BATCH_OPTIONS`] alone, whatever options the player's environment sets for Java.
 pub(crate) fn command(program: impl AsRef<OsStr>) -> Command {
@@ -36,20 +108,14 @@ pub(crate) fn command(program: impl AsRef<OsStr>) -> Command {
         command.env_remove(var);
     }
     #[cfg(windows)]
-    let command = {
+    {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let mut command = command;
         command.creation_flags(CREATE_NO_WINDOW);
-        command
-    };
-    command
-}
-
-/// `command` with stdin as a pipe for the parent to drop: the child reads
-/// EOF at once, and the spawn never touches the null device (#20719).
-fn dropped_pipe(mut command: Command) -> Command {
-    command.stdin(Stdio::piped());
+    }
+    if let Some(supplied) = SUPPLIED.get() {
+        command.envs(supplied.env.iter().map(|(k, v)| (k, v)));
+    }
     command
 }
 
@@ -101,19 +167,12 @@ fn path_homes(path: &OsStr, tool: &str) -> Vec<PathBuf> {
 }
 
 /// The major version `javac -version` or `java -version` reports, including Java 8's `1.8`.
-/// The probe's stdin is a dropped pipe, not the null device: on Windows
-/// installs whose null driver is stopped, opening NUL for the child fails
-/// the spawn outright (`failed to open NUL device for child stdin`), so a
-/// working Java read as missing (#20719). A pipe the parent drops reads
-/// as EOF, like NUL.
-fn tool_major(
-    program: &Path,
-    name: &str,
-    probe: &dyn Fn(Command) -> std::io::Result<Output>,
-) -> Result<u32, String> {
-    let mut cmd = command(program);
-    cmd.arg("-version");
-    let output = probe(dropped_pipe(cmd)).map_err(|e| format!("{}: {e}", program.display()))?;
+fn tool_major(program: &Path, name: &str) -> Result<u32, String> {
+    let output = command(program)
+        .arg("-version")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("{}: {e}", program.display()))?;
     let text = String::from_utf8_lossy(&output.stdout).into_owned()
         + &String::from_utf8_lossy(&output.stderr);
     // macOS ships /usr/bin/java and /usr/bin/javac as placeholders.
@@ -235,21 +294,16 @@ pub fn minecraft_runtimes(runtime: &Path) -> Vec<PathBuf> {
     let mut homes = Vec::new();
     for component in children(runtime) {
         for platform in children(&component) {
-            homes.extend(runtime_home(
-                &platform.join(component.file_name().unwrap_or_default()),
-            ));
+            let home = platform.join(component.file_name().unwrap_or_default());
+            for home in [home.join("jre.bundle/Contents/Home"), home] {
+                if executable(&home.join("bin"), "java").is_file() {
+                    homes.push(home);
+                    break;
+                }
+            }
         }
     }
     homes
-}
-
-/// The Java home of one runtime the official launcher laid out at `dir`
-/// (`<component>/<platform>/<component>/`): a macOS one keeps it in `jre.bundle/Contents/Home`.
-/// None when neither has `bin/java`.
-pub fn runtime_home(dir: &Path) -> Option<PathBuf> {
-    [dir.join("jre.bundle/Contents/Home"), dir.to_path_buf()]
-        .into_iter()
-        .find(|home| executable(&home.join("bin"), "java").is_file())
 }
 
 /// Finds a JDK whose compiler and runtime are both at least `major`, the version
@@ -257,28 +311,28 @@ pub fn runtime_home(dir: &Path) -> Option<PathBuf> {
 /// `/usr/libexec/java_home -v <major>` reports, else the homes in `more` (the launcher's pick,
 /// Minecraft's own runtimes), else the folders installers use (`jdk_parents`).
 pub fn find(major: i64, more: &[PathBuf]) -> Result<Jdk, String> {
-    find_with_probe(major, more, true, &|mut cmd| cmd.output())
+    find_tools(major, more, true)
 }
 
 /// Finds a compatible runtime; precompiled exporters do not need javac.
 pub fn find_runtime(major: i64, more: &[PathBuf]) -> Result<Jdk, String> {
-    find_with_probe(major, more, false, &|mut cmd| cmd.output())
+    find_tools(major, more, false)
 }
 
-/// As [`find`] (or [`find_runtime`] when `compiler` is false), with the caller
-/// supervising the version probes and macOS's Java home lookup.
-pub fn find_with_probe(
-    major: i64,
-    more: &[PathBuf],
-    compiler: bool,
-    probe: &dyn Fn(Command) -> std::io::Result<Output>,
-) -> Result<Jdk, String> {
+fn find_tools(major: i64, more: &[PathBuf], compiler: bool) -> Result<Jdk, String> {
     let tool = if compiler { "javac" } else { "java" };
     let need = format!(
         "Java {major} is needed ({tool}, e.g. Eclipse Temurin {major}). \
          Install it, or set JAVA_HOME to it, and try again."
     );
     let mut candidates = Vec::new();
+    if let Some(supplied) = SUPPLIED.get() {
+        candidates.push((
+            supplied.javac.clone(),
+            supplied.java.clone(),
+            "the supplied Java",
+        ));
+    }
     if let Some(home) = std::env::var_os("JAVA_HOME").filter(|h| !h.is_empty()) {
         let bin = Path::new(&home).join("bin");
         candidates.push((
@@ -294,9 +348,11 @@ pub fn find_with_probe(
         }
     }
     if cfg!(target_os = "macos") {
-        let mut cmd = command("/usr/libexec/java_home");
-        cmd.args(["-v", &major.to_string()]).stderr(Stdio::null());
-        if let Ok(out) = probe(cmd) {
+        if let Ok(out) = command("/usr/libexec/java_home")
+            .args(["-v", &major.to_string()])
+            .stderr(Stdio::null())
+            .output()
+        {
             let home = String::from_utf8_lossy(&out.stdout).trim().to_string();
             if out.status.success() && !home.is_empty() {
                 let bin = Path::new(&home).join("bin");
@@ -337,7 +393,7 @@ pub fn find_with_probe(
             .into_iter()
             .filter(|(_, name)| compiler || *name == "java")
             .try_for_each(|(program, name)| {
-                let found = tool_major(program, name, probe)?;
+                let found = tool_major(program, name)?;
                 if i64::from(found) >= major {
                     Ok(())
                 } else {
@@ -418,6 +474,9 @@ impl Jdk {
     /// stdout=log, stderr=STDOUT, timeout=3600)`.
     pub fn javac(&self, major: i64, args: &[String], log: &fs::File) -> Result<(), String> {
         let mut command = command(&self.javac);
+        if SMALL_ANDROID {
+            command.arg(format!("-J{}", heap_arg("512M")));
+        }
         command
             .args(BATCH_OPTIONS.map(|option| format!("-J{option}")))
             .args(["--release", &major.to_string(), "-proc:none"])
@@ -427,7 +486,15 @@ impl Jdk {
 
     pub fn java(&self, args: &[String], cwd: Option<&Path>, log: &fs::File) -> Result<(), String> {
         let mut command = command(&self.java);
-        command.args(BATCH_OPTIONS).args(args);
+        command.args(BATCH_OPTIONS);
+        // The vanilla data generator has no explicit heap argument either.
+        if SMALL_ANDROID && !args.iter().any(|arg| arg.starts_with("-Xmx")) {
+            command.arg(heap_arg("512M"));
+        }
+        command.args(args.iter().map(|arg| {
+            arg.strip_prefix("-Xmx")
+                .map_or_else(|| arg.clone(), heap_arg)
+        }));
         if let Some(dir) = cwd {
             command.current_dir(dir);
         }
@@ -435,7 +502,7 @@ impl Jdk {
     }
 }
 
-fn run(command: Command, log: &fs::File) -> Result<(), String> {
+fn run(mut command: Command, log: &fs::File) -> Result<(), String> {
     let out = log.try_clone().map_err(|e| e.to_string())?;
     let err = log.try_clone().map_err(|e| e.to_string())?;
     let program = Path::new(command.get_program())
@@ -443,14 +510,12 @@ fn run(command: Command, log: &fs::File) -> Result<(), String> {
         .unwrap_or_default()
         .to_string_lossy()
         .into_owned();
-    // A dropped pipe, not the null device, for the same reason as
-    // `tool_major`'s probe (#20719).
-    let mut child = dropped_pipe(command)
+    let mut child = command
+        .stdin(Stdio::null())
         .stdout(out)
         .stderr(err)
         .spawn()
         .map_err(|e| format!("Cannot start {program}: {e}"))?;
-    drop(child.stdin.take());
     let start = Instant::now();
     loop {
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
@@ -472,116 +537,6 @@ fn run(command: Command, log: &fs::File) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[cfg(unix)]
-    fn stdin_is_pipe() -> bool {
-        use std::os::unix::fs::FileTypeExt;
-        fs::metadata("/dev/stdin").is_ok_and(|m| m.file_type().is_fifo())
-    }
-
-    #[cfg(windows)]
-    fn stdin_is_pipe() -> bool {
-        use std::os::windows::io::AsRawHandle;
-        extern "system" {
-            fn GetFileType(handle: *mut std::ffi::c_void) -> u32;
-        }
-        // FILE_TYPE_PIPE
-        unsafe { GetFileType(std::io::stdin().as_raw_handle() as *mut _) == 3 }
-    }
-
-    #[cfg(not(any(unix, windows)))]
-    fn stdin_is_pipe() -> bool {
-        false
-    }
-
-    /// Re-exec'd as the fake Java tool: records whether stdin is a pipe and
-    /// how many bytes it yields before EOF, within a deadline, so an
-    /// undropped pipe fails fast instead of hanging the suite.
-    #[test]
-    fn fake_tool_records_stdin() {
-        let Ok(marker) = std::env::var("HORIZON_TEST_FAKE_TOOL_STDIN") else {
-            return;
-        };
-        let pipe = stdin_is_pipe();
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let mut stdin = std::io::stdin();
-            let mut buf = [0u8; 512];
-            let mut total = 0u64;
-            let result = loop {
-                match stdin.read(&mut buf) {
-                    Ok(0) => break Ok(total),
-                    Ok(n) => total += n as u64,
-                    Err(e) => break Err(e.to_string()),
-                }
-            };
-            let _ = tx.send(result);
-        });
-        let verdict = match rx.recv_timeout(Duration::from_secs(5)) {
-            Ok(Ok(n)) => format!("pipe={pipe} bytes={n}"),
-            Ok(Err(_)) => "read-error".to_string(),
-            Err(_) => "blocked".to_string(),
-        };
-        let _ = fs::write(&marker, &verdict);
-        eprintln!("javac 21.0.1");
-        std::process::exit(if verdict.starts_with("pipe=") { 0 } else { 3 });
-    }
-
-    /// #20719: both spawn paths give the tool a dropped pipe for stdin — a
-    /// pipe (the null device fails the spawn on some Windows installs) whose
-    /// write end is already gone (the tool reads EOF, never blocks).
-    #[test]
-    #[ignore = "daily"]
-    fn probes_and_tools_get_a_dropped_pipe_for_stdin() {
-        let dir = std::env::temp_dir().join(format!("horizon-java-stdin-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let marker = dir.join("stdin.txt");
-        let exe = std::env::current_exe().unwrap();
-        let recorded = |what: &str| {
-            let text = fs::read_to_string(&marker)
-                .unwrap_or_else(|e| panic!("{what}: fake tool left no record: {e}"));
-            assert_eq!(text, "pipe=true bytes=0", "{what}: {text}");
-            fs::remove_file(&marker).unwrap();
-        };
-        // The `run` path, end to end through its dropped pipe. The marker
-        // variable is set only for the spawned child, never for this
-        // process: a `fake_tool_records_stdin` running here concurrently
-        // would otherwise see it and exit the whole suite.
-        let mut tool = command(&exe);
-        tool.env("HORIZON_TEST_FAKE_TOOL_STDIN", &marker);
-        tool.args([
-            "--exact",
-            "java::tests::fake_tool_records_stdin",
-            "--nocapture",
-        ]);
-        let log = fs::File::create(dir.join("tool.log")).unwrap();
-        run(tool, &log).unwrap();
-        recorded("run");
-        // The version probe, through a shim that re-execs the fake tool
-        // (the probe's `-version` argument would not parse as libtest's).
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let shim = dir.join("javac");
-            fs::write(
-                &shim,
-                format!(
-                    "#!/bin/sh\nHORIZON_TEST_FAKE_TOOL_STDIN='{}' exec '{}' --exact \
-                     java::tests::fake_tool_records_stdin --nocapture\n",
-                    marker.display(),
-                    exe.display()
-                ),
-            )
-            .unwrap();
-            fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
-            assert_eq!(
-                tool_major(&shim, "javac", &|mut cmd| cmd.output()).unwrap(),
-                21
-            );
-            recorded("probe");
-        }
-        fs::remove_dir_all(&dir).unwrap();
-    }
 
     #[test]
     fn missing_timezone_data_explains_which_java_to_repair() {
@@ -641,6 +596,30 @@ mod tests {
                 "{var} reaches the JVM"
             );
         }
+    }
+
+    #[test]
+    fn small_android_caps_large_heaps_without_enlarging_small_requests() {
+        for heap in ["2G", "1G", "768M"] {
+            assert_eq!(heap_for(heap, Some(512)), "-Xmx512M");
+            assert_eq!(heap_for(heap, Some(384)), "-Xmx384M");
+            assert_eq!(heap_for(heap, None), format!("-Xmx{heap}"));
+        }
+        assert_eq!(heap_for("512M", Some(384)), "-Xmx384M");
+        assert_eq!(heap_for("128M", Some(384)), "-Xmx128M");
+    }
+
+    #[test]
+    fn small_phones_reserve_more_memory_for_android_and_the_renderer() {
+        assert_eq!(
+            small_heap_limit("MemTotal: 913568 kB\nMemFree: 12345 kB\n"),
+            384
+        );
+        assert_eq!(small_heap_limit("MemTotal: 1572863 kB\n"), 384);
+        assert_eq!(small_heap_limit("MemTotal: 1572864 kB\n"), 512);
+        assert_eq!(small_heap_limit("MemTotal: 8388608 kB\n"), 512);
+        assert_eq!(small_heap_limit("unavailable"), 384);
+        assert_eq!(small_heap_limit("MemTotal: invalid kB"), 384);
     }
 
     #[test]
@@ -726,31 +705,6 @@ mod tests {
         make(dir.join("jre-legacy/linux/jre-legacy"), false);
         assert_eq!(minecraft_runtimes(&dir), [epsilon, gamma]);
         assert!(minecraft_runtimes(&dir.join("missing")).is_empty());
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn a_downloaded_runtime_names_its_java_home() {
-        let dir = std::env::temp_dir().join(format!(
-            "horizon-prepare-runtime-home-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        let put_java = |home: &Path| {
-            fs::create_dir_all(home.join("bin")).unwrap();
-            fs::write(executable(&home.join("bin"), "java"), b"").unwrap();
-        };
-        // The folder Mojang's download is put in, as the launcher gets it back (#17894).
-        let mac = dir.join("java-runtime-epsilon/mac-os-arm64/java-runtime-epsilon");
-        put_java(&mac.join("jre.bundle/Contents/Home"));
-        assert_eq!(
-            runtime_home(&mac),
-            Some(mac.join("jre.bundle/Contents/Home"))
-        );
-        let linux = dir.join("java-runtime-epsilon/linux/java-runtime-epsilon");
-        put_java(&linux);
-        assert_eq!(runtime_home(&linux), Some(linux.clone()));
-        assert_eq!(runtime_home(&dir.join("missing")), None);
         fs::remove_dir_all(&dir).unwrap();
     }
 }

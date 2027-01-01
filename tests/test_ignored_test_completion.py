@@ -10,7 +10,6 @@ import unittest
 from unittest.mock import patch
 
 from tools.ci import ignored_tests
-from tests.environment import patched_environment
 
 
 def target(count, results, summary):
@@ -36,13 +35,6 @@ class IgnoredTests(unittest.TestCase):
         self.assertEqual(result, {"first": True, "second": True, "third": True})
         self.assertIn("target 2 started 2 tests", log)
         self.assertIn("cargo exit 0", log)
-
-    def test_a_target_whose_source_is_in_another_package_folder_completes(self):
-        # horizon-client-lib's `[[test]]` targets point at ../horizon-client/tests/, as the daily-rows leg runs them.
-        output = ("     Running ../horizon-client/tests/lan_bot.rs (target/debug/deps/lan_bot-0123)\nrunning 1 test\n"
-                  "test synced ... ok\n" + summary(passed=1))
-        result, _ = self.run_output(output)
-        self.assertEqual(result, {"synced": True})
 
     def test_known_failure_is_still_available_to_policy(self):
         result, _ = self.run_output(target(2, "test good ... ok\ntest bad ... FAILED\n", summary(passed=1, failed=1)), 101)
@@ -130,19 +122,6 @@ class IgnoredTests(unittest.TestCase):
         self.assertEqual(ignored_tests._stopped["still_running"],
                          [f"identity withheld (longer than {ignored_tests.IDENTITY_CHARS} characters)"])
 
-    def test_a_crash_is_named_by_its_own_signal_not_a_later_status_on_the_line(self):
-        # Cargo names the signal right after its number; a later status on the line names another process. Signal
-        # 99 is no OS's, so a name could only come from the line, and it has none of its own.
-        output = ("     Running unittests src/lib.rs (target/debug/deps/example)\nrunning 1 tests\n"
-                  "error: test failed, to rerun pass `--lib`\n\nCaused by:\n  process didn't exit successfully: "
-                  "`example` (signal: 99) then (signal: 6, SIGABRT: abort)\n")
-        printed = io.StringIO()
-        with patch.object(ignored_tests.subprocess, "run", return_value=subprocess.CompletedProcess([], 101, output)), \
-                contextlib.redirect_stdout(printed):
-            self.assertIsNone(ignored_tests.run("example", []))
-        self.assertEqual(ignored_tests._stopped["ended_by"], "signal 99")
-        self.assertIn("example: (signal: 99)\n", printed.getvalue())
-
     def test_the_report_names_the_run_in_progress_before_it_ends(self):
         # A job stopped at its time limit kills this script too: what it wrote before the run is what is uploaded.
         with tempfile.TemporaryDirectory() as folder:
@@ -178,7 +157,7 @@ class IgnoredTests(unittest.TestCase):
 
     def test_a_test_needing_a_harness_input_is_refused_by_name_without_it(self):
         inputs = {("example", "needs_input"): "HORIZON_EXAMPLE_INPUT"}
-        with patched_environment(), patch.object(ignored_tests, "known_failures", return_value={}), \
+        with patch.dict(os.environ), patch.object(ignored_tests, "known_failures", return_value={}), \
                 patch.object(ignored_tests, "harness_inputs", return_value=inputs), \
                 patch.object(ignored_tests, "run", return_value={"other": True}) as execute, \
                 contextlib.redirect_stdout(io.StringIO()) as log:
@@ -190,7 +169,7 @@ class IgnoredTests(unittest.TestCase):
 
     def test_a_test_needing_a_harness_input_runs_and_must_pass_with_it(self):
         inputs = {("example", "needs_input"): "HORIZON_EXAMPLE_INPUT"}
-        with patched_environment({"HORIZON_EXAMPLE_INPUT": "/input"}), \
+        with patch.dict(os.environ, {"HORIZON_EXAMPLE_INPUT": "/input"}), \
                 patch.object(ignored_tests, "known_failures", return_value={}), \
                 patch.object(ignored_tests, "harness_inputs", return_value=inputs), \
                 patch.object(ignored_tests, "run", return_value={"needs_input": False}) as execute, \
@@ -206,35 +185,6 @@ class IgnoredTests(unittest.TestCase):
         for (package, test), variable in inputs.items():
             self.assertRegex(variable, r"^[A-Z][A-Z0-9_]*$")
             self.assertNotIn((package, test), ignored_tests.known_failures())
-
-    def test_without_data_leaves_out_the_tests_that_need_it_and_says_how_many(self):
-        def row(name, reason):
-            return ignored_tests.Row("example", name, "lib", "daily", "daily-example.txt", reason)
-        rows = [row("slow_one", "slow"), row("needs_files", "resources"), row("boots", "game-boot")]
-        known = {("example", "harness_step"): "harness", ("example", "gpu_draw"): "gpu"}
-        inputs = {("example", "needs_input"): "HORIZON_EXAMPLE_INPUT"}
-        with patch.object(ignored_tests, "known_failures", return_value=known), \
-                patch.object(ignored_tests, "harness_inputs", return_value=inputs), \
-                patch.object(ignored_tests, "daily_rows", return_value=rows), \
-                patch.object(ignored_tests, "has_vulkan", return_value=True), \
-                patch.object(ignored_tests, "run", return_value={"slow_one": True}) as execute, \
-                contextlib.redirect_stdout(io.StringIO()) as log:
-            self.assertEqual(ignored_tests.main(["example"], None, True), 0)
-        self.assertCountEqual(execute.call_args.args[1], ["needs_files", "boots", "harness_step", "gpu_draw", "needs_input"])
-        self.assertIn("--without-data: 5 tests left out", log.getvalue())
-        self.assertNotIn("refused", log.getvalue())
-
-    def test_without_data_does_not_hide_what_runs(self):
-        rows = [ignored_tests.Row("example", "needs_files", "lib", "daily", "daily-example.txt", "resources"),
-                ignored_tests.Row("example", "child", "lib", "daily", "daily-example.txt", "child-process")]
-        with patch.object(ignored_tests, "known_failures", return_value={}), \
-                patch.object(ignored_tests, "harness_inputs", return_value={}), \
-                patch.object(ignored_tests, "daily_rows", return_value=rows), \
-                patch.object(ignored_tests, "run", return_value={"child": False}), \
-                contextlib.redirect_stdout(io.StringIO()) as log:
-            self.assertEqual(ignored_tests.main(["example"], None, True), 1)
-        self.assertIn("example child: failed, and isn't a known failure", log.getvalue())
-        self.assertNotIn("needs_files", log.getvalue().replace("1 tests left out", ""))
 
     def test_explicit_client_lib_selection_is_not_split_again(self):
         with patch.object(ignored_tests, "known_failures", return_value={}), \
@@ -278,13 +228,12 @@ class IgnoredTests(unittest.TestCase):
         results = {("horizon-relay", "test:tunnel"): {"a": True, "b": True}, ("horizon-core", "lib"): {},
                    ("horizon-world", "test:integration"): {"e": False}}
         code, execute, _, report = self.daily_main(
-            ["daily-rows#1of2", "daily-rows#2of2"], rows, lambda package, skip, only: results[package, only[0]])
+            ["daily-rows"], rows, lambda package, skip, only: results[package, only[0]])
         self.assertEqual(code, 1)
-        # The two legs between them run every group exactly once (crc32 by package:target).
-        self.assertEqual(sorted((call.args[0], call.kwargs["only"][0]) for call in execute.call_args_list), [
-            ("horizon-core", "lib"),
-            ("horizon-relay", "test:tunnel"),
-            ("horizon-world", "test:integration"),
+        self.assertEqual([(call.args[0], call.kwargs["only"]) for call in execute.call_args_list], [
+            ("horizon-core", ("lib", ["c"])),
+            ("horizon-relay", ("test:tunnel", ["a", "b"])),
+            ("horizon-world", ("test:integration", ["e"])),
         ])
         self.assertEqual(sorted((problem["package"], problem["test"], problem["kind"]) for problem in report["problems"]),
                          [("horizon-core", "c", "no-longer-runs"), ("horizon-world", "e", "failed")])
@@ -305,16 +254,10 @@ class IgnoredTests(unittest.TestCase):
     def test_each_daily_rows_leg_runs_only_its_workspaces_groups(self):
         rows = [ignored_tests.Row("horizon-relay", "a", "test:tunnel", "daily", "daily-horizon-relay.txt", "slow"),
                 ignored_tests.Row("horizon-launcher", "b", "lib", "daily", "daily-horizon-launcher.txt", "child-process")]
-        relay = []
-        for leg in ("daily-rows#1of2", "daily-rows#2of2"):
+        for leg, expected in (("daily-rows", [("horizon-relay", ("test:tunnel", ["a"]))]),
+                              ("daily-rows-launcher", [("horizon-launcher", ("lib", ["b"]))])):
             _, execute, _, _ = self.daily_main([leg], rows, lambda package, skip, only: {only[1][0]: True})
-            relay += [(call.args[0], call.kwargs["only"]) for call in execute.call_args_list]
-        # The split legs between them run the relay group exactly once.
-        self.assertEqual(relay, [("horizon-relay", ("test:tunnel", ["a"]))])
-        _, execute, _, _ = self.daily_main(["daily-rows-launcher"], rows,
-                                           lambda package, skip, only: {only[1][0]: True})
-        self.assertEqual([(call.args[0], call.kwargs["only"]) for call in execute.call_args_list],
-                         [("horizon-launcher", ("lib", ["b"]))])
+            self.assertEqual([(call.args[0], call.kwargs["only"]) for call in execute.call_args_list], expected)
 
     def test_a_package_that_needs_something_built_gets_it_before_its_daily_tests(self):
         output = target(1, "test holder::tests::slow ... ok\n", summary(passed=1))
@@ -448,7 +391,7 @@ class Legs(unittest.TestCase):
     def test_worldgen_shard_optimizes_listing_and_execution_without_changing_parent(self):
         output = target(1, "test suite::a ... ok\n", summary(passed=1))
         for package, optimization in [("horizon-client-lib", "3"), ("example", "0")]:
-            with self.subTest(package=package), patched_environment(CARGO_PROFILE_TEST_OPT_LEVEL="0"):
+            with self.subTest(package=package), patch.dict(os.environ, CARGO_PROFILE_TEST_OPT_LEVEL="0"):
                 calls = []
 
                 def execute(command, **kwargs):

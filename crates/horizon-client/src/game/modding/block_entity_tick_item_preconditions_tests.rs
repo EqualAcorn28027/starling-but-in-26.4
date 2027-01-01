@@ -6,7 +6,7 @@ use horizon_client::{
 };
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources; each interference case uses an isolated process"]
 fn finalization_never_retargets_stale_items_or_replaced_placeholders() {
     const NAME: &str = "game::block_entity_tick_item_preconditions_tests::finalization_never_retargets_stale_items_or_replaced_placeholders";
     if super::native_entity_refs::tests::run_fresh_cases(
@@ -40,7 +40,6 @@ fn finalization_never_retargets_stale_items_or_replaced_placeholders() {
                 failure_generation: game.wasm_dispatch_failures.get(),
                 transaction_depth: 0,
                 unbalanced: false,
-                keeps_contents: false,
             });
             for count in [5, 3] {
                 game.spawn_item(

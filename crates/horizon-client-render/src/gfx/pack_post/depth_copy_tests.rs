@@ -1,7 +1,7 @@
 //! A texture-to-texture copy keeps a depth texture's depth, on one layer and on each layer of an
 //! array: the copies the pack's depth snapshots (`depthtex1`, `depthtex2`) and `shadowtex1` are
 //! made with, here right after a multisampled pass with two colour targets. On OpenGL the copy
-//! read nothing until arismoko/horizon#2400. Original fixture, no pack files.
+//! read nothing until #2400. Original fixture, no pack files.
 use super::depth_test::Gpu;
 use wgpu::{TextureFormat as T, util::DeviceExt};
 
@@ -139,7 +139,6 @@ fn read_layers(gpu: &Gpu, texture: &wgpu::Texture) -> Vec<u8> {
         format: T::Rgba8Unorm,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
-        texture_binding_view_dimension: None,
     });
     let target_view = target.create_view(&Default::default());
     let read = device.create_buffer(&wgpu::BufferDescriptor {
@@ -207,7 +206,6 @@ fn multisampled_targets_pass(device: &wgpu::Device, encoder: &mut wgpu::CommandE
                     format: T::Rgba8Unorm,
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                     view_formats: &[],
-                    texture_binding_view_dimension: None,
                 })
                 .create_view(&Default::default())
         })
@@ -254,7 +252,6 @@ fn a_copied_depth_texture_keeps_its_depth() {
                 format: T::Depth32Float,
                 usage: usage | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
-                texture_binding_view_dimension: None,
             })
         };
         let source =

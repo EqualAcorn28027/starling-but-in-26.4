@@ -1,5 +1,5 @@
 OceanRuinPieces.OceanRuinPiece.makeSettings	port	crates/horizon-world/src/worldgen/structure/ocean_ruin.rs::processors	block_rot, block_ignore and the suspicious sand/gravel rule; rotation set by TemplatePiece
-OceanRuinPieces.OceanRuinPiece.create	port	crates/horizon-world/src/worldgen/structure/saved_templates.rs::read	BiomeType, Integrity and IsLarge rebuild the saved template piece; old chunks read it through StructureState::saved_piece
+OceanRuinPieces.OceanRuinPiece.create	missing		minor: no reader for saved ocean ruin pieces; Horizon writes piece NBT but never reads it back
 OceanRuinPieces.OceanRuinPiece.addAdditionalSaveData	port	crates/horizon-world/src/worldgen/structure/simple.rs::TemplatePiece::saved	Rot, Integrity, BiomeType, IsLarge
 OceanRuinPieces.OceanRuinPiece.handleDataMarker	inline	crates/horizon-world/src/worldgen/structure/ocean_ruin.rs::post_process	chest and drowned markers handled in post_process
 OceanRuinPieces.OceanRuinPiece.getHeight	inline	crates/horizon-world/src/worldgen/structure/ocean_ruin.rs::post_process	footprint height search done inline
@@ -133,7 +133,7 @@ LevelLightEngine.retainData	skip:other		no retained light data for unloaded chun
 LevelLightEngine.getRawBrightness	port	crates/horizon-client/src/mobs/spawn_rules.rs::raw_brightness
 LevelLightEngine.lightOnInColumn	skip:other		no per-column light readiness flag; chunks are lit whole
 LightEngine.hasDifferentLightProperties	port	crates/horizon-client-render/src/light.rs::LightTables::differs
-LightEngine.getState	inline	crates/horizon-client-render/src/light.rs::relight_layer	block state read via world.slot(...).section.get(i)
+LightEngine.getState	port	crates/horizon-client-render/src/light.rs::Region::state
 LightEngine.getChunk	port	crates/horizon-client-render/src/light.rs::Region::load	section lookup by key
 LightEngine.runLightUpdates	port	crates/horizon-client-render/src/light.rs::relight_layer	decrease then increase pass
 LightEngine.propagateIncreases	inline	crates/horizon-client-render/src/light.rs::relight_layer	increase queue loop

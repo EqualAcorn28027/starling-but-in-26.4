@@ -1,7 +1,6 @@
 //! State flags of a living entity for native server mods, through a
 //! `LivingRef` (docs/modding/src/how-to/native-mods.md, "Entity and level
-//! handles"): the glide (`LivingEntity.isFallFlying`, `startFallFlying` and
-//! `stopFallFlying`),
+//! handles"): the glide (`LivingEntity.isFallFlying` and `stopFallFlying`),
 //! the sleep of a player or a villager (`isSleeping`, `getSleepingPos`,
 //! `startSleeping`, `stopSleeping`, `setSleepingPos` and `clearSleepingPos`),
 //! the jump of the player in place (`isJumping`, `setJumping`), climbing
@@ -87,35 +86,6 @@ impl Game<'_> {
             _ => None,
         }
     }
-    /// `LivingEntity.startFallFlying`: sets the raw glide flag on the player in
-    /// place, a guest or a mob, without running `Player.tryToStartFallFlying`
-    /// eligibility checks. The players around learn it with the entity's next
-    /// flag sync. True for a player, a guest or a mob; false for an armor
-    /// stand, the dragon, a stale handle or a client.
-    pub(super) fn living_start_gliding(&mut self, living: LivingRef) -> bool {
-        match self.native_living_target(living) {
-            Some(Target::Player) => {
-                let Some(p) = self.player.as_mut() else {
-                    return false;
-                };
-                p.fall_flying = true;
-                true
-            }
-            Some(Target::Guest(conn)) => self
-                .lan
-                .as_mut()
-                .and_then(|h| h.hub.update_guest(conn, |g| g.fall_flying = true))
-                .is_some(),
-            Some(Target::Mob(id)) => {
-                let Some(m) = self.mobs.iter_mut().find(|m| m.id == id && !m.removed) else {
-                    return false;
-                };
-                m.extra.fall_flying = true;
-                true
-            }
-            _ => false,
-        }
-    }
     /// `LivingEntity.stopFallFlying`: clears the glide flag, so the glide's
     /// wear and sound stop and the next fall is a fall. The players around
     /// learn it with the entity's next flag sync, as they do when a glide
@@ -144,18 +114,6 @@ impl Game<'_> {
             }
             _ => false,
         }
-    }
-    /// For a client mod: sets the local player's raw glide flag
-    /// (`LivingEntity.startFallFlying`), without running elytra eligibility
-    /// checks. Typically called from `player_tick_pre` so the tick's own glide
-    /// detection sends `START_FALL_FLYING`. True when the local player is
-    /// present; false otherwise.
-    pub(super) fn start_local_player_gliding(&mut self) -> bool {
-        let Some(p) = self.player.as_mut() else {
-            return false;
-        };
-        p.fall_flying = true;
-        true
     }
 
     /// Whether the entity sleeps in a bed (`LivingEntity.isSleeping`): the
@@ -377,46 +335,25 @@ impl Game<'_> {
         };
         let mut world = FlagClimbing {
             world: &self.world,
-            cached_shapes: self.collision.cached_shapes(),
             context: &self.loop_context,
             entity: living.id(),
             position: BlockPos::containing(position),
             spectator,
             gliding,
         };
-        Some(climbing::on_climbable(&mut world, self.world_climbing()).unwrap_or(false))
-    }
-    /// `Player.onClimbable` at the current player's feet (never while flying).
-    pub(super) fn player_on_climbable(&self) -> bool {
-        let Some(p) = self.player.as_ref() else {
-            return false;
-        };
-        if p.flying {
-            return false;
-        }
-        let mut world = FlagClimbing {
-            world: &self.world,
-            cached_shapes: self.collision.cached_shapes(),
-            context: &self.loop_context,
-            entity: self.native_acting_entity(),
-            position: BlockPos::containing(p.position),
-            spectator: p.spectator,
-            gliding: p.fall_flying,
-        };
-        climbing::on_climbable(&mut world, &self.motion.climbing).unwrap_or(false)
+        Some(climbing::on_climbable(&mut world, &self.motion.climbing).unwrap_or(false))
     }
     /// The climbing decision for a mob currently lent out of the game's list.
     pub(super) fn native_mob_is_climbing(&self, mob: &horizon_client::mobs::Mob) -> bool {
         let mut world = FlagClimbing {
             world: &self.world,
-            cached_shapes: self.collision.cached_shapes(),
             context: &self.loop_context,
             entity: mob.id,
             position: BlockPos::containing(mob.position),
             spectator: false,
             gliding: mob.extra.fall_flying,
         };
-        climbing::on_climbable(&mut world, self.world_climbing()).unwrap_or(false)
+        climbing::on_climbable(&mut world, &self.motion.climbing).unwrap_or(false)
     }
 
     /// Whether the entity is a baby (`LivingEntity.isBaby`): a mob answers
@@ -442,7 +379,6 @@ impl Game<'_> {
 /// walks the level the flag's entity stands in, at its feet.
 struct FlagClimbing<'a> {
     world: &'a horizon_client::world::World,
-    cached_shapes: &'a horizon_world::collision::CachedCollisionRegistry<'a>,
     context: &'a horizon_world::native_load_context::LoopContext,
     entity: u32,
     position: BlockPos,
@@ -469,7 +405,7 @@ impl ClimbingWorld for FlagClimbing<'_> {
     }
     fn set_last_climbable_position(&mut self, _: BlockPos) {}
     fn adjust_ladder(&mut self, position: BlockPos, state: BlockStateId, tagged: bool) -> bool {
-        let mut ladder = tagged || self.cached_shapes.is_scaffolding_collision(state);
+        let mut ladder = tagged;
         horizon_client::motion::native_is_ladder(
             self.context,
             self.entity,
@@ -520,7 +456,7 @@ pub(in crate::game) mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn mob_flags_write_the_stored_state_and_survive_the_save() {
         with_game(|game| {
             let mob = cow(game, 12);
@@ -616,7 +552,7 @@ pub(in crate::game) mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn a_summons_join_write_survives_the_spawn() {
         use mod_api::{EntityJoinLevelEvent, Flow, Hooks, ModEntry, ServerHost};
         struct Joiner;
@@ -706,7 +642,6 @@ pub(in crate::game) mod tests {
             max_players: 2,
             integrated: !dedicated,
             levels: game.level_shapes,
-            level_seeds: game.levels.runtime.seeds(),
         };
         game.lan_host(settings, net, config).unwrap();
         game.lan.as_mut().unwrap().hub.singleplayer_owner = owner.then_some(12);
@@ -751,7 +686,7 @@ pub(in crate::game) mod tests {
         g.loaded = true;
         g.loading = false;
         g.load_timeout = 0;
-        g.dimension = game.dim.id().into();
+        g.dimension = game.dim.id().to_owned();
         // The test client's initial column has already arrived, so the
         // real tracker can pair the other guest and publish dirty flags.
         g.sent_chunks.insert((0, 0));
@@ -790,7 +725,6 @@ pub(in crate::game) mod tests {
             next_entity: &mut game.next_entity,
             spawn: [0.0, 64.0, 0.0],
             spawn_angle: [0.0; 2],
-            spawn_dimension: "minecraft:overworld",
             sea_level: 63,
             difficulty: 1,
             difficulty_locked: false,
@@ -835,7 +769,7 @@ pub(in crate::game) mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn living_flags_normal_guest_sleep_writes_survive_turns_and_sync() {
         use horizon_client::pose::Pose;
         use horizon_protocol::packets::play::Clientbound as C;
@@ -902,8 +836,7 @@ pub(in crate::game) mod tests {
                 .unwrap();
                 let g = game.command_guest(12).unwrap();
                 assert!(!g.sleeping && g.bed.is_none());
-                // Generic LivingEntity.stopSleeping uses stopSleepInBed(true, true).
-                assert_eq!(g.sleep_timer, 0);
+                assert_eq!(g.sleep_timer, 100);
                 assert_eq!(g.pose(), Pose::Standing);
                 assert_ne!(g.position, [at.x, at.y, at.z]);
                 sync_guests(game);
@@ -981,7 +914,7 @@ pub(in crate::game) mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn living_flags_foreign_level_guest_sleep_writes_refuse_without_mutation() {
         for sleeping in [false, true] {
             for acting in [false, true] {
@@ -1127,7 +1060,7 @@ pub(in crate::game) mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn living_flags_guest_glide_stop_survives_own_turn_and_vines() {
         use horizon_client::pose::Pose;
         with_game(|game| {
@@ -1202,7 +1135,7 @@ pub(in crate::game) mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn living_flags_nested_guest_flags_restore_outer_and_refuse_fake_sleep() {
         use horizon_client::{lan::guest::Guest, motion::PlayerMotion};
         with_game(|game| {
@@ -1212,7 +1145,7 @@ pub(in crate::game) mod tests {
             bed(game, "minecraft:red_bed", [5, 64, 5]);
             let motion = PlayerMotion::new(game.motion, Vec3::ZERO).unwrap();
             let mut fake = Guest::connectionless(14, 14, "fake14".into(), 14, [0.0; 3], motion);
-            fake.dimension = game.dim.id().into();
+            fake.dimension = game.dim.id().to_owned();
             game.lan.as_mut().unwrap().hub.guests.push(fake);
             let fake = game.living(game.entity(14).unwrap()).unwrap();
             for conn in [12, 13, 14] {
@@ -1272,7 +1205,7 @@ pub(in crate::game) mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn living_flags_villager_sleep_rejects_invalid_beds_without_mutation() {
         crate::game::entity::taken_pass_tests::in_both_dimensions(|game, balance| {
             guest_server(game, true, false);
@@ -1360,7 +1293,7 @@ pub(in crate::game) mod tests {
         });
     }
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn a_block_part_decides_what_a_living_entity_climbs() {
         // The fixture's parts: glass is a ladder to even entity ids, a vine to none.
         mod_platform::__private::part_tests::ladder_game_thread();
@@ -1553,63 +1486,6 @@ pub(in crate::game) mod tests {
                     assert_eq!(player_climbs(game, 41), (climbs, remembered));
                 }
             })
-        });
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn start_gliding_sets_the_live_flag_and_refuses_other_kinds() {
-        with_game(|game| {
-            guest_server(game, false, true);
-            // A mob starts and reads back its glide flag without elytra checks.
-            let mob = cow(game, 50);
-            assert_eq!(mob.is_gliding(game), Some(false));
-            assert!(mob.start_gliding(game));
-            assert!(
-                game.mobs
-                    .iter()
-                    .find(|m| m.id == 50)
-                    .unwrap()
-                    .extra
-                    .fall_flying
-            );
-            assert_eq!(mob.is_gliding(game), Some(true));
-            assert!(mob.stop_gliding(game));
-            assert_eq!(mob.is_gliding(game), Some(false));
-
-            // An armor stand refuses to start gliding.
-            game.armor_stands
-                .push(horizon_client::entities::ArmorStand::new(
-                    51,
-                    Vec3::ZERO,
-                    0.0,
-                ));
-            let stand = game.living(game.entity(51).unwrap()).unwrap();
-            assert!(!stand.start_gliding(game));
-            assert_eq!(stand.is_gliding(game), None);
-
-            // The player in place starts and stops its own glide flag.
-            let player = game.living(game.entity(0).unwrap()).unwrap();
-            assert_eq!(player.is_gliding(game), Some(false));
-            assert!(player.start_gliding(game));
-            assert!(game.player.as_ref().unwrap().fall_flying);
-            assert_eq!(player.is_gliding(game), Some(true));
-            assert!(player.stop_gliding(game));
-            assert_eq!(player.is_gliding(game), Some(false));
-
-            // A guest starts and stops its own glide flag.
-            let (guest_living, _rx) = guest(game, 52);
-            assert_eq!(guest_living.is_gliding(game), Some(false));
-            assert!(guest_living.start_gliding(game));
-            assert!(game.command_guest(52).unwrap().fall_flying);
-            assert_eq!(guest_living.is_gliding(game), Some(true));
-            assert!(guest_living.stop_gliding(game));
-            assert!(!game.command_guest(52).unwrap().fall_flying);
-            assert_eq!(guest_living.is_gliding(game), Some(false));
-
-            // A stale handle refuses.
-            game.mobs.iter_mut().find(|m| m.id == 50).unwrap().removed = true;
-            assert!(!mob.start_gliding(game));
         });
     }
 }

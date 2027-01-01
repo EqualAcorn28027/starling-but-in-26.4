@@ -22,7 +22,6 @@ use std::{
 mod chunks;
 mod commands;
 mod mods;
-mod players;
 mod ticks;
 mod world;
 
@@ -100,7 +99,6 @@ impl Game<'_> {
             self.hot_ticks(&mut recorder)?;
             self.hot_commands(&mut recorder)?;
             self.hot_chunks(&mut recorder)?;
-            self.hot_players(&mut recorder)?;
         }
         self.hot_mods(&mut recorder, listening)
     }

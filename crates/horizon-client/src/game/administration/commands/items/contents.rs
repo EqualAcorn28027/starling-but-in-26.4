@@ -27,7 +27,7 @@ impl<'a> Provider<'a> {
 }
 impl Component {
     pub(super) fn named(name: &str) -> Option<Self> {
-        match super::slot_sources::kind(name).as_str() {
+        match name.strip_prefix("minecraft:").unwrap_or(name) {
             "container" => Some(Self::Container),
             "bundle_contents" => Some(Self::Bundle),
             "charged_projectiles" => Some(Self::Charged),
@@ -184,7 +184,6 @@ impl Game<'_> {
         };
         let mut slots = component.items(&stack);
         let mut changed = 0;
-        let mut mints = Vec::new();
         for i in 0..slots.len() {
             if !self.select_contents_item(candidate, selected, slots[i].as_ref(), true) {
                 continue;
@@ -192,22 +191,15 @@ impl Game<'_> {
             let Some(current) = slots[i].clone() else {
                 continue;
             };
-            let original = self.provenance_on().then(|| current.clone());
-            let mut next =
+            let next =
                 modifier(self, current).filter(|s| s.count > 0 && &*s.item != "minecraft:air");
             if self.contents_accepts(component, &slots, i, next.as_ref()) {
-                if let Some(stack) = &mut next
-                    && let Some(mint) =
-                        self.prepare_command_slot_mint(parent, stack, original.as_ref())
-                {
-                    mints.push(mint);
-                }
                 slots[i] = next;
                 changed += 1;
             }
         }
         component.store(&mut stack, slots);
-        if self.with_command_mints(parent, mints, |game| game.slot_set(parent, Some(stack))) {
+        if self.slot_set(parent, Some(stack)) {
             changed
         } else {
             0
@@ -232,7 +224,6 @@ impl Game<'_> {
             .unwrap_or_else(|| ItemStack::new("minecraft:air", 0));
         let mut slots = component.items(&stack);
         let mut changed = 0;
-        let mut mints = Vec::new();
         for i in 0..slots.len() {
             if !has_next(items, *position, mode) {
                 break;
@@ -240,13 +231,8 @@ impl Game<'_> {
             if !self.select_contents_item(candidate, selected, slots[i].as_ref(), false) {
                 continue;
             }
-            let mut next = next_item(items, position, mode);
+            let next = next_item(items, position, mode);
             if self.contents_accepts(component, &slots, i, next.as_ref()) {
-                if let Some(stack) = &mut next
-                    && let Some(mint) = self.prepare_command_slot_mint(parent, stack, None)
-                {
-                    mints.push(mint);
-                }
                 slots[i] = next;
                 changed += 1;
             }
@@ -262,13 +248,7 @@ impl Game<'_> {
             if !self.contents_accepts(component, &slots, slots.len(), next.as_ref()) {
                 break;
             }
-            let mut next = next_item(items, position, mode);
-            if let Some(stack) = &mut next
-                && let Some(mint) = self.prepare_command_slot_mint(parent, stack, None)
-            {
-                mints.push(mint);
-            }
-            slots.push(next);
+            slots.push(next_item(items, position, mode));
             changed += 1;
         }
         // ItemStack.EMPTY cannot gain components, though its virtual mutable
@@ -277,7 +257,7 @@ impl Game<'_> {
             return changed;
         }
         component.store(&mut stack, slots);
-        if self.with_command_mints(parent, mints, |game| game.slot_set(parent, Some(stack))) {
+        if self.slot_set(parent, Some(stack)) {
             changed
         } else {
             0
@@ -353,19 +333,6 @@ mod tests {
             Some(&Tag::compound([("audit", Tag::Int(7))]))
         );
         assert_eq!(Component::Container.items(&parent), slots);
-    }
-
-    #[test]
-    fn leading_colon_component_names_use_the_default_namespace() {
-        assert_eq!(Component::named(":container"), Some(Component::Container));
-        assert_eq!(
-            Component::named(":bundle_contents"),
-            Some(Component::Bundle)
-        );
-        assert_eq!(
-            Component::named(":charged_projectiles"),
-            Some(Component::Charged)
-        );
     }
 
     #[test]

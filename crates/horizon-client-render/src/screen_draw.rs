@@ -589,7 +589,7 @@ pub fn button(
     } else {
         "widget/button"
     };
-    sprite(out, sprite_id, x, y, w, h);
+    sprite(out, &crate::ui::button_take(sprite_id, x, y), x, y, w, h);
     // `AbstractWidget.WithInactiveMessage.defaultInactiveMessage`: an inactive
     // widget's message is -6250336 (0xFFA0A0A0), not the active white.
     let inactive;
@@ -599,7 +599,15 @@ pub fn button(
         inactive = label.clone().with_color(0xFFA0_A0A0);
         &inactive
     };
-    scrolling_string_over_contents(out, m, label, x, y, w, h, 2, now_ms);
+    // A skin whose pressed buttons turn whiter writes on them in its dark ink, unshadowed.
+    let label = match crate::ui::pressed_label() {
+        Some(rgb) if active && highlighted => label.clone().with_style(&Style {
+            shadow_color: Some(0),
+            ..Style::color(rgb)
+        }),
+        _ => label.clone(),
+    };
+    scrolling_string_over_contents(out, m, &label, x, y, w, h, 2, now_ms);
 }
 /// `Tooltip.splitTooltip` of a widget's tooltip, shown under the mouse.
 pub fn tooltip(out: &mut Vec<Draw>, m: &Measure, message: &Text, mouse: (i32, i32)) {
@@ -630,9 +638,6 @@ pub struct TextField {
     pub width: i32,
     pub height: i32,
     pub focused: bool,
-    /// `EditBox.isEditable`: a read-only field asks for the forbidden sign
-    /// under the pointer instead of the I-beam.
-    pub editable: bool,
     pub text_color: i32,
     pub text_shadow: bool,
     pub hint: Option<Text>,
@@ -677,7 +682,6 @@ impl TextField {
             width,
             height,
             focused: false,
-            editable: true,
             text_color: -2039584,
             text_shadow: true,
             hint: None,
@@ -877,18 +881,14 @@ impl TextField {
         self.set_cursor(m, pos);
         self.set_highlight(m, pos);
     }
-    /// `findClickedPositionInText`: the character boundary under `x`.
-    fn clicked_position(&self, m: &Measure, x: f64) -> usize {
-        let pos = (x.floor() as i32 - self.text_x()).clamp(0, self.inner_width());
-        let rest = sub(&self.value, self.display, chars(&self.value));
-        self.display + m.plain(&rest, pos, false)
-    }
     /// `onClick`: the cursor where the mouse is (`findClickedPositionInText`).
     /// `EditBox.onClick` / `MultiLineEditBox.onClick`: a double click selects
     /// the word the pointer is in (`EditBox.selectWord`), any other click
     /// places the caret there.
     pub fn click(&mut self, m: &Measure, x: f64, extend: bool, double: bool) {
-        let at = self.clicked_position(m, x);
+        let pos = (x.floor() as i32 - self.text_x()).min(self.inner_width());
+        let rest = sub(&self.value, self.display, chars(&self.value));
+        let at = self.display + m.plain(&rest, pos, false);
         if double {
             let start = crate::ui::word_position(&self.value, -1, at);
             let end = crate::ui::word_position(&self.value, 1, at);
@@ -897,11 +897,6 @@ impl TextField {
         } else {
             self.move_cursor_to(m, at, extend);
         }
-    }
-    /// `EditBox.onDrag`: the selection follows the pointer.
-    pub fn drag_to(&mut self, m: &Measure, x: f64) {
-        let at = self.clicked_position(m, x);
-        self.move_cursor_to(m, at, true);
     }
     pub fn contains(&self, x: f64, y: f64) -> bool {
         x >= self.x as f64
@@ -918,20 +913,6 @@ impl TextField {
         blink_ms: u64,
         format: Option<&dyn Fn(&str, usize) -> Text>,
     ) {
-        self.draw_hovered(out, m, blink_ms, format, false);
-    }
-    /// [`Self::draw`] with the pointer's hover over the field: a hovered box
-    /// asks for the I-beam, or the forbidden sign when it takes no input
-    /// (`EditBox.handleCursor`); not hovered asks for nothing.
-    pub fn draw_hovered(
-        &self,
-        out: &mut Vec<Draw>,
-        m: &Measure,
-        blink_ms: u64,
-        format: Option<&dyn Fn(&str, usize) -> Text>,
-        hovered: bool,
-    ) {
-        crate::widgets::text_cursor(hovered, self.editable);
         let rect = [
             self.x as f32,
             self.y as f32,
@@ -1099,48 +1080,37 @@ pub fn paint(batch: &mut HudBatch, atlas: &HudAtlas, draws: &[Draw]) -> Option<u
                 tex,
                 color,
             } => {
-                let texture = texture.strip_prefix("minecraft:").unwrap_or(texture);
-                let texture = texture
+                let key = texture
                     .trim_start_matches("textures/")
                     .trim_end_matches(".png");
-                let key = if atlas.sprites.contains_key(texture) {
-                    texture
+                let key = if atlas.sprites.contains_key(key) {
+                    key
                 } else {
                     "misc/unknown_pack"
                 };
                 let color = crate::hud_layout::abgr(*color as u32);
-                batch.pack_blit(
-                    atlas,
-                    texture,
-                    [*x as f32, *y as f32, *w as f32, *h as f32],
-                    [*u, *v, src[0] as f32, src[1] as f32],
-                    [tex[0] as f32, tex[1] as f32],
-                    color,
-                    |batch| {
-                        if src[0] == tex[0] && src[1] == tex[1]
-                            || (*u == 0.0 && *v == 0.0 && src[0] <= tex[0] && src[1] <= tex[1])
-                        {
-                            if let Some(mut r) = atlas.sprites.get(key).copied() {
-                                let (du, dv) = (r.u1 - r.u0, r.v1 - r.v0);
-                                r.u1 = r.u0 + du * src[0] as f32 / tex[0] as f32;
-                                r.v1 = r.v0 + dv * src[1] as f32 / tex[1] as f32;
-                                batch.rect_uv(*x as f32, *y as f32, *w as f32, *h as f32, r, color);
-                            }
-                        } else {
-                            crate::ui::tiled(
-                                batch,
-                                atlas,
-                                key,
-                                *x as f32,
-                                *y as f32,
-                                *w as f32,
-                                *h as f32,
-                                tex[0] as f32,
-                                color,
-                            );
-                        }
-                    },
-                );
+                if src[0] == tex[0] && src[1] == tex[1]
+                    || (*u == 0.0 && *v == 0.0 && src[0] <= tex[0] && src[1] <= tex[1])
+                {
+                    if let Some(mut r) = atlas.sprites.get(key).copied() {
+                        let (du, dv) = (r.u1 - r.u0, r.v1 - r.v0);
+                        r.u1 = r.u0 + du * src[0] as f32 / tex[0] as f32;
+                        r.v1 = r.v0 + dv * src[1] as f32 / tex[1] as f32;
+                        batch.rect_uv(*x as f32, *y as f32, *w as f32, *h as f32, r, color);
+                    }
+                } else {
+                    crate::ui::tiled(
+                        batch,
+                        atlas,
+                        key,
+                        *x as f32,
+                        *y as f32,
+                        *w as f32,
+                        *h as f32,
+                        tex[0] as f32,
+                        color,
+                    );
+                }
             }
             Draw::Fill {
                 x0,
@@ -1600,28 +1570,5 @@ mod max_length_tests {
         field.max_length = 4;
         field.insert_text(&m, "ab😀");
         assert_eq!(field.value, "ab😀", "four units, both of the emoji's");
-    }
-
-    #[test]
-    fn a_hovered_chat_field_requests_its_cursor() {
-        use crate::widgets::{Cursor, take_cursor};
-        let atlas = atlas();
-        let m = Measure(&atlas.font);
-        let mut field = TextField::new(0, 0, 200, 20);
-        field.set_value(&m, "abc");
-        let draw = |field: &TextField, hovered: bool| {
-            let _ = take_cursor();
-            field.draw_hovered(&mut Vec::new(), &m, 0, None, hovered);
-            take_cursor()
-        };
-        assert_eq!(draw(&field, true), Cursor::Ibeam);
-        assert_eq!(draw(&field, false), Cursor::Arrow);
-        // A read-only field asks for the forbidden sign instead.
-        field.editable = false;
-        assert_eq!(draw(&field, true), Cursor::NotAllowed);
-        // The plain draw asks for nothing.
-        let _ = take_cursor();
-        field.draw(&mut Vec::new(), &m, 0, None);
-        assert_eq!(take_cursor(), Cursor::Arrow);
     }
 }

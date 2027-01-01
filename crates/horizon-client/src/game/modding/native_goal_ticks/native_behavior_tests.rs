@@ -105,7 +105,7 @@ fn wrapped(min: i32, max: i32, behavior: Box<dyn Behavior>) -> mobs::mod_behavio
     })
 }
 
-/// The mob's brain-tick shape, as the goal tests lend it (arismoko/horizon#1077): the mob
+/// The mob's brain-tick shape, as the goal tests lend it (#1077): the mob
 /// lifted out of the game, the world with the goal host beside it, and a
 /// level random the test owns, all handed to `drive` together.
 fn with_mob_world(
@@ -128,7 +128,7 @@ fn with_mob_world(
 
 /// The level random's state, for the draw assertions.
 fn random_of(level: &mut DamageLevel<'_>) -> (u64, Option<f64>) {
-    (&**level.random()).into()
+    (&*level.random()).into()
 }
 
 /// The mods of the `NoBrain` test: a part on a zombie whose one behavior add
@@ -188,7 +188,7 @@ impl Hooks for Mod {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources"]
 fn a_start_that_passes_its_checks_draws_once_and_runs() {
     let _test = TEST.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     CALLS.lock().unwrap().clear();
@@ -206,7 +206,7 @@ fn a_start_that_passes_its_checks_draws_once_and_runs() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources"]
 fn a_failed_entry_condition_draws_nothing_and_calls_nothing() {
     let _test = TEST.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     CALLS.lock().unwrap().clear();
@@ -239,7 +239,7 @@ fn a_failed_entry_condition_draws_nothing_and_calls_nothing() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources"]
 fn the_duration_ends_it_and_can_still_use_keeps_it() {
     let _test = TEST.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     CALLS.lock().unwrap().clear();
@@ -272,7 +272,7 @@ fn the_duration_ends_it_and_can_still_use_keeps_it() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources"]
 fn without_can_still_use_it_lives_one_brain_tick() {
     let _test = TEST.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     CALLS.lock().unwrap().clear();
@@ -294,7 +294,7 @@ fn without_can_still_use_it_lives_one_brain_tick() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources"]
 fn a_panic_is_contained_and_the_behavior_is_done() {
     let _test = TEST.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     CALLS.lock().unwrap().clear();
@@ -316,7 +316,7 @@ fn a_panic_is_contained_and_the_behavior_is_done() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources"]
 fn a_type_with_no_brain_is_refused_at_construction() {
     let _test = TEST.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     REFUSALS.lock().unwrap().clear();
@@ -333,7 +333,7 @@ fn a_type_with_no_brain_is_refused_at_construction() {
     });
 }
 
-// ---- The villager brain (arismoko/horizon#824's first wiring) ---------------------------
+// ---- The villager brain (#824's first wiring) ---------------------------
 
 /// Values the villager behaviors read back, for the journal.
 static READS: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -437,13 +437,13 @@ fn random_states(
 ) -> ((u64, Option<f64>), (u64, Option<f64>)) {
     let mobs = game.mobs.lift();
     let mob = mobs.iter().find(|m| m.id == id).unwrap();
-    let mob_state = (&*mob.random).into();
+    let mob_state = (&mob.random).into();
     game.mobs.restore(mobs, RestoreOrder::SurvivorsFirst);
-    (mob_state, (&**level.random()).into())
+    (mob_state, (&*level.random()).into())
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources"]
 fn behaviors_join_after_vanilla_of_their_priority_and_activity() {
     let _test = TEST.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     ADDS.lock().unwrap().clear();
@@ -482,7 +482,7 @@ fn behaviors_join_after_vanilla_of_their_priority_and_activity() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources"]
 fn a_behavior_writes_the_walk_target_and_the_refusals_hold() {
     let _test = TEST.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     CALLS.lock().unwrap().clear();
@@ -516,7 +516,7 @@ fn a_behavior_writes_the_walk_target_and_the_refusals_hold() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources"]
 fn only_an_active_activity_starts_but_core_always_does() {
     let _test = TEST.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     CALLS.lock().unwrap().clear();
@@ -563,7 +563,7 @@ fn only_an_active_activity_starts_but_core_always_does() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources"]
 fn a_running_behavior_keeps_ticking_across_the_activity_change() {
     let _test = TEST.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     CALLS.lock().unwrap().clear();
@@ -608,7 +608,7 @@ fn a_running_behavior_keeps_ticking_across_the_activity_change() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources"]
 fn refresh_stops_a_running_behavior_and_the_rebuild_is_fresh() {
     let _test = TEST.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     CALLS.lock().unwrap().clear();
@@ -665,7 +665,7 @@ fn refresh_stops_a_running_behavior_and_the_rebuild_is_fresh() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources"]
 fn a_villager_without_mod_behaviors_draws_what_a_parts_free_one_does() {
     let _test = TEST.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     // The 50-tick run of one phase: the same villager spot, the same game
@@ -734,7 +734,7 @@ fn animal_tick(
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources"]
 fn a_sniffer_behavior_sets_a_walk_target() {
     let _test = TEST.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     READS.lock().unwrap().clear();
@@ -765,7 +765,7 @@ fn a_sniffer_behavior_sets_a_walk_target() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources"]
 fn animal_behaviors_join_after_vanilla_of_their_priority() {
     let _test = TEST.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     ADDS.lock().unwrap().clear();
@@ -830,7 +830,7 @@ fn animal_behaviors_join_after_vanilla_of_their_priority() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources"]
 fn grown_up_stops_a_running_ghastling_behavior() {
     let _test = TEST.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     CALLS.lock().unwrap().clear();
@@ -928,7 +928,7 @@ fn warden_tick(
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources"]
 fn a_breeze_behavior_starts_in_fight_and_writes_its_target() {
     let _test = TEST.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     READS.lock().unwrap().clear();
@@ -960,7 +960,7 @@ fn a_breeze_behavior_starts_in_fight_and_writes_its_target() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources"]
 fn warden_behaviors_join_after_vanilla_of_their_priority() {
     let _test = TEST.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     ADDS.lock().unwrap().clear();
@@ -1019,7 +1019,7 @@ fn warden_behaviors_join_after_vanilla_of_their_priority() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources"]
 fn a_panicking_behavior_leaves_the_rest_of_the_tick_working() {
     let _test = TEST.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     CALLS

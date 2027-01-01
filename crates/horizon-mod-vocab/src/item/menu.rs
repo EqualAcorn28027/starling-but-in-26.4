@@ -59,6 +59,35 @@ pub enum MenuReplace {
     InPlace,
 }
 
+/// Why `menu_set_items` replaced nothing. Nothing was sent when one comes back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum MenuItemsRefusal {
+    /// The call was made on a client.
+    Client,
+    /// No player of that UUID is placed here.
+    NoPlayer,
+    /// `window` is not the `open_menu` menu the player has open.
+    NotOpen,
+    /// The game's item conversion refused one of the stacks: an item the world lacks, a count
+    /// or damage the item does not allow.
+    Stack(crate::StackWriteError),
+}
+
+impl From<crate::StackWriteError> for MenuItemsRefusal {
+    fn from(error: crate::StackWriteError) -> Self {
+        Self::Stack(error)
+    }
+}
+
+impl crate::NoBackend for MenuItemsRefusal {
+    /// No game behind the host: no player is placed there.
+    fn no_backend() -> Self {
+        Self::NoPlayer
+    }
+}
+
 /// How a complete drag distributes the carried stack.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 // exhaustive: vanilla has split, one-per-slot and creative-fill drags
@@ -79,26 +108,6 @@ pub struct MenuButtonContext {
     pub pos: [i32; 3],
     pub id: i32,
 }
-/// Identity and optional location of a player pressing a mod menu button.
-#[non_exhaustive]
-#[derive(horizon_mod_api_macros::Wire)]
-pub struct MenuButtonClickContext {
-    pub player: u128,
-    pub player_entity_id: i32,
-    pub pos: Option<[i32; 3]>,
-    pub id: i32,
-}
-impl MenuButtonClickContext {
-    /// Record the pressing player, optional menu location and button id.
-    pub fn new(player: u128, player_entity_id: i32, pos: Option<[i32; 3]>, id: i32) -> Self {
-        Self {
-            player,
-            player_entity_id,
-            pos,
-            id,
-        }
-    }
-}
 /// The logical side on which a menu click runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 // exhaustive: a closed set the game matches without a wildcard
@@ -109,17 +118,12 @@ pub enum LogicalSide {
 }
 /// Operations on the clicked slot, including its placement and take rules.
 pub trait SlotView {
-    /// The phase of the pickup click that lent this slot.
-    fn stacking_direction(&self) -> StackedOnOtherDirection;
     fn item(&self) -> Option<ItemStack>;
     /// Test placement without imposing resident stack count or damage maxima.
     /// Unknown item identities or unrepresentable component payloads still refuse.
     fn may_place(&self, stack: &ItemStack) -> bool;
     fn may_pickup(&self) -> bool;
     fn allow_modification(&self) -> bool;
-    /// Replace the slot's stack directly (`Slot.set`), without running take side effects
-    /// such as crafting ingredient consumption or merchant trade accounting.
-    fn set(&mut self, stack: Option<ItemStack>);
     fn safe_insert(&mut self, stack: Option<ItemStack>, count: u32) -> Option<ItemStack>;
     fn safe_take(&mut self, count: u32, max: u32) -> Option<ItemStack>;
 }
@@ -135,18 +139,6 @@ impl CarriedAccess<'_> {
         *self.0 = stack;
     }
 }
-/// Which phase of menu click-stacking dispatch is running (`tryItemClickBehaviourOverride`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, horizon_mod_api_macros::Wire)]
-// exhaustive: the three vanilla click-stacking phases
-pub enum StackedOnOtherDirection {
-    /// The global `Hooks::item_stacked_on_other` event, before either item override.
-    #[default]
-    Event,
-    /// The carried item's `ItemPart::item_stacked_on_other` (`Item.overrideStackedOnOther`).
-    CarriedOnOther,
-    /// The clicked slot item's `ItemPart::item_stacked_on_other` (`Item.overrideOtherStackedOnMe`).
-    OtherStackedOnMe,
-}
 // no wire: borrowed call-scoped view; transport uses owned snapshots rather than serializing references.
 /// A pickup click's slot and cursor, including empty stacks.
 // exhaustive: the game builds it with a literal; mods only read it
@@ -160,12 +152,6 @@ pub struct StackedOnOther<'a> {
     pub carried: CarriedAccess<'a>,
     pub clicked: &'a mut dyn SlotView,
     pub cancellation_result: bool,
-}
-impl StackedOnOther<'_> {
-    /// Read the phase through the borrowed slot, keeping the global event's wire layout unchanged.
-    pub fn direction(&self) -> StackedOnOtherDirection {
-        self.clicked.stacking_direction()
-    }
 }
 /// What `AnvilUpdateEvent` asks about once `createResult` made vanilla's
 /// result with a left input, and what the mods may change: the `output`,
@@ -238,69 +224,6 @@ impl AnvilUpdate {
         result.result = self.output;
     }
 }
-/// Inputs and baseline result for [`PlayerRef::anvil_update`](crate::PlayerRef::anvil_update),
-/// mirroring what the vanilla anvil menu supplies to `anvil_update` listeners
-/// (`CommonHooks.onAnvilUpdate`).
-#[derive(Clone, Debug, PartialEq)]
-// exhaustive: mods build this literal to call `PlayerRef::anvil_update`
-#[derive(horizon_mod_api_macros::Wire)]
-pub struct AnvilUpdateInputs {
-    /// Left anvil input slot.
-    pub left: ItemStack,
-    /// Optional right anvil input slot (`None` for a rename).
-    pub right: Option<ItemStack>,
-    /// The rename box's text (`None` when none was sent).
-    pub name: Option<String>,
-    /// Baseline output stack before listeners run.
-    pub output: Option<ItemStack>,
-    /// Baseline level cost before listeners run.
-    pub xp_cost: i32,
-    /// Baseline material cost (units of `right` consumed) before listeners run.
-    pub material_cost: i32,
-}
-impl AnvilUpdateInputs {
-    /// Builds an inputs record from the anvil slots, rename text and baseline result.
-    pub fn new(
-        left: ItemStack,
-        right: Option<ItemStack>,
-        name: Option<String>,
-        output: Option<ItemStack>,
-        xp_cost: i32,
-        material_cost: i32,
-    ) -> Self {
-        Self {
-            left,
-            right,
-            name,
-            output,
-            xp_cost,
-            material_cost,
-        }
-    }
-}
-/// Edits left by `anvil_update` listeners after
-/// [`PlayerRef::anvil_update`](crate::PlayerRef::anvil_update) ran without cancellation.
-#[derive(Clone, Debug, PartialEq)]
-#[non_exhaustive]
-#[derive(horizon_mod_api_macros::Wire)]
-pub struct AnvilUpdateEdits {
-    /// Resulting output stack, or `None` for no output.
-    pub output: Option<ItemStack>,
-    /// Signed level cost preserved from the listeners; zero or less prevents taking the output.
-    pub xp_cost: i32,
-    /// Material units of `right` consumed; negative values clamp to zero when applied.
-    pub material_cost: i32,
-}
-impl AnvilUpdateEdits {
-    /// Builds an edits record from the resulting output and costs.
-    pub fn new(output: Option<ItemStack>, xp_cost: i32, material_cost: i32) -> Self {
-        Self {
-            output,
-            xp_cost,
-            material_cost,
-        }
-    }
-}
 /// What `GrindstoneEvent.OnPlaceItem` asks about once the inputs changed,
 /// and what the mods may set: an `output` (none until a mod sets one) and,
 /// with it, `xp` (-1 for vanilla's experience). `vanilla_output` is the
@@ -328,10 +251,8 @@ pub struct GrindstoneTake {
     pub new_top: Option<ItemStack>,
     pub new_bottom: Option<ItemStack>,
 }
-/// An anvil craft as `AnvilCraftEvent` reports it: the inputs, the result
-/// taken, and the menu's experience level cost (`xp_cost`), captured before
-/// the take changes anything and shared identically by `anvil_craft_pre` and
-/// `anvil_craft_post`.
+/// An anvil craft as `AnvilCraftEvent` reports it: the inputs and the result
+/// taken, before the crafting changed anything.
 #[derive(Clone, Debug, PartialEq)]
 // exhaustive: the game builds it with a literal; mods only read it
 #[derive(horizon_mod_api_macros::Wire)]
@@ -339,9 +260,6 @@ pub struct AnvilCraft {
     pub left: Option<ItemStack>,
     pub right: Option<ItemStack>,
     pub output: ItemStack,
-    /// The anvil menu's experience level cost (`AnvilMenu.getCost()`) captured
-    /// before the take clears it.
-    pub xp_cost: i32,
 }
 
 /// One of a menu's own (non-player) containers: the key a `menu_slot_rules` ask names its slot's
@@ -395,50 +313,5 @@ impl MenuSlotContext {
     /// it is empty or the menu has no such slot.
     pub fn slot(&self, container: MenuContainer, index: usize) -> Option<&ItemStack> {
         self.slots.get(container as usize)?.get(index)?.as_ref()
-    }
-}
-
-/// One non-result input slot whose stack changed in a backed blockless mod menu, reported in a
-/// batched [`MenuPart::menu_slot_changed`](crate::MenuPart::menu_slot_changed) call.
-#[derive(Clone, Debug, PartialEq)]
-#[non_exhaustive]
-#[derive(horizon_mod_api_macros::Wire)]
-pub struct MenuSlotChange {
-    /// The menu container slot index that changed.
-    pub slot: usize,
-    /// The stack in the slot before the change, or `None` if it was empty.
-    pub before: Option<ItemStack>,
-    /// The stack in the slot after the change, or `None` if it is now empty.
-    pub after: Option<ItemStack>,
-}
-
-impl MenuSlotChange {
-    /// Creates a slot-change record for `slot` from `before` to `after`.
-    pub fn new(slot: usize, before: Option<ItemStack>, after: Option<ItemStack>) -> Self {
-        Self {
-            slot,
-            before,
-            after,
-        }
-    }
-}
-
-/// One slot write requested by a [`MenuPart::menu_slot_changed`](crate::MenuPart::menu_slot_changed)
-/// listener to update a backed menu slot (for example, computing or clearing a take-only result
-/// slot).
-#[derive(Clone, Debug, PartialEq)]
-#[non_exhaustive]
-#[derive(horizon_mod_api_macros::Wire)]
-pub struct MenuSlotWrite {
-    /// The menu container slot index to write.
-    pub slot: usize,
-    /// The stack to place in the slot, or `None` to clear it.
-    pub stack: Option<ItemStack>,
-}
-
-impl MenuSlotWrite {
-    /// Creates a write setting `slot` to `stack` (or clearing it when `None`).
-    pub fn new(slot: usize, stack: Option<ItemStack>) -> Self {
-        Self { slot, stack }
     }
 }

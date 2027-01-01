@@ -1,5 +1,5 @@
 #![cfg(test)]
-//! `block_entity_client_tick` (arismoko/horizon#3611), through a client's real frames (`client_tick_steps` after
+//! `block_entity_client_tick` (#3611), through a client's real frames (`client_tick_steps` after
 //! the frame's `update_world` drain): a client's copies of a type that declared client ticks are
 //! told once per client tick each, between `client_tick_pre`, the level's pre and its post, and
 //! `client_tick_post`, in the ticker list's order, with the data the frame's drain merged; not
@@ -188,7 +188,7 @@ fn ticked(ticks: &[([i32; 3], i32)]) -> Vec<String> {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_clients_frames_tick_its_declared_copies_until_they_go() {
     use crate::game::execution_role::ExecutionRole;
     use horizon_client::{
@@ -331,7 +331,7 @@ fn request(world: &Path) -> WorldRequest {
 
 /// A world's own ticks (a server's) never tell a client tick, a declared type's included.
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_server_never_ticks_a_client_ticker() {
     if run_fresh_cases(
         "game::native_hooks::block_entity_client_tick_tests::a_server_never_ticks_a_client_ticker",

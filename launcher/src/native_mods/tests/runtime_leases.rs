@@ -10,7 +10,6 @@ fn fresh_native_install_starts_directly_without_a_launcher_launch() {
         let mut actor = Command::new(std::env::current_exe().unwrap());
         actor
             .args([
-                "--include-ignored",
                 "--exact",
                 "native_mods::runtime_leases_tests::fresh_native_install_starts_directly_without_a_launcher_launch",
             ])
@@ -30,13 +29,12 @@ fn fresh_native_install_starts_directly_without_a_launcher_launch() {
     let root = PathBuf::from(root);
     fs::create_dir_all(root.join("home")).unwrap();
     if std::env::var_os("DIRECT_INSTALLED_GAME").is_some() {
-        horizon_platform::mod_package::holder::enter();
+        horizon_mod_package::holder::enter();
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
         command.args(std::env::args_os().skip(1));
         let selection =
-            horizon_platform::mod_package::selection::LaunchArguments::for_command(&command)
-                .unwrap();
-        let _capture = horizon_platform::mod_package::holder::acquire(&selection);
+            horizon_mod_package::selection::LaunchArguments::for_command(&command).unwrap();
+        let _capture = horizon_mod_package::holder::acquire(&selection);
         let registry = crate::run_leases::Registry::open().unwrap();
         let directory = cap_std::fs::Dir::open_ambient_dir(
             backend::version_dir("fresh"),
@@ -94,20 +92,16 @@ fn fresh_native_install_starts_directly_without_a_launcher_launch() {
         &[],
     )
     .unwrap();
-    let status = Command::new(backend::version_dir("fresh").join(backend::CLIENT))
-        .args([
-            // reexec_include_ignored: skip, the child reads these as launch arguments (`--key value`
-            // pairs), where a lone `--include-ignored` would leave the test name without a value
-            "--exact",
-            "native_mods::runtime_leases_tests::fresh_native_install_starts_directly_without_a_launcher_launch",
-        ])
-        .env("DIRECT_INSTALLED_GAME", "1")
-        .env("RUST_TEST_NOCAPTURE", "1")
-        .current_dir(root.join("home"))
-        .status()
-        .unwrap();
     assert!(
-        status.success(),
-        "direct installed game exited with {status}"
+        Command::new(backend::version_dir("fresh").join(backend::CLIENT))
+            .args([
+                "--exact",
+                "native_mods::runtime_leases_tests::fresh_native_install_starts_directly_without_a_launcher_launch"
+            ])
+            .env("DIRECT_INSTALLED_GAME", "1")
+            .current_dir(root.join("home"))
+            .status()
+            .unwrap()
+            .success()
     );
 }

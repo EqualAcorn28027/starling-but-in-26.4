@@ -3,9 +3,7 @@
 //! jockeys, strider jockeys, zombie horsemen) and the skeleton horse trap.
 //! Saving riders under `Passengers` lives in `persist.rs`.
 use super::Game;
-#[path = "passengers/mob_seating.rs"]
-mod mob_seating;
-use horizon_client::mobs::{Species, happy_ghast, riders};
+use horizon_client::mobs::{Species, riders};
 use horizon_core::{
     geometry::{Aabb, Vec3},
     random::{LegacyRandom, RandomSource},
@@ -27,32 +25,6 @@ fn trap_horse_scatter(random: &mut LegacyRandom) -> (f64, f64) {
 }
 
 impl Game<'_> {
-    /// `Entity.setRemoved` can run after handle retirement but before the
-    /// boat slot goes away. Capture its height before callbacks can move it.
-    pub(super) fn dismount_killed_boat(&mut self, id: u32) {
-        if let Some(boat) = self.boat_object(id) {
-            self.dismount_removed_passengers(id, Some(boat.position.y));
-        }
-    }
-
-    /// `Entity.setRemoved` for the actual cart, including a retained one.
-    pub(super) fn dismount_killed_cart(&mut self, id: u32) {
-        if let Some(cart) = self.cart_object(id) {
-            self.dismount_removed_passengers(id, Some(cart.position.y));
-        }
-    }
-
-    /// `Minecart.activateMinecart`: dismount from the cart at its position
-    /// on the rail, not from its stored copy at the start of the tick.
-    pub(super) fn dismount_cart_mob_at(&mut self, rider: u32, cart: &super::minecarts::Minecart) {
-        if self
-            .mob_object(rider)
-            .is_some_and(|mob| !mob.removed && mob.extra.mount == Some(cart.id))
-        {
-            self.dismount_mob_from_cart(rider, cart);
-        }
-    }
-
     /// Keep the actual removed object only while a passenger still refers to it.
     pub(super) fn retain_removed_vehicle(
         &mut self,
@@ -61,8 +33,7 @@ impl Game<'_> {
     ) {
         if self.riding == Some(id)
             || self.ridden_by_guest(id)
-            || self.mob_rides(id)
-            || self.general_riders(id).next().is_some()
+            || self.mob_objects().any(|mob| mob.extra.mount == Some(id))
         {
             vehicle.retire_attachment_registration();
             self.persist.removed_vehicles.insert(id, vehicle);
@@ -74,8 +45,7 @@ impl Game<'_> {
         if self.persist.removed_vehicles.contains_key(&id)
             && self.riding != Some(id)
             && !self.ridden_by_guest(id)
-            && !self.mob_rides(id)
-            && self.general_riders(id).next().is_none()
+            && !self.mob_objects().any(|mob| mob.extra.mount == Some(id))
         {
             self.persist.removed_vehicles.remove(&id);
             self.forget_entity(id);
@@ -120,49 +90,12 @@ impl Game<'_> {
         };
         self.start_riding_target(super::commands::Target::Mob(rider), vehicle, true)
     }
-    /// `Mob.startRiding` from a brain event. Check the actual seat at
-    /// the top of a piglin stack, including non-mob occupants.
-    pub(super) fn start_riding_mob(&mut self, rider: u32, vehicle: u32) -> bool {
-        let Some(vehicle) = riders::riding_target(&mut self.mobs, rider, vehicle) else {
-            return false;
-        };
-        let Some(mob) = self.mobs.iter().find(|m| m.id == vehicle && !m.removed) else {
-            return false;
-        };
-        let aboard = self.seat_counts(vehicle).0;
-        if !riders::can_add_passenger(mob, aboard) {
-            return false;
-        }
-        // `HappyGhast.addPassenger`: the goggles go down for the first rider
-        // aboard, before it joins. The event is made now (the rider is not
-        // linked yet) and played only if the boarding succeeds.
-        let down = if aboard == 0 && mob.species() == Species::HappyGhast {
-            happy_ghast::goggles(true, mob)
-        } else {
-            None
-        };
-        riders::link(&mut self.mobs, rider, vehicle);
-        let _ = self.handle_mob_events_reusable(&mut down.into_iter().collect::<Vec<_>>());
-        self.seat_mob(rider);
-        self.boarded_mob(rider, vehicle);
-        true
-    }
-    /// The tail of `Mob.startRiding` for a mob that boarded: `startRiding`'s
-    /// `sendEventAndTriggers` (the server players already on the vehicle),
-    /// then `Mob.startRiding`'s `dropLeash()`.
-    fn boarded_mob(&mut self, rider: u32, vehicle: u32) {
-        self.note_started_riding(vehicle);
-        self.break_leash(rider, true, false);
-    }
     /// Riders sit on their vehicles (`Entity.positionRider`), mobs or boats,
     /// and let go when the vehicle dies or is gone.
     pub(super) fn sync_riders(&mut self) {
         if !self.persist.off_level.is_empty() || !self.persist.removed_vehicles.is_empty() {
             self.sync_retained_riders();
             self.position_riders();
-            if self.remote.is_none() {
-                self.position_saved_passengers();
-            }
             if !self.persist.removed_vehicles.is_empty()
                 || self
                     .persist
@@ -210,7 +143,6 @@ impl Game<'_> {
                     || tnts.contains(&v)
                     || cushions.contains(&v)
                     || self.seat(v).is_some()
-                    || self.passenger_present(v)
                     || index.get(&v).is_some_and(|&j| !self.mobs[j].removed));
             if valid {
                 let place = (self.mobs[i].extra.vehicle_order, self.mobs[i].id);
@@ -222,48 +154,12 @@ impl Game<'_> {
                 let m = &mut self.mobs[i];
                 m.extra.mount = None;
                 m.extra.passenger = false;
-                if !m.removed && self.remote.is_none() {
-                    // Off its vehicle where it sat: a shulker centres on its block.
-                    let at = horizon_client::mobs::shulker::server_dismount_pos(m, m.position);
-                    m.position = at;
-                    m.previous = at;
-                }
             }
         }
-        riding.retain(|&vehicle, (order, _)| self.mob_can_lead_seats(vehicle, *order));
         for m in &mut self.mobs {
             m.extra.rider = riding.get(&m.id).map(|&(_, id)| id);
         }
-        self.note_mob_passengers();
         self.position_riders();
-        if self.remote.is_none() {
-            self.position_saved_passengers();
-        }
-    }
-    /// `BodyRotationControl.notCarryingMobPassengers` for each mob: is its first passenger
-    /// (`getFirstPassenger`) a `Mob`? A server seats a player ahead of any first passenger that is
-    /// no player (`Entity.addPassenger`), so a vehicle a player rides is never held; otherwise the
-    /// first is `extra.rider`.
-    fn note_mob_passengers(&mut self) {
-        let dimension = self.dim.id();
-        let players: std::collections::HashSet<u32> = self
-            .lan
-            .iter()
-            .flat_map(|h| h.hub.guests.iter())
-            .filter(|g| g.placed && g.dimension == dimension)
-            .filter_map(|g| g.vehicle)
-            .chain(self.riding.filter(|_| self.player.is_some()))
-            .collect();
-        // Retained passengers too: a resident vehicle's first rider may be off level.
-        let mobs: std::collections::HashSet<u32> = self
-            .mob_objects()
-            .filter(|m| m.extra.mount.is_some() && riders::is_mob(m))
-            .map(|m| m.id)
-            .collect();
-        for m in &mut self.mobs {
-            m.ai.body.mob_passenger = !players.contains(&m.id)
-                && m.extra.rider.is_some_and(|rider| mobs.contains(&rider));
-        }
     }
     fn sync_retained_riders(&mut self) {
         let invalid: Vec<_> = self
@@ -281,8 +177,7 @@ impl Game<'_> {
                         || self.cart_object(v).is_some()
                         || self.cushions.iter().any(|c| c.id == v)
                         || self.tnts.iter().any(|t| t.id == v && v != 0)
-                        || self.seat(v).is_some()
-                        || self.passenger_present(v));
+                        || self.seat(v).is_some());
                 (!valid).then_some((m.id, v))
             })
             .collect();
@@ -304,12 +199,10 @@ impl Game<'_> {
                     .or_insert(place);
             }
         }
-        first.retain(|&vehicle, (order, _)| self.mob_can_lead_seats(vehicle, *order));
         let ids: Vec<_> = self.mob_objects().map(|m| m.id).collect();
         for id in ids {
             self.mob_object_mut(id).unwrap().extra.rider = first.get(&id).map(|&(_, id)| id);
         }
-        self.note_mob_passengers();
         let blocked = self.mobs_below_off_level();
         for m in &mut self.mobs {
             if !blocked.contains(&m.id) && m.extra.boarding_cooldown > 0 {
@@ -340,280 +233,17 @@ impl Game<'_> {
         }
     }
 
-    /// `ServerLevel.tickPassenger` eligibility for resident mob passengers:
-    /// a passenger's `rideTick` runs only inside its root vehicle's tick, and
-    /// only while every link of the chain is in an entity-ticking chunk (the
-    /// passenger itself included). A piston can push a passenger out of a
-    /// lazy vehicle's chunk without dismounting it: the passenger then keeps
-    /// its displaced place and does not tick until the vehicle ticks again.
-    /// A vehicle that ticked this tick (a cart or boat that crossed out of
-    /// range on its own tick, or a mob in `just_ticked`) still seats its
-    /// riders on the far side, as vanilla's `tickNonPassenger` finishes the
-    /// tick it started. Vehicles with no resident object (players, who
-    /// always tick, removed vehicles, retained off-level objects) never
-    /// freeze a rider here: their own paths own them. A remote client seats
-    /// the riders of the vehicles it tracks itself, so it never freezes.
-    pub(super) fn lazy_vehicle_passengers(
-        &self,
-        just_ticked: &horizon_client::fast_hash::FxHashSet<u32>,
-    ) -> std::collections::HashSet<u32> {
-        if self.remote.is_some() {
-            return Default::default();
-        }
-        // The set only ever holds resident mounted mobs, so with none
-        // mounted (the common case: thousands of entities, no riders)
-        // there is nothing to freeze. Skip both maps entirely. Callers
-        // probing the set with non-mob or off-level parent ids from saved
-        // passenger trees never matched those either way.
-        let mounted = self
-            .mobs
-            .iter()
-            .filter(|m| m.extra.mount.is_some())
-            .count();
-        if mounted == 0 {
-            return Default::default();
-        }
-        let ticking = self.entity_ticking_area();
-        let mut lazy = std::collections::HashSet::new();
-        // Resolving each chain on demand scans the resident vecs, once per
-        // distinct vehicle on it, instead of hashing every entity. That
-        // wins while mounts are few; crowded vehicles keep the maps.
-        if mounted <= 32 {
-            let mut mob_cache: HashMap<u32, Option<(Vec3, Option<u32>, bool)>> = HashMap::new();
-            let mut vehicle_cache: HashMap<u32, Option<(Vec3, bool)>> = HashMap::new();
-            // The full maps below keep, per id, the last mob, cart and boat
-            // and the first of every other carrier kind (boats over carts);
-            // these scans keep that precedence while touching only the
-            // carrier ids a mount actually references.
-            let mut mob_lookup = |id: u32| {
-                if let Some(entry) = mob_cache.get(&id) {
-                    return *entry;
-                }
-                let entry = self
-                    .mobs
-                    .iter()
-                    .rev()
-                    .find(|m| m.id == id)
-                    .map(|m| (m.position, m.extra.mount, m.removed));
-                mob_cache.insert(id, entry);
-                entry
-            };
-            let mut vehicle_lookup = |id: u32| {
-                if let Some(entry) = vehicle_cache.get(&id) {
-                    return *entry;
-                }
-                let entry = self
-                    .boats
-                    .iter()
-                    .rev()
-                    .find(|b| b.id == id)
-                    .map(|b| (b.position, b.last_tick == Some(self.ticks)))
-                    .or_else(|| {
-                        self.carts
-                            .iter()
-                            .rev()
-                            .find(|c| c.id == id)
-                            .map(|c| (c.position, c.last_tick == Some(self.ticks)))
-                    })
-                    .or_else(|| {
-                        self.tnts
-                            .iter()
-                            .find(|t| t.id == id)
-                            .map(|t| (t.position, false))
-                    })
-                    .or_else(|| {
-                        self.cushions
-                            .iter()
-                            .find(|c| c.id == id)
-                            .map(|c| (c.position, false))
-                    })
-                    .or_else(|| {
-                        self.armor_stands
-                            .iter()
-                            .find(|a| a.id == id)
-                            .map(|a| (a.position, false))
-                    })
-                    .or_else(|| {
-                        self.others
-                            .iter()
-                            .find(|o| o.id == id)
-                            .map(|o| (o.position, false))
-                    })
-                    .or_else(|| {
-                        self.text_displays.get(&(id as i32)).map(|d| {
-                            let p = d.position();
-                            (Vec3::new(p.x, p.y, p.z), false)
-                        })
-                    })
-                    .or_else(|| {
-                        self.interactions
-                            .get(&(id as i32))
-                            .map(|i| (i.position, false))
-                    });
-                vehicle_cache.insert(id, entry);
-                entry
-            };
-            for m in &self.mobs {
-                if m.extra.mount.is_some()
-                    && !self.passenger_chain_ticks_with(
-                        m.id,
-                        &mut mob_lookup,
-                        &mut vehicle_lookup,
-                        &ticking,
-                        just_ticked,
-                    )
-                {
-                    lazy.insert(m.id);
-                }
-            }
-        } else {
-            // Resident mob vehicles by id: (position, mount, removed).
-            let mobs: HashMap<u32, (Vec3, Option<u32>, bool)> = self
-                .mobs
-                .iter()
-                .map(|m| (m.id, (m.position, m.extra.mount, m.removed)))
-                .collect();
-            // Resident non-mob vehicles by id: (position, ticked this tick).
-            let mut vehicles: HashMap<u32, (Vec3, bool)> = HashMap::new();
-            for c in &self.carts {
-                vehicles.insert(c.id, (c.position, c.last_tick == Some(self.ticks)));
-            }
-            for b in &self.boats {
-                vehicles.insert(b.id, (b.position, b.last_tick == Some(self.ticks)));
-            }
-            for t in &self.tnts {
-                vehicles.entry(t.id).or_insert((t.position, false));
-            }
-            for c in &self.cushions {
-                vehicles.entry(c.id).or_insert((c.position, false));
-            }
-            for a in &self.armor_stands {
-                vehicles.entry(a.id).or_insert((a.position, false));
-            }
-            for o in &self.others {
-                vehicles.entry(o.id).or_insert((o.position, false));
-            }
-            for (&id, d) in &self.text_displays {
-                let p = d.position();
-                vehicles
-                    .entry(id as u32)
-                    .or_insert((Vec3::new(p.x, p.y, p.z), false));
-            }
-            for (&id, i) in &self.interactions {
-                vehicles.entry(id as u32).or_insert((i.position, false));
-            }
-            for m in &self.mobs {
-                if m.extra.mount.is_some()
-                    && !self.passenger_chain_ticks(m.id, &mobs, &vehicles, &ticking, just_ticked)
-                {
-                    lazy.insert(m.id);
-                }
-            }
-        }
-        lazy
-    }
-
-    /// Whether the whole vehicle chain above mob `start` ticks this tick
-    /// (see `lazy_vehicle_passengers`): the start mob and every mob vehicle
-    /// in an entity-ticking chunk, up to a root vehicle that ticks (or that
-    /// ticked this tick, or that no resident object answers for).
-    fn passenger_chain_ticks(
-        &self,
-        start: u32,
-        mobs: &HashMap<u32, (Vec3, Option<u32>, bool)>,
-        vehicles: &HashMap<u32, (Vec3, bool)>,
-        ticking: &impl Fn(i32, i32) -> bool,
-        just_ticked: &horizon_client::fast_hash::FxHashSet<u32>,
-    ) -> bool {
-        let mut mob_lookup = |id: u32| mobs.get(&id).copied();
-        let mut vehicle_lookup = |id: u32| vehicles.get(&id).copied();
-        self.passenger_chain_ticks_with(
-            start,
-            &mut mob_lookup,
-            &mut vehicle_lookup,
-            ticking,
-            just_ticked,
-        )
-    }
-
-    /// `passenger_chain_ticks` over on-demand lookups instead of full maps.
-    fn passenger_chain_ticks_with(
-        &self,
-        start: u32,
-        mob_lookup: &mut impl FnMut(u32) -> Option<(Vec3, Option<u32>, bool)>,
-        vehicle_lookup: &mut impl FnMut(u32) -> Option<(Vec3, bool)>,
-        ticking: &impl Fn(i32, i32) -> bool,
-        just_ticked: &horizon_client::fast_hash::FxHashSet<u32>,
-    ) -> bool {
-        let ticking_at = |p: Vec3| ticking(p.x.floor() as i32, p.z.floor() as i32);
-        let Some((start_at, _, _)) = mob_lookup(start) else {
-            return true;
-        };
-        if !ticking_at(start_at) {
-            return false;
-        }
-        // The passenger node whose vehicle is next on the way to the root:
-        // a mob, or a non-mob vehicle of a saved passenger tree.
-        enum Node {
-            Mob(u32),
-            Vehicle(u32),
-        }
-        let mut node = Node::Mob(start);
-        let mut seen = std::collections::HashSet::from([start]);
-        loop {
-            let vehicle = match &node {
-                Node::Mob(id) => mob_lookup(*id).and_then(|m| m.1),
-                Node::Vehicle(id) => self.passenger_object_vehicle(*id),
-            };
-            let Some(vehicle) = vehicle else {
-                return true;
-            };
-            if let Some((pos, _, removed)) = mob_lookup(vehicle) {
-                if removed || just_ticked.contains(&vehicle) {
-                    return true;
-                }
-                if !ticking_at(pos) {
-                    return false;
-                }
-                if !seen.insert(vehicle) {
-                    return true;
-                }
-                node = Node::Mob(vehicle);
-                continue;
-            }
-            let Some((pos, ticked)) = vehicle_lookup(vehicle) else {
-                // A player (always ticking), a removed or retained vehicle:
-                // their own paths decide, never this freeze.
-                return true;
-            };
-            if ticked {
-                return true;
-            }
-            if !ticking_at(pos) {
-                return false;
-            }
-            if !seen.insert(vehicle) {
-                return true;
-            }
-            node = Node::Vehicle(vehicle);
-        }
-    }
-
     /// `Entity.positionRider` for every mob passenger: in its boat, then on
     /// its mob. A server's client places them itself too, as the server sends
     /// no passenger's position.
     pub(super) fn position_riders(&mut self) {
         let blocked = self.mobs_below_off_level();
-        // Passengers of a lazy vehicle are not seated until it ticks again
-        // (`ServerLevel.tickPassenger`): a piston-displaced rider keeps its
-        // displaced place instead of snapping back to its vehicle.
-        let lazy = self.lazy_vehicle_passengers(&self.creatures.ticked);
         // Every vehicle's riders in one pass over the mobs, not one pass per
         // boat, minecart and primed TNT. Seating moves the riders but changes
         // no one's vehicle, so it holds for all three.
         let mut riders = Riders::default();
         for (j, m) in self.mobs.iter().enumerate() {
-            if blocked.contains(&m.id) || lazy.contains(&m.id) {
+            if blocked.contains(&m.id) {
                 continue;
             }
             if let Some(v) = m.extra.mount {
@@ -634,10 +264,148 @@ impl Game<'_> {
         // Riders of riders settle over a few passes.
         for _ in 0..3 {
             for i in 0..self.mobs.len() {
-                if blocked.contains(&self.mobs[i].id) || lazy.contains(&self.mobs[i].id) {
+                if blocked.contains(&self.mobs[i].id) {
                     continue;
                 }
-                self.position_mob_rider(i, &index);
+                let Some(v) = self.mobs[i].extra.mount else {
+                    continue;
+                };
+                let Some(&j) = index.get(&v) else {
+                    // Boats, minecarts, primed TNT and cushions seated their
+                    // riders above, each in its own seat and from the
+                    // vehicle's drawn position; re-seating them here from the
+                    // shared seat 0 yanked boat riders between two places.
+                    if self.seats_own_riders(v) {
+                        continue;
+                    }
+                    // A mob on a text display: NPC plugins seat their sitting
+                    // NPCs on one. The server's position for a passenger
+                    // gives way to its seat, as `rideTick` places it.
+                    let me = self.remote.as_ref().map(|r| r.entity_id as u32);
+                    let own_seat = self.player.as_ref().map(|p| {
+                        p.position
+                            .add_vector(Vec3::new(0.0, f64::from(p.dimensions.height), 0.0))
+                    });
+                    let Some(at) = self.passenger_riding_position(v, me, own_seat, &index) else {
+                        continue;
+                    };
+                    let before = self
+                        .text_displays
+                        .get(&(v as i32))
+                        .map(|d| d.seat().1)
+                        .unwrap_or_else(|| {
+                            let old = self.mobs[i].previous;
+                            glam::DVec3::new(
+                                old.x,
+                                old.y + riders::vehicle_attachment(&self.mobs[i], 0.0),
+                                old.z,
+                            )
+                        });
+                    let m = &mut self.mobs[i];
+                    // EntityType.TEXT_DISPLAY's box is zero wide.
+                    let offset = riders::vehicle_attachment(m, 0.0);
+                    // EntityType.TEXT_DISPLAY's box is a point at the seat.
+                    let seat = Vec3::new(at.x, at.y, at.z);
+                    m.seated(v, offset, Aabb::new(seat, seat));
+                    m.position = Vec3::new(at.x, at.y - offset, at.z);
+                    m.previous = Vec3::new(before.x, before.y - offset, before.z);
+                    m.velocity = Vec3::ZERO;
+                    m.fall_distance = 0.0;
+                    m.on_ground = false;
+                    m.extra.passenger = true;
+                    m.ai.nav.stop();
+                    continue;
+                };
+                let vehicle = &self.mobs[j];
+                let mut place = (0, 1);
+                if horizon_client::mobs::camel::is_camel(vehicle.species()) {
+                    // Camel.getPassengerAttachmentPoint: the seat follows the
+                    // rider's place in `getPassengers` (load order).
+                    let mut aboard: Vec<usize> = (0..self.mobs.len())
+                        .filter(|&k| self.mobs[k].extra.mount == Some(v))
+                        .collect();
+                    let player_aboard = vehicle.rider.is_some() || self.riding == Some(v);
+                    let (seat, count) = if player_aboard {
+                        let mob_seat = aboard.iter().position(|&k| k == i).unwrap_or(0);
+                        (mob_seat + 1, aboard.len() + 1)
+                    } else {
+                        if let Some(driver) = vehicle.extra.rider
+                            && let Some(pos) =
+                                aboard.iter().position(|&k| self.mobs[k].id == driver)
+                            && pos != 0
+                        {
+                            let driver_idx = aboard.remove(pos);
+                            aboard.insert(0, driver_idx);
+                        }
+                        let seat = aboard.iter().position(|&k| k == i).unwrap_or(0);
+                        (seat, aboard.len())
+                    };
+                    let (seat, count) = if self.persist.off_level.is_empty() {
+                        (seat, count)
+                    } else {
+                        let seats = self.seated_passengers(v);
+                        (
+                            seats
+                                .iter()
+                                .position(|&(_, id, _)| id == self.mobs[i].id)
+                                .unwrap_or(seat),
+                            seats.len(),
+                        )
+                    };
+                    place = (seat, count);
+                }
+                if vehicle.species() == horizon_client::mobs::Species::HappyGhast
+                    || vehicle.kind.passenger_attachments.len() > 1
+                {
+                    // Built-in and content seats follow the rider's actual
+                    // place in getPassengers, including retained objects.
+                    let seat = self.mobs[..i]
+                        .iter()
+                        .filter(|r| r.extra.mount == Some(v))
+                        .count();
+                    let seat = if self.persist.off_level.is_empty() {
+                        seat
+                    } else {
+                        self.seated_passengers(v)
+                            .iter()
+                            .position(|&(_, id, _)| id == self.mobs[i].id)
+                            .unwrap_or(seat)
+                    };
+                    place = (seat, 1);
+                }
+                let attach =
+                    Self::mob_passenger_attachment(vehicle, &self.mobs[i], place.0, place.1);
+                let (pos, prev) = (vehicle.position, vehicle.previous);
+                let (yaw, prev_yaw) = (vehicle.yaw, vehicle.previous_yaw);
+                let (body, prev_body) = (vehicle.body_yaw, vehicle.previous_body_yaw);
+                let rider = &self.mobs[i];
+                let controlling = riders::controls_vehicle(
+                    vehicle,
+                    rider,
+                    vehicle.rider.is_some() || self.riding == Some(v),
+                    self.res
+                        .mob_data()
+                        .entity_has("minecraft:non_controlling_rider", &rider.kind.id),
+                );
+                let takes_body = riders::takes_vehicle_body(vehicle, rider, controlling);
+                let vehicle_width = vehicle.width();
+                let vehicle_box = vehicle.bounds();
+                let m = &mut self.mobs[i];
+                let offset = riders::vehicle_attachment(m, vehicle_width);
+                m.seated(v, offset, vehicle_box);
+                m.position = riders::seat(attach, offset, pos, yaw);
+                m.previous = riders::seat(attach, offset, prev, prev_yaw);
+                m.velocity = Vec3::ZERO;
+                m.fall_distance = 0.0;
+                m.on_ground = false;
+                if takes_body {
+                    m.body_yaw = body;
+                    m.previous_body_yaw = prev_body;
+                }
+                m.extra.vehicle_body = Some((v, prev_body, body));
+                m.extra.passenger = true;
+                // A rider never walks off on its own.
+                m.ai.nav.stop();
             }
         }
         // Displays and interaction boxes riding anything the client tracks,
@@ -712,145 +480,6 @@ impl Game<'_> {
             stand.position = at;
             stand.previous = before;
             stand.velocity = Vec3::ZERO;
-        }
-    }
-
-    /// `Entity.positionRider` for the passengers rooted on the armor stands
-    /// in `moved`, the stands `tick_world`'s late pass travelled after this
-    /// tick's seating: their riders would otherwise sit where the stand
-    /// stood. Only passengers of those stands (and of passengers seated
-    /// here, outward) are re-seated, with the same static-seat and
-    /// mob-seat steps `position_riders` uses for them. The boat, cart, TNT
-    /// and cushion seats are not run again: `seat_boat_mobs` turns a boat
-    /// rider's head by the boat's rotation delta on every call, so a second
-    /// full seating pass would apply that delta twice.
-    pub(super) fn position_stand_riders(&mut self, moved: &[u32]) {
-        if moved.is_empty() {
-            return;
-        }
-        let blocked = self.mobs_below_off_level();
-        let lazy = self.lazy_vehicle_passengers(&self.creatures.ticked);
-        let index: HashMap<u32, usize> = self
-            .mobs
-            .iter()
-            .enumerate()
-            .map(|(i, m)| (m.id, i))
-            .collect();
-        let me = self.remote.as_ref().map(|r| r.entity_id as u32);
-        let own_seat = self.player.as_ref().map(|p| {
-            p.position
-                .add_vector(Vec3::new(0.0, f64::from(p.dimensions.height), 0.0))
-        });
-        // The vehicles whose passengers are still to seat, starting from the
-        // moved stands; each round seats one frontier of passengers and
-        // roots the next on them.
-        let mut rooted: std::collections::HashSet<u32> = moved.iter().copied().collect();
-        let mut seated: std::collections::HashSet<u32> = std::collections::HashSet::new();
-        loop {
-            let mut frontier: Vec<u32> = Vec::new();
-            // Mob riders of rooted vehicles, seated as in `position_riders`.
-            let mut riding = Riders::default();
-            for (j, m) in self.mobs.iter().enumerate() {
-                if let Some(v) = m.extra.mount
-                    && rooted.contains(&v)
-                    && !blocked.contains(&m.id)
-                    && !lazy.contains(&m.id)
-                    && seated.insert(m.id)
-                {
-                    riding.entry(v).or_default().push(j);
-                    frontier.push(m.id);
-                }
-            }
-            if !riding.is_empty() {
-                self.seat_static_mobs(&riding);
-                for &j in riding.values().flatten() {
-                    self.position_mob_rider(j, &index);
-                }
-            }
-            // The seats of the rooted vehicles the displays, interactions
-            // and stands below ride, gathered before borrowing them mutably.
-            let mut wanted: std::collections::HashSet<u32> = std::collections::HashSet::new();
-            for d in self.text_displays.values() {
-                if let Some(v) = d.vehicle
-                    && rooted.contains(&v)
-                {
-                    wanted.insert(v);
-                }
-            }
-            for i in self.interactions.values() {
-                if let Some(v) = i.vehicle
-                    && rooted.contains(&v)
-                {
-                    wanted.insert(v);
-                }
-            }
-            for a in &self.armor_stands {
-                if let Some(v) = a.vehicle
-                    && rooted.contains(&v)
-                {
-                    wanted.insert(v);
-                }
-            }
-            let seats: HashMap<u32, glam::DVec3> = wanted
-                .into_iter()
-                .filter_map(|v| {
-                    self.passenger_riding_position(v, me, own_seat, &index)
-                        .map(|at| (v, at))
-                })
-                .collect();
-            for (&id, display) in self.text_displays.iter_mut() {
-                if let Some(v) = display.vehicle
-                    && rooted.contains(&v)
-                    && seated.insert(id as u32)
-                    && let Some(at) = seats.get(&v)
-                {
-                    display.ride(*at);
-                    frontier.push(id as u32);
-                }
-            }
-            for (&id, interaction) in self.interactions.iter_mut() {
-                if let Some(v) = interaction.vehicle
-                    && rooted.contains(&v)
-                    && seated.insert(id as u32)
-                    && let Some(at) = seats.get(&v)
-                {
-                    interaction.ride_to(*at);
-                    frontier.push(id as u32);
-                }
-            }
-            for i in 0..self.armor_stands.len() {
-                let Some(v) = self.armor_stands[i].vehicle else {
-                    continue;
-                };
-                if !rooted.contains(&v)
-                    || !seated.insert(self.armor_stands[i].id)
-                    || !seats.contains_key(&v)
-                {
-                    continue;
-                }
-                let before = index
-                    .get(&v)
-                    .map(|&j| {
-                        let veh = &self.mobs[j];
-                        riders::seat(
-                            riders::passenger_attachment(veh),
-                            0.0,
-                            veh.previous,
-                            veh.previous_yaw,
-                        )
-                    })
-                    .unwrap_or(self.armor_stands[i].previous);
-                let at = seats[&v];
-                let stand = &mut self.armor_stands[i];
-                stand.position = Vec3::new(at.x, at.y, at.z);
-                stand.previous = before;
-                stand.velocity = Vec3::ZERO;
-                frontier.push(stand.id);
-            }
-            if frontier.is_empty() {
-                break;
-            }
-            rooted.extend(frontier);
         }
     }
 
@@ -940,7 +569,7 @@ impl Game<'_> {
             return Some(glam::DVec3::new(at.x, at.y, at.z));
         }
         if let Some(b) = self.boats.iter().find(|b| b.id == vehicle) {
-            let count = self.boat_passengers(vehicle).max(1);
+            let count = self.boat_players(vehicle).max(1) + self.boat_mobs(vehicle).len();
             let at = b.seat(0, count, false, 0.0, false);
             return Some(glam::DVec3::new(at.x, at.y, at.z));
         }
@@ -967,20 +596,13 @@ impl Game<'_> {
             };
             return Some(at + glam::DVec3::Y * height);
         }
-        if self.remote.is_none() {
-            let bounds = self.local_passenger_vehicle_bounds(vehicle)?;
-            let target = self.level_entity(vehicle as i32)?;
-            let at = self.target_position(target)?;
-            return Some(glam::DVec3::new(at[0], bounds.max_position().y, at[2]));
-        }
         // Any other tracked entity sits on its feet; an area effect cloud is
         // 0.5 tall, and ModelEngine parks a model's pivot half a block below
         // its feet for exactly that.
         let remote = self.remote.as_ref()?;
         let (kind, position) = remote.tracked(vehicle as i32)?;
-        let position = if let Some(seat) = remote.passenger_vehicles.get(&vehicle) {
-            let at =
-                self.passenger_riding_position_inner(seat.vehicle, me, own_seat, index, path)?;
+        let position = if let Some(&parent) = remote.passenger_vehicles.get(&vehicle) {
+            let at = self.passenger_riding_position_inner(parent, me, own_seat, index, path)?;
             [at.x, at.y, at.z]
         } else {
             position
@@ -1088,7 +710,7 @@ impl Game<'_> {
             ),
         )?;
         let m = self.mobs.iter_mut().find(|m| m.id == id)?;
-        m.invulnerable_time = TRAP_INVULNERABLE;
+        m.invulnerable = TRAP_INVULNERABLE;
         if m.extra.head_id().is_none() {
             m.extra.set_slot_id(
                 horizon_items::equipment::HEAD,
@@ -1096,21 +718,6 @@ impl Game<'_> {
             );
         }
         let special = self.local_difficulty(at).special();
-        // `SkeletonTrapGoal.enchant` first empties both slots' enchantments,
-        // so the provider's picks replace the finalize rolls, not stack on
-        // them.
-        if let Some(m) = self.mobs.iter_mut().find(|m| m.id == id) {
-            for slot in [
-                horizon_client::mobs::finalize::MAINHAND,
-                horizon_client::mobs::finalize::HEAD,
-            ] {
-                horizon_client::mobs::gear::set(
-                    m,
-                    horizon_client::mobs::finalize::gear_slot(slot),
-                    Vec::new(),
-                );
-            }
-        }
         // `SkeletonTrapGoal.enchant`: the weapon and the helmet, always.
         for slot in [
             horizon_client::mobs::finalize::MAINHAND,
@@ -1128,7 +735,7 @@ mod off_level_tests {
     use horizon_client::mobs::Mob;
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn dying_riding_edges_do_not_depend_on_unrelated_retained_objects() {
         for retained in [false, true] {
             for dying_vehicle in [false, true] {
@@ -1167,7 +774,7 @@ mod off_level_tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn first_rider_order_does_not_depend_on_unrelated_retained_objects() {
         for retained in [false, true] {
             crate::game::native_entity_refs::tests::with_game(|game| {
@@ -1197,47 +804,8 @@ mod off_level_tests {
         }
     }
 
-    /// A vehicle gone from the level lets its riders go where they sat
-    /// (`sync_riders`' plain path): a shulker centres on its block there, a
-    /// pig and a removed rider keep the raw seated point.
     #[test]
-    #[ignore = "daily"]
-    fn a_shulker_whose_vehicle_is_gone_is_centred_where_it_sat() {
-        crate::game::native_entity_refs::tests::with_game(|game| {
-            let cow = game.res.mob_types().get("minecraft:cow").unwrap().clone();
-            let mut vehicle = Mob::new(161, cow.clone(), Vec3::ZERO, 0.0);
-            vehicle.removed = true;
-            game.mobs.push(vehicle);
-            let seated = Vec3::new(6.3, 64.4, 7.7);
-            for (id, kind_id, removed) in [
-                (162, "minecraft:shulker", false),
-                (163, "minecraft:pig", false),
-                (164, "minecraft:shulker", true),
-            ] {
-                let kind = game.res.mob_types().get(kind_id).unwrap().clone();
-                let mut rider = Mob::new(id, kind, seated, 0.0);
-                rider.extra.mount = Some(161);
-                rider.extra.passenger = true;
-                rider.removed = removed;
-                game.mobs.push(rider);
-            }
-            game.sync_riders();
-            let shulker = game.mob_object(162).unwrap();
-            assert_eq!(shulker.position, Vec3::new(6.5, 64.0, 7.5));
-            assert_eq!(shulker.previous, shulker.position);
-            assert_eq!(shulker.extra.mount, None);
-            let pig = game.mob_object(163).unwrap();
-            assert_eq!(pig.position, seated);
-            assert_eq!(pig.previous, seated);
-            let gone = game.mob_object(164).unwrap();
-            assert_eq!(gone.position, seated);
-            assert_eq!(gone.extra.mount, None);
-            assert!(!gone.extra.passenger);
-        });
-    }
-
-    #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn content_seat_positioning_counts_retained_passengers() {
         crate::game::native_entity_refs::tests::with_game(|game| {
             let mut kind = game.res.mob_types().get("minecraft:cow").unwrap().clone();
@@ -1268,7 +836,7 @@ mod off_level_tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn dismounted_retained_multiseat_vehicle_snaps_each_frozen_passenger() {
         for name in ["minecraft:camel", "minecraft:happy_ghast"] {
             crate::game::native_entity_refs::tests::with_game(|game| {
@@ -1349,7 +917,7 @@ mod off_level_tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn destroyed_resident_vehicles_keep_canceled_rejected_edges() {
         use std::sync::{
             Arc,
@@ -1430,7 +998,7 @@ mod off_level_tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn invalid_retained_mount_uses_cancellable_dismount() {
         for cancel in [false, true] {
             let mods: mod_api::Mods = if cancel {
@@ -1488,7 +1056,7 @@ mod off_level_tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn dying_objects_keep_passenger_links_until_removal() {
         crate::game::native_entity_refs::tests::with_game(|game| {
             let pig = game.res.mob_types().get("minecraft:pig").unwrap().clone();
@@ -1518,7 +1086,7 @@ mod off_level_tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn synchronization_preserves_retained_controller_and_frozen_descendant() {
         crate::game::native_entity_refs::tests::with_game(|game| {
             let pig = game.res.mob_types().get("minecraft:pig").unwrap().clone();
@@ -1638,12 +1206,12 @@ mod nested_vehicle_discard_tests {
         });
     }
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn nested_vehicle_discard_notifies_a_boat_dismount_once() {
         discard_during_dismount(false);
     }
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn nested_vehicle_discard_notifies_a_cart_dismount_once() {
         discard_during_dismount(true);
     }
@@ -1731,7 +1299,7 @@ mod nested_vehicle_discard_tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES and a scratch HORIZON_HOME"]
     fn removed_vehicle_resident_retry_requires_an_eligible_uncanceled_entity_tick() {
         for cart in [false, true] {
             let cancel_mount = Arc::new(AtomicBool::new(true));
@@ -1840,7 +1408,7 @@ mod nested_vehicle_discard_tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES and a scratch HORIZON_HOME"]
     fn removed_vehicle_is_owned_by_canceled_player_until_player_leaves() {
         for cart in [false, true] {
             let cancel = Arc::new(AtomicBool::new(true));
@@ -1897,7 +1465,7 @@ mod nested_vehicle_discard_tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES and a scratch HORIZON_HOME"]
     fn guest_vehicle_tick_retries_canceled_removed_vehicle_without_losing_edge() {
         for cart in [false, true] {
             let cancel = Arc::new(AtomicBool::new(true));
@@ -1970,7 +1538,7 @@ mod nested_vehicle_discard_tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES and a scratch HORIZON_HOME"]
     fn canceled_dismount_keeps_callback_reposition_for_later_removed_vehicle_dismount() {
         for cart in [false, true] {
             let calls = Arc::new(AtomicUsize::new(0));
@@ -2130,7 +1698,7 @@ mod nested_vehicle_discard_tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES and a scratch HORIZON_HOME"]
     fn every_vehicle_removal_boundary_hides_queries_and_retires_once() {
         // Damage, burning TNT, command kill, and deferred native removal
         // share the same visibility/retention contract for both vehicle lists.
@@ -2187,7 +1755,7 @@ mod nested_vehicle_discard_tests {
                             crate::game::minecarts::CartHit::default(),
                         ),
                         2 => {
-                            game.arrow_hits_cart(0, 1.0, Vec3::ZERO, true, false, None, None, 951);
+                            game.arrow_hits_cart(0, 1.0, Vec3::ZERO, true, false, None, None);
                         }
                         3 | 4 => {
                             assert!(game.run_command(&format!("kill @e[type=minecraft:{kind}]")));
@@ -2292,7 +1860,7 @@ mod nested_vehicle_discard_tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES and a scratch HORIZON_HOME"]
     fn retained_destroyed_vehicle_spills_contents_exactly_once() {
         for cart in [false, true] {
             for mode in 0..3 {
@@ -2407,7 +1975,7 @@ mod nested_vehicle_discard_tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES and a scratch HORIZON_HOME"]
     fn destroyed_vehicle_is_already_invisible_inside_dismount_callback() {
         for cart in [false, true] {
             let calls = Arc::new(AtomicUsize::new(0));
@@ -2454,7 +2022,7 @@ mod nested_vehicle_discard_tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES and a scratch HORIZON_HOME"]
     fn retained_vehicle_is_not_visible_to_selectors_or_attachment_queries() {
         for cart in [false, true] {
             let cancel = Arc::new(AtomicBool::new(true));
@@ -2504,7 +2072,7 @@ mod nested_vehicle_discard_tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES and a scratch HORIZON_HOME"]
     fn destroyed_vehicles_preserve_canceled_rejected_edges_until_explicit_dismount() {
         for mode in 0..3 {
             let cancel = Arc::new(AtomicBool::new(true));
@@ -2536,7 +2104,7 @@ mod nested_vehicle_discard_tests {
                     } else {
                         game.carts
                             .update(0, |cart| cart.kind = super::super::minecarts::CartKind::Tnt);
-                        game.arrow_hits_cart(0, 1.0, Vec3::ZERO, true, false, None, None, 951);
+                        game.arrow_hits_cart(0, 1.0, Vec3::ZERO, true, false, None, None);
                     }
                     assert_eq!(calls.load(Ordering::Relaxed), 1);
                     assert!(game.entity(71).is_none());
@@ -2579,7 +2147,7 @@ mod nested_vehicle_discard_tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES and a scratch HORIZON_HOME"]
     fn removed_vehicle_dismount_snaps_each_recursive_multiseat_passenger() {
         for cart in [false, true] {
             let cancel = Arc::new(AtomicBool::new(true));
@@ -2638,7 +2206,7 @@ mod nested_vehicle_discard_tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES and a scratch HORIZON_HOME"]
     fn resident_passenger_can_later_leave_removed_vehicle_via_native_handle() {
         for cart in [false, true] {
             let cancel = Arc::new(AtomicBool::new(true));
@@ -2709,7 +2277,7 @@ mod nested_vehicle_discard_tests {
         }
     }
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn kill_and_discard_notify_rejected_edges_once_without_changing_membership() {
         for cart in [false, true] {
             for discard in [false, true] {
@@ -2778,7 +2346,7 @@ mod nested_vehicle_discard_tests {
         }
     }
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn destruction_preserves_later_rider_reparenting_without_an_extra_notification() {
         for mode in 0..5 {
             let cart = mode >= 2;
@@ -2796,8 +2364,6 @@ mod nested_vehicle_discard_tests {
                     later.extra.vehicle_order = 2;
                     let kind = game.res.mob_types().get("minecraft:cow").unwrap().clone();
                     game.mobs.push(Mob::new(74, kind, Vec3::ZERO, 0.0));
-                    // A broken boat/cart spawns an item after the replacement.
-                    game.next_entity = game.next_entity.max(74);
                     match mode {
                         0 => game.kill_target_in_level(super::super::commands::Target::Boat(71)),
                         1 => {
@@ -2815,7 +2381,7 @@ mod nested_vehicle_discard_tests {
                             game.carts.update(0, |cart| {
                                 cart.kind = super::super::minecarts::CartKind::Tnt
                             });
-                            game.arrow_hits_cart(0, 1.0, Vec3::ZERO, true, false, None, None, 951);
+                            game.arrow_hits_cart(0, 1.0, Vec3::ZERO, true, false, None, None);
                         }
                     }
                     assert_eq!(game.mob_object(72).unwrap().extra.mount, Some(71));
@@ -2882,17 +2448,17 @@ mod nested_vehicle_discard_tests {
         });
     }
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn independent_live_cancellations_both_notify_and_retain_the_relationship() {
         live_cancels(false);
     }
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn scoped_cross_level_callbacks_restore_context_and_clear_notification_keys() {
         live_cancels(true);
     }
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn review_cycle_through_retained_object_is_refused() {
         with_vehicle_tree(false, true, |game| {
             let kind = game.res.mob_types().get("minecraft:pig").unwrap().clone();
@@ -2927,7 +2493,7 @@ mod nested_vehicle_discard_tests {
         }
     }
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn dismount_preserves_its_own_riders_callback_replacement() {
         let count = Arc::new(AtomicUsize::new(0));
         let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
@@ -2968,7 +2534,7 @@ mod nested_vehicle_discard_tests {
         }
     }
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn review_mount_callback_must_not_link_removed_vehicle() {
         let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
             "review",
@@ -2990,12 +2556,34 @@ mod nested_vehicle_discard_tests {
     }
 }
 
+impl Game<'_> {
+    pub(super) fn dismount_killed_boat(&mut self, id: u32) {
+        if let Some(y) = self.boats.iter().find(|b| b.id == id).map(|b| b.position.y) {
+            self.dismount_destroyed_vehicle_mobs(id, y);
+        }
+    }
+}
+
+impl Game<'_> {
+    pub(super) fn dismount_killed_cart(&mut self, id: u32) {
+        if let Some(y) = self.carts.iter().find(|c| c.id == id).map(|c| c.position.y) {
+            self.dismount_destroyed_vehicle_mobs(id, y);
+        }
+    }
+}
+
+impl Game<'_> {
+    pub(super) fn dismount_cart_mob_at(&mut self, rider: u32, y: f64) {
+        self.dismount_mob_from_removed_vehicle(rider, y);
+    }
+}
+
 #[cfg(test)]
 mod content_seat_tests {
     use super::*;
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources"]
     fn content_seats_keep_independent_offsets() {
         super::super::native_entity_refs::tests::with_game(|game| {
             use std::sync::Arc;
@@ -3034,7 +2622,7 @@ mod trap_scatter_tests {
     /// additional horses' horizontal velocity scatter from the original trap
     /// horse's own `random` after each rider is created.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn spring_skeleton_trap_draws_scatter_from_trap_horse_after_each_rider() {
         use horizon_client::chunk::Chunk;
         use std::sync::Arc;
@@ -3054,7 +2642,7 @@ mod trap_scatter_tests {
         let mut expected_horse_rng = LegacyRandom::new(777);
         if let Some(horse) = game.mobs.iter_mut().find(|m| m.id == trap_id) {
             horse.extra.trap = true;
-            horse.random = horizon_core::random::EntityRandom::own(expected_horse_rng.clone());
+            horse.random = expected_horse_rng.clone();
         }
         game.spring_skeleton_trap(trap_id);
 
@@ -3077,59 +2665,10 @@ mod trap_scatter_tests {
         }
     }
 
-    /// `SkeletonTrapGoal.createSkeleton` calls `setInvulnerableTime(60)` on
-    /// each rider skeleton (and on each of the three extra horses): the
-    /// entity-level window `isInvulnerable` reads, not the hurt cooldown
-    /// beside it, which the base tick then counts down
-    /// (`invulnerable_time_tests` covers the countdown and the refusal).
-    #[test]
-    #[ignore = "daily"]
-    fn spring_skeleton_trap_makes_its_skeletons_invulnerable_for_sixty_ticks() {
-        use horizon_client::chunk::Chunk;
-        use std::sync::Arc;
-
-        let mut resources = None;
-        let mut game = super::super::game_tests::tests::server_game(&mut resources);
-        game.native_lifecycle
-            .begin_open(super::super::native_lifecycle::Authority::IntegratedServer);
-        game.world
-            .chunks
-            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-        let trap_id = game
-            .spawn_mob_raw("minecraft:skeleton_horse", [8.5, 64.0, 8.5], false)
-            .unwrap();
-        if let Some(horse) = game.mobs.iter_mut().find(|m| m.id == trap_id) {
-            horse.extra.trap = true;
-        }
-        game.spring_skeleton_trap(trap_id);
-
-        let skeletons: Vec<&horizon_client::mobs::Mob> = game
-            .mobs
-            .iter()
-            .filter(|m| m.species() == Species::Skeleton)
-            .collect();
-        assert_eq!(skeletons.len(), 4, "one rider per horse");
-        for s in &skeletons {
-            assert_eq!(s.invulnerable_time, 60, "setInvulnerableTime(60)");
-            assert_eq!(s.invulnerable, 0, "not the hurt cooldown");
-            assert!(s.is_invulnerable());
-        }
-        let extra_horses: Vec<&horizon_client::mobs::Mob> = game
-            .mobs
-            .iter()
-            .filter(|m| m.species() == Species::SkeletonHorse && m.id != trap_id)
-            .collect();
-        assert_eq!(extra_horses.len(), 3);
-        for h in &extra_horses {
-            assert_eq!(h.invulnerable_time, 60);
-            assert!(h.is_invulnerable());
-        }
-    }
-
     /// `EnchantmentsByCostWithDifficulty.enchant` reads the stack the mob
     /// holds: an empty slot draws nothing from the world's random.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn enchant_item_on_an_empty_slot_draws_nothing() {
         let mut resources = None;
         let mut game = super::super::game_tests::tests::server_game(&mut resources);
@@ -3142,100 +2681,5 @@ mod trap_scatter_tests {
         game.world.random = seeded();
         game.enchant_item(id, horizon_client::mobs::finalize::MAINHAND, 0.5);
         assert_eq!(game.world.random.next_long(), seeded().next_long());
-    }
-}
-
-#[cfg(test)]
-mod lazy_passenger_tests {
-    use super::*;
-    use horizon_client::mobs::Mob;
-
-    fn ticking_neighborhood(game: &mut Game<'_>) {
-        game.settings.simulation_distance = 4;
-        game.settings.render_distance = 12;
-        game.player = Some(
-            horizon_client::motion::PlayerMotion::new(game.motion, Vec3::new(8.5, 200.0, 8.5))
-                .unwrap(),
-        );
-        super::super::native_entity_refs::tests::prepare_entity_ticking_neighborhood(
-            game,
-            horizon_core::position::ChunkPos::new(0, 0),
-        );
-        game.update_chunk_tickets();
-        assert!(game.entity_ticking_area()(8, 8));
-        assert!(!game.entity_ticking_area()(136, 8));
-    }
-
-    fn pig(game: &Game<'_>, id: u32, at: Vec3, mount: Option<u32>) -> Mob {
-        let kind = game.res.mob_types().get("minecraft:pig").unwrap().clone();
-        let mut mob = Mob::new(id, kind, at, 0.0);
-        mob.extra.mount = mount;
-        mob
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn no_mounted_mobs_yield_no_lazy_passengers() {
-        crate::game::native_entity_refs::tests::with_game(|game| {
-            ticking_neighborhood(game);
-            let ticking = Vec3::new(8.5, 64.0, 8.5);
-            let lazy_at = Vec3::new(136.5, 64.0, 8.5);
-            game.mobs.push(pig(game, 301, ticking, None));
-            game.mobs.push(pig(game, 302, lazy_at, None));
-            // Carriers in lazy chunks alone freeze nobody: only a mounted
-            // mob's chain is ever consulted.
-            game.boats
-                .push(super::super::boats::Boat::new(311, "oak".into(), lazy_at, 0.0));
-            game.carts.push(super::super::minecarts::Minecart::new(
-                312,
-                super::super::minecarts::CartKind::Rideable,
-                lazy_at,
-            ));
-            let none_ticked: horizon_client::fast_hash::FxHashSet<u32> = Default::default();
-            assert!(game.lazy_vehicle_passengers(&none_ticked).is_empty());
-        });
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn lazy_chain_walks_mob_riders_to_their_root_vehicle() {
-        crate::game::native_entity_refs::tests::with_game(|game| {
-            ticking_neighborhood(game);
-            let ticking = Vec3::new(8.5, 64.0, 8.5);
-            let lazy_at = Vec3::new(136.5, 64.0, 8.5);
-            // Mob riding a mob riding a boat in a lazy chunk: both freeze.
-            game.boats
-                .push(super::super::boats::Boat::new(201, "oak".into(), lazy_at, 0.0));
-            game.mobs.push(pig(game, 202, ticking, Some(201)));
-            game.mobs.push(pig(game, 203, ticking, Some(202)));
-            // The same chain rooted on a ticking boat: neither freezes.
-            game.boats
-                .push(super::super::boats::Boat::new(211, "oak".into(), ticking, 0.0));
-            game.mobs.push(pig(game, 212, ticking, Some(211)));
-            game.mobs.push(pig(game, 213, ticking, Some(212)));
-            // A boat that ticked this tick seats its rider from the lazy side.
-            let mut ticked_boat = super::super::boats::Boat::new(221, "oak".into(), lazy_at, 0.0);
-            ticked_boat.last_tick = Some(game.ticks);
-            game.boats.push(ticked_boat);
-            game.mobs.push(pig(game, 222, ticking, Some(221)));
-            // A mob vehicle in a lazy chunk freezes its rider, unless it
-            // ticked this tick.
-            game.mobs.push(pig(game, 232, lazy_at, None));
-            game.mobs.push(pig(game, 233, ticking, Some(232)));
-            // A rider in a lazy chunk freezes even under a ticking vehicle.
-            game.mobs.push(pig(game, 243, lazy_at, Some(212)));
-
-            let mut just_ticked: horizon_client::fast_hash::FxHashSet<u32> = Default::default();
-            just_ticked.insert(232);
-            assert_eq!(
-                game.lazy_vehicle_passengers(&just_ticked),
-                std::collections::HashSet::from([202, 203, 243])
-            );
-            let none_ticked: horizon_client::fast_hash::FxHashSet<u32> = Default::default();
-            assert_eq!(
-                game.lazy_vehicle_passengers(&none_ticked),
-                std::collections::HashSet::from([202, 203, 233, 243])
-            );
-        });
     }
 }

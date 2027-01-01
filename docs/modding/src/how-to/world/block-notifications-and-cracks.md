@@ -4,22 +4,9 @@
 
 `level.send_block_updated(host, pos)` tells clients to read the current block again.
 It does not change that block or mark the chunk unsaved. Repeated notifications of
-one position are coalesced until the update log is consumed. The request is recorded immediately,
-including inside a transaction; aborting storage does not retract it. A stale,
+one position are coalesced until the update log is consumed. Inside a transaction,
+notification waits for the outermost commit; aborting sends nothing. A stale,
 parked, unloaded or out-of-height write returns `false` and queues nothing.
-
-## Keep a client map up to date
-
-Seed each column on `client_chunk_load`, including when the server sends it again,
-and remove it on `client_chunk_unload`. Between those events, `client_block_changed`
-reports individual changes in the active client level. `ClientBlockChangedEvent`
-gives the dimension name, block position (`pos`), `old` and `new` block states and
-a `predicted` flag. The listener gets a read-only `&dyn ClientHost`; it needs no
-block parts and runs in single player's window too.
-
-A local prediction is reported immediately with `predicted: true`. The server
-confirming it produces no duplicate. A correction is reported with `predicted: false`
-when it takes effect, not while the client is holding the server's update.
 
 ## Show breaking cracks
 

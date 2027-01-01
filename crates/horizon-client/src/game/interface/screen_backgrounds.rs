@@ -53,20 +53,6 @@ impl Game<'_> {
         self.native_dimension_transition_screen_draw(screen, reason, progress, batch);
         true
     }
-    /// The cause of the currently selected mod screen's client load.
-    pub(super) fn dimension_transition_cause(
-        &self,
-        screen: &str,
-    ) -> Option<mod_api::DimensionTransitionCause> {
-        let load = &self.remote.as_ref()?.level_load;
-        let selected =
-            horizon_client_render::dimension_transition::screen(load.transition_screen()?)?;
-        if selected == screen {
-            load.transition_cause()
-        } else {
-            None
-        }
-    }
     /// `LevelLoadingScreen.extractBackground`.
     pub(super) fn draw_level_loading_background(
         &self,
@@ -82,12 +68,7 @@ impl Game<'_> {
                 horizon_client::ui::menu_background(batch, atlas, 0.0, 0.0, w, h, false)
             }
             Reason::NetherPortal => {
-                let overlay = hud_overlays::portal_overlay(
-                    w as i32,
-                    h as i32,
-                    1.0,
-                    &self.portal_particle_sprite(),
-                );
+                let overlay = hud_overlays::portal_overlay(w as i32, h as i32, 1.0);
                 hud_layout::paint(batch, atlas, &[overlay]);
             }
             Reason::EndPortal => batch.fill(atlas, 0.0, 0.0, w, h, rgba(20, 20, 20, 255)),
@@ -102,7 +83,7 @@ impl Game<'_> {
         }
         std::iter::once("minecraft:end_of_frame".to_owned())
             .chain(self.post_effects.iter().cloned())
-            .chain(self.active_spectated_post_effect().map(str::to_owned))
+            .chain(self.spectated_post_effect.map(str::to_owned))
             .collect()
     }
     /// `Screen.extractBlurredBackground` over the panorama or the world and
@@ -124,7 +105,30 @@ impl Game<'_> {
         self.native_menu_background(&mut radius);
         radius.filter(|r| r.is_finite() && (1.0..=64.0).contains(r))
     }
-    /// `Screen.extractTransparentBackground`: draws the translucent dark background
+    /// Whether this frame's blurred menu may be kept (`Frame::menu_blur_cache`): a paused
+    /// single-player game, whose world does not move under the menu. Then whether the frame
+    /// is drawn from the kept one, without the world: only from the second frame of such a
+    /// menu on, so the first one blurs the world as it is. Any other frame forgets the kept
+    /// one. Adapted from Vasysik/horizon-android (`was_menu_blurred`, `skip_world_for_blur`,
+    /// its commit 77b9e17f76), MIT, copyright (c) 2026 Ludovic Marie and the Horizon
+    /// contributors.
+    pub(super) fn menu_blur_cache(&mut self) -> (bool, bool) {
+        let radius = self.menu_blur();
+        let keep = radius.is_some() && self.pauses_game() && !self.shows_panorama();
+        let was = std::mem::replace(&mut self.menu_blur_kept, keep);
+        let Some(renderer) = self.renderer.as_mut() else {
+            return (keep, false);
+        };
+        if !keep || !was {
+            renderer.forget_menu_blur();
+            return (keep, false);
+        }
+        (
+            keep,
+            radius.is_some_and(|r| renderer.has_menu_blur_cache(r)),
+        )
+    }
+    /// `Screen.renderTransparentBackground`: draws the translucent dark background
     /// behind an in-game screen (inventory, containers, creative, books, signs, editors),
     /// giving native mods a chance to suppress it (`Flow::Cancel`) or apply menu blur / tiled background.
     pub(super) fn render_transparent_background(&self, screen: &str, batch: &mut HudBatch) {
@@ -132,13 +136,13 @@ impl Game<'_> {
         self.native_screen_transparent_background(screen, batch, &mut canceled);
         if !canceled {
             let atlas = &self.gui.atlas;
-            // `fillGradient(0, 0, width, height, -1072689136, -804253680)`:
-            // 0xC0101010 at the top to 0xD0101010 at the bottom.
-            batch.fill_gradient(
+            batch.fill(
                 atlas,
-                (0.0, 0.0, batch.width, batch.height),
-                0xC010_1010,
-                0xD010_1010,
+                0.0,
+                0.0,
+                batch.width,
+                batch.height,
+                rgba(16, 16, 16, 160),
             );
         }
     }
@@ -149,12 +153,7 @@ impl Game<'_> {
         partial: f32,
     ) -> Option<horizon_client::gfx::BorderDraw> {
         use horizon_client::border_render::{self, BorderRenderer};
-        // The wall and its fade span the effective render distance, never the
-        // streaming radius's margin nor the far-terrain LOD distance: the
-        // wall's texture coordinates are f32, and at LOD depths one ulp of the
-        // v coordinate is wider than a whole texture tile.
-        let radius = self.effective_render_distance();
-        let distance = f64::from(radius * 16);
+        let distance = f64::from(self.streaming.radius * 16);
         border_render::extract(
             &self.border,
             partial,
@@ -169,8 +168,9 @@ impl Game<'_> {
             self.border_renderer.invalidate();
             self.border_section = Some(section);
         }
-        // `Camera.depthFar`, from the same radius, caps the wall's height.
-        let depth_far = horizon_client::camera::depth_far(radius, self.settings.cloud_range);
+        // Camera.depthFar, as the renderer's far plane.
+        let depth_far =
+            horizon_client::camera::depth_far(self.terrain_distance(), self.settings.cloud_range);
         if !self
             .border_renderer
             .prepare(&self.border_state, camera, distance, depth_far)
@@ -191,7 +191,7 @@ impl Game<'_> {
 
 impl Game<'_> {
     /// `ScreenEvent.Render.Post`, after the screen's drawing and tooltips,
-    /// including when Pre cancelled. Editors have their own render boundaries.
+    /// including when Pre cancelled. Gameplay overlays keep their exclusions.
     pub(super) fn draw_screen_with_post_hook(&self, batch: &mut HudBatch) {
         if let Some(view) = self.screen_render_view(batch) {
             self.screen_render_end(batch, &view);
@@ -228,7 +228,6 @@ impl Game<'_> {
         if screen == Screen::Playing
             || self.server_packs.prompt.is_some()
             || self.book.is_some()
-            || self.active_editor_overlay().is_some()
             || !self.screen_render_listened()
         {
             return None;
@@ -245,14 +244,14 @@ impl Game<'_> {
         &self,
         batch: &HudBatch,
     ) -> Option<mod_api::ScreenView<'_>> {
-        if !self.screen_render_listened() || !self.title_screen_render_uncovered() {
+        if self.screen != Screen::Playing
+            || self.screen_over_playing()
+            || self.remote_loading()
+            || !self.screen_render_listened()
+        {
             return None;
         }
         self.title_screen_view(batch)
-    }
-
-    pub(super) fn title_screen_render_uncovered(&self) -> bool {
-        self.screen == Screen::Playing && !self.screen_over_playing() && !self.remote_loading()
     }
 }
 

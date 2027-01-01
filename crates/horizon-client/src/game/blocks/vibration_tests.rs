@@ -9,7 +9,7 @@ use horizon_client::{
 use horizon_core::geometry::Vec3;
 use std::sync::Arc;
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn entering_hive_posts_block_change_from_bee() {
     crate::game::native_entity_refs::tests::with_game(|game| {
         game.world
@@ -40,7 +40,7 @@ fn entering_hive_posts_block_change_from_bee() {
     });
 }
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn lowering_cauldron_by_bottle_posts_block_change_without_source() {
     crate::game::native_entity_refs::tests::with_game(|game| {
         game.world
@@ -67,7 +67,7 @@ fn lowering_cauldron_by_bottle_posts_block_change_without_source() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn tying_to_fence_and_knot_posts_block_attach_from_player() {
     use horizon_client::mobs::leash::Holder;
     crate::game::native_entity_refs::tests::with_game(|game| {
@@ -92,45 +92,7 @@ fn tying_to_fence_and_knot_posts_block_attach_from_player() {
 }
 
 #[test]
-#[ignore = "daily"]
-fn shearing_a_knot_posts_shear_from_player_at_the_knot() {
-    use horizon_client::mobs::leash::Holder;
-    crate::game::native_entity_refs::tests::with_game(|game| {
-        let kind = game.res.mob_types().get("minecraft:cow").unwrap().clone();
-        let mut cow = Mob::new(42, kind, Vec3::new(2.5, 4.0, 3.5), 0.0);
-        cow.extra.leash = Some(Holder::Knot([2, 4, 3]));
-        game.mobs.push(cow);
-        *game.held_mut() = Some(ItemStack::new("minecraft:shears", 1));
-        super::sculk::TEST_POSTED_EVENTS.with(|events| *events.borrow_mut() = Some(Vec::new()));
-        assert!(game.use_knot([2, 4, 3], true));
-        assert_eq!(game.mobs[0].extra.leash, None);
-        // `Entity.gameEvent` posts at the knot entity's position, block + (0.5, 0.375, 0.5).
-        super::sculk::TEST_POSTED_EVENTS.with(|events| {
-            assert!(events.borrow().as_ref().unwrap().contains(&(
-                "minecraft:shear",
-                [2.5, 4.375, 3.5],
-                Some(Who::Player)
-            )));
-        });
-    });
-}
-
-#[test]
-#[ignore = "daily"]
-fn shears_on_an_empty_knot_do_nothing() {
-    crate::game::native_entity_refs::tests::with_game(|game| {
-        *game.held_mut() = Some(ItemStack::new("minecraft:shears", 1));
-        super::sculk::TEST_POSTED_EVENTS.with(|events| *events.borrow_mut() = Some(Vec::new()));
-        assert!(!game.use_knot([2, 4, 3], true));
-        assert_eq!(game.held().map(|s| s.damage), Some(0));
-        super::sculk::TEST_POSTED_EVENTS.with(|events| {
-            assert!(events.borrow().as_ref().unwrap().is_empty());
-        });
-    });
-}
-
-#[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn saddling_a_pig_posts_equip_from_the_pig() {
     let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
     let settings = Settings::default();
@@ -186,7 +148,7 @@ fn saddling_a_pig_posts_equip_from_the_pig() {
 /// no source (`Context.of(state)`) - so sculk sensors, calibrated sensors and
 /// wardens hear it.
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_landing_posts_the_block_game_event_its_rule_posts() {
     use crate::motion::{MotionEvent, MotionWorld, PlayerMotion};
     use horizon_client::landing::FallEvent;
@@ -322,7 +284,7 @@ fn a_landing_posts_the_block_game_event_its_rule_posts() {
 /// off first (`lowerFillLevel`'s `BLOCK_CHANGE`, already posted) and then
 /// posts `FLUID_PICKUP`, while washing a banner posts only the `BLOCK_CHANGE`.
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_cauldron_use_posts_its_fluid_event_after_the_sound() {
     use horizon_world::registry::BlockStateId;
     type Posted = (&'static str, [f64; 3], Option<Who>);

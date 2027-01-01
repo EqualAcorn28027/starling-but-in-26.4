@@ -23,6 +23,9 @@ pub struct Pack {
     /// The values the player chose for the pack's options, applied to its sources as they are
     /// read (`options::apply`).
     chosen: BTreeMap<String, String>,
+    /// The option values picked (`set_values`: a profile, `HORIZON_SHADER_OPTIONS`), applied
+    /// after `chosen`.
+    values: crate::Values,
 }
 
 enum Files {
@@ -80,6 +83,7 @@ impl Pack {
             name,
             files,
             chosen: BTreeMap::new(),
+            values: Default::default(),
         })
     }
 
@@ -90,6 +94,7 @@ impl Pack {
             name: name.to_owned(),
             files,
             chosen: BTreeMap::new(),
+            values: Default::default(),
         })
     }
 
@@ -163,17 +168,27 @@ impl Pack {
     }
 
     /// A text file, decoded as UTF-8 (invalid bytes replaced) without its byte-order mark, with
-    /// the chosen option values in its sources.
+    /// the chosen option values (`with_chosen`, then `set_values`) in its sources.
     pub fn read_text(&self, path: &str) -> Option<String> {
         let bytes = self.read(path)?;
         let text = String::from_utf8_lossy(&bytes);
         let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-        let source = !path.ends_with(".properties") && !path.ends_with(".lang");
-        Some(if source && !self.chosen.is_empty() {
-            crate::options::apply(text, &self.chosen)
-        } else {
-            text.to_owned()
-        })
+        let source = !path.ends_with(".properties")
+            && !path.ends_with(".lang")
+            && !path.starts_with("lang/");
+        if !source || (self.chosen.is_empty() && self.values.is_empty()) {
+            return Some(text.to_owned());
+        }
+        if self.chosen.is_empty() {
+            return Some(self.values.apply(text));
+        }
+        let chosen = crate::options::apply(text, &self.chosen);
+        Some(self.values.apply(&chosen))
+    }
+
+    /// The option values the player picked (spec 8.1, 8.3), from now on in every source read.
+    pub fn set_values(&mut self, values: crate::Values) {
+        self.values = values;
     }
 
     pub fn exists(&self, path: &str) -> bool {
@@ -252,8 +267,7 @@ impl Pack {
     }
 }
 
-/// `a/./b/../c` → `a/c`; `None` for a path that climbs out of `shaders` or names a drive (`C:/x`, `C:x`),
-/// which `Path::join` would take in place of the pack's folder.
+/// `a/./b/../c` → `a/c`; `None` for a path that climbs out of `shaders`.
 pub(crate) fn normalize(path: &str) -> Option<String> {
     let mut parts: Vec<&str> = Vec::new();
     for part in path.split(['/', '\\']) {
@@ -261,13 +275,6 @@ pub(crate) fn normalize(path: &str) -> Option<String> {
             "" | "." => {}
             ".." => {
                 parts.pop()?;
-            }
-            _ if part.contains(':')
-                || !Path::new(part)
-                    .components()
-                    .all(|c| matches!(c, std::path::Component::Normal(_))) =>
-            {
-                return None;
             }
             _ => parts.push(part),
         }
@@ -299,17 +306,6 @@ pub(crate) mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
-    }
-
-    #[test]
-    fn a_path_naming_a_drive_is_refused() {
-        assert_eq!(normalize("C:/Windows/win.ini"), None);
-        assert_eq!(normalize("C:x"), None);
-        assert_eq!(normalize("lib/../C:\\x"), None);
-        assert_eq!(
-            normalize("/lib/common.glsl").as_deref(),
-            Some("lib/common.glsl")
-        );
     }
 
     #[test]

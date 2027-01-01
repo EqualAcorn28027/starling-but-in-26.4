@@ -127,23 +127,18 @@ fn install_mod_resources(
     // inventory reload must see the package that supplied this fixture root.
     game.mods.selected = vec![horizon_mod_package::selection::SelectedPackage {
         path: package.to_owned(),
-        package: horizon_mod_package::Package::read(package).unwrap().into(),
+        package: horizon_mod_package::Package::read(package).unwrap(),
     }]
     .into();
     game.options.resources = root.prepared().to_owned();
     game.pack.source = root.source().clone();
     game.pack.data_source = root.data().clone();
     game.pack.data_changes = root.data_changes().clone();
-    assert!(
-        game.mods
-            .stage_enabled_inventory(&game.options.resources, &game.vanilla_root())
-            .unwrap()
-            .is_none()
-    );
+    assert!(game.stage_enabled_inventory().unwrap().is_none());
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources"]
 fn reload_command_uses_applied_listener_state_and_preserves_tables_on_refusal() {
     use mod_api::{DataPackFilesEvent, Registrar, RegistrationContext, ServerHost};
     use std::sync::atomic::AtomicUsize;
@@ -268,7 +263,7 @@ fn request(root: &Path) -> WorldRequest {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources"]
 fn missing_original_at_reload_preserves_the_published_data_and_reports_its_owners() {
     const MODE: &str = "HORIZON_JAR_RELOAD_CHILD";
     let root = if let Some(root) = std::env::var_os(MODE) {
@@ -385,7 +380,7 @@ fn missing_original_at_reload_preserves_the_published_data_and_reports_its_owner
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources"]
 fn server_reload_delivers_mod_files_overrides_and_preserves_all_data_on_failure() {
     let root = std::env::current_dir()
         .unwrap()
@@ -471,7 +466,7 @@ fn server_reload_delivers_mod_files_overrides_and_preserves_all_data_on_failure(
             assert!(game.run_command("reload"));
             assert_eq!(*live.lock().unwrap(), 8);
             let old_function = game.fns.store.functions["reload_test:keep"].clone();
-            let old_selection = game.level.data_packs.clone();
+            let old_selection = std::fs::read(world.join("datapacks.json")).unwrap();
             let old_enabled = game.fns.enabled().to_vec();
             let old_vanilla_disabled = game.cmds.vanilla_disabled;
             write(&data, "4");
@@ -494,7 +489,10 @@ fn server_reload_delivers_mod_files_overrides_and_preserves_all_data_on_failure(
                 "{error}"
             );
             assert!(!game.run_command("datapack disable \"file/test\""));
-            assert_eq!(game.level.data_packs, old_selection);
+            assert_eq!(
+                std::fs::read(world.join("datapacks.json")).unwrap(),
+                old_selection
+            );
             assert_eq!(
                 game.fns.enabled(),
                 old_enabled,
@@ -525,7 +523,7 @@ fn server_reload_delivers_mod_files_overrides_and_preserves_all_data_on_failure(
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources"]
 fn server_reload_skips_unparsable_files_and_delivers_the_rest() {
     // Vanilla's `SimpleJsonResourceReloadListener.scanDirectory` logs and skips one bad
     // file; only a listener's own error aborts the reload. This listener follows it.
@@ -661,7 +659,7 @@ fn server_reload_skips_unparsable_files_and_delivers_the_rest() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources"]
 fn server_reload_registration_failure_stops_world_open_and_quiet_mods_never_listen() {
     struct Quiet;
     #[mod_api::__subscriptions]
@@ -768,7 +766,7 @@ impl Hooks for RetainedData {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources"]
 fn server_reload_retains_listeners_for_other_hooks() {
     let root = std::env::current_dir()
         .unwrap()
@@ -868,7 +866,7 @@ fn server_reload_retains_listeners_for_other_hooks() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn server_completion_reads_published_data_without_world_access_on_first_open() {
     use mod_api::__private::{ModPhase, PhaseOwner};
     use mod_api::{HostSide, TagsUpdateCause, TagsUpdatedEvent};
@@ -924,7 +922,7 @@ fn server_completion_reads_published_data_without_world_access_on_first_open() {
 /// through the handles: a newer file's override, a tag's members, a removal
 /// and an entry with no value, typed.
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources"]
 fn data_maps_updated_fires_for_each_registry_on_first_open_and_every_reload() {
     use mod_api::{
         BlockKey, DataMap, DataMapError, DataMapTypesEvent, DataMapsUpdateCause,
@@ -1038,28 +1036,21 @@ fn data_maps_updated_fires_for_each_registry_on_first_open_and_every_reload() {
             game.load_world(request(&root)).unwrap();
             let both = |count: usize| -> Vec<(String, DataMapsUpdateCause)> {
                 // In registry id order.
-                [
-                    "minecraft:block",
-                    "minecraft:entity_type",
-                    "minecraft:game_event",
-                    "minecraft:item",
-                    "minecraft:villager_profession",
-                    "minecraft:worldgen/biome",
-                ]
-                .into_iter()
-                .cycle()
-                .take(count)
-                .map(|registry| (registry.to_owned(), DataMapsUpdateCause::ServerReload))
-                .collect()
+                ["minecraft:block", "minecraft:item"]
+                    .into_iter()
+                    .cycle()
+                    .take(count)
+                    .map(|registry| (registry.to_owned(), DataMapsUpdateCause::ServerReload))
+                    .collect()
             };
             let unknown = Err(DataMapError::UnknownType);
-            assert_eq!(*seen.lock().unwrap(), both(6));
+            assert_eq!(*seen.lock().unwrap(), both(2));
             assert_eq!(
                 *reads.lock().unwrap(),
                 [[Ok(Some(10)), Ok(Some(5)), Ok(None), unknown, Ok(Some(3))]]
             );
             assert!(game.run_command("reload"));
-            assert_eq!(*seen.lock().unwrap(), both(12));
+            assert_eq!(*seen.lock().unwrap(), both(4));
             assert_eq!(
                 reads.lock().unwrap()[1],
                 [Ok(Some(25)), Ok(None), Ok(None), unknown, Ok(Some(3))]
@@ -1081,9 +1072,3 @@ mod villager_secondary_reload_tests;
 
 #[path = "datapack_publication_tests.rs"]
 mod datapack_publication_tests;
-
-#[path = "pack_stonecutter_tests.rs"]
-mod pack_stonecutter_tests;
-
-#[path = "pack_damage_type_tests.rs"]
-mod pack_damage_type_tests;

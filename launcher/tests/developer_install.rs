@@ -57,7 +57,7 @@ fn instance_status_and_runtime_keep_developer_provenance() {
         }
         for command in [
             backend::client_command(tag),
-            backend::server_command(tag, home.path()).unwrap(),
+            backend::server_command(tag, home.path()),
         ] {
             assert!(command
                 .get_envs()

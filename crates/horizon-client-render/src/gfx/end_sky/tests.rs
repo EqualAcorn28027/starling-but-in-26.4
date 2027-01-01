@@ -37,9 +37,10 @@ fn geometry_matches_pre_residency_vertex_snapshots() {
 }
 
 fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
-    let adapter = crate::gfx::test_gpu::adapter()?;
+    let instance = crate::gfx::test_gpu::instance();
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
     eprintln!("End sky test adapter: {:?}", adapter.get_info());
-    crate::gfx::test_gpu::request_device(&adapter, &Default::default())
+    pollster::block_on(adapter.request_device(&Default::default())).ok()
 }
 
 #[test]
@@ -150,7 +151,6 @@ fn separate_draws_match_combined_celestial_pixels() {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
-                texture_binding_view_dimension: None,
             },
             wgpu::util::TextureDataOrder::LayerMajor,
             pixels,
@@ -202,7 +202,7 @@ fn separate_draws_match_combined_celestial_pixels() {
             },
         ],
     });
-    let indices = Renderer::quad_indices(&device, VERTICES / 4 + 1).expect("quad indices");
+    let indices = Renderer::quad_indices(&device, VERTICES / 4 + 1);
     let mut resident = EndSky::default();
     let uv = [0.125, 0.25, 0.375, 0.5];
     resident.prepare(&device, Some(uv));
@@ -221,7 +221,6 @@ fn separate_draws_match_combined_celestial_pixels() {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
-            texture_binding_view_dimension: None,
         });
         let view = target.create_view(&Default::default());
         let mut vertices = if combined { vertices(uv) } else { Vec::new() };

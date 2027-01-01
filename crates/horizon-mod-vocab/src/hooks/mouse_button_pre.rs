@@ -3,8 +3,7 @@
 
 pub trait Hooks {
     /// Raw mouse button input on any screen, before dispatch; cancel skips dispatch and Post.
-    /// Button/modifiers use the same GLFW encoding as screen hooks. Synthetic clicks skip it,
-    /// except a gamepad's over a mod's own screen.
+    /// Button/modifiers use the same GLFW encoding as screen hooks. Synthetic clicks skip it.
     #[hook(
         side = "client",
         contract = "cancel",

@@ -1,212 +1,20 @@
-//! Landing impacts for falling blocks, before their placement/drop decision,
-//! and `Block.fallOn` for every entity that isn't living.
+//! Landing impacts for falling blocks, before their placement/drop decision.
 use super::{FallingBlock, Game, Landing};
 use horizon_client::falling_block;
-use horizon_core::{
-    geometry::{Aabb, Vec3, VoxelShape},
-    position::BlockPos,
-    random::RandomSource,
-};
-use horizon_world::{
-    block_entity_push::BlockPushWorld,
-    block_landing::{
-        BlockLandingWorld, DamageSourceOwner, LandingDamage, LandingEntityKind, LandingEvent,
-        LandingSound,
-    },
-    entity_obstruction::EntityIdentity,
-    level::LevelEvent,
-    registry::BlockStateId,
-};
-
-/// An entity that isn't living, landing (`Entity.checkFallDamage` -> `Block.fallOn`).
-/// Only farmland (the level random's draw), honey (the slide sound and entity
-/// event 54) and the fall-damage calls reach one: it writes no block.
-struct NonLivingLanding<'g, 'a> {
-    game: &'g mut Game<'a>,
-    id: u32,
-    at: Vec3,
-    bounds: Aabb,
-    /// What `causeFallDamage` was called with: a falling block hurts by it.
-    fall_damage: Option<f64>,
-}
-impl BlockPushWorld for NonLivingLanding<'_, '_> {
-    type Error = String;
-    fn collision_shape(&mut self, state: BlockStateId, p: BlockPos) -> Result<VoxelShape, String> {
-        let mut scene = horizon_client::collisions::SceneCollisions {
-            world: &self.game.world,
-            binding: self.game.collision,
-            subject: None,
-        };
-        self.game
-            .collision
-            .collision_shape(&mut scene, state, [p.x, p.y, p.z])
-            .map_err(|e| e.to_string())
-    }
-    fn entities(&mut self, _: Aabb) -> Result<Vec<EntityIdentity>, String> {
-        Ok(Vec::new())
-    }
-    fn entity_bounds(&self, _: EntityIdentity) -> Aabb {
-        self.bounds
-    }
-    fn teleport_relative(&mut self, _: EntityIdentity, _: Vec3) -> Result<(), String> {
-        Ok(())
-    }
-}
-impl BlockLandingWorld for NonLivingLanding<'_, '_> {
-    type DamageSource = ();
-    type Sound = Option<&'static str>;
-    fn is_server_level(&self) -> bool {
-        true
-    }
-    fn is_client_side(&mut self) -> Result<bool, String> {
-        Ok(false)
-    }
-    // `level.getRandom()`.
-    fn random_float(&mut self) -> Result<f32, String> {
-        Ok(self.game.world.random.next_float())
-    }
-    fn random_int(&mut self, bound: i32) -> Result<i32, String> {
-        self.game
-            .world
-            .random
-            .next_int_bound(bound)
-            .map_err(|e| e.to_string())
-    }
-    // Spawn protection holds back only a player (`ServerLevel.mayInteract`
-    // restricts players; `block_landing` asks this only for the player
-    // kind, and this adapter lands only `Other`): never held back.
-    fn under_spawn_protection(&mut self, _: BlockPos) -> Result<bool, String> {
-        Ok(false)
-    }
-    fn mob_griefing(&mut self) -> Result<bool, String> {
-        Ok(false)
-    }
-    fn entity_dimensions(&self) -> (f32, f32) {
-        let size = self
-            .bounds
-            .max_position()
-            .subtract(self.bounds.min_position());
-        (size.x as f32, size.y as f32)
-    }
-    fn suppressing_bounce(&mut self) -> Result<bool, String> {
-        Ok(false)
-    }
-    fn damage_source(&mut self, _: DamageSourceOwner, _: LandingDamage) -> Result<(), String> {
-        Ok(())
-    }
-    // `Entity.causeFallDamage` is false for all of these; a falling block's
-    // override hurts what it lands in (the caller does, by this distance).
-    fn cause_fall_damage(&mut self, distance: f64, _: f32, _: ()) -> Result<bool, String> {
-        self.fall_damage = Some(distance);
-        Ok(false)
-    }
-    fn known_sound(&self, sound: LandingSound) -> Option<&'static str> {
-        match sound {
-            LandingSound::HoneySlide => Some("minecraft:block.honey_block.slide"),
-            LandingSound::HoneyFall => Some("minecraft:block.honey_block.fall"),
-            LandingSound::TurtleEggBreak => Some("minecraft:entity.turtle.egg_break"),
-            LandingSound::ShelfMushroomBounce => None,
-        }
-    }
-    fn living_fall_sound(&mut self, _: bool) -> Result<Option<&'static str>, String> {
-        Ok(None)
-    }
-    // `Entity.playSound`: none from a silent entity, on `getSoundSource()` (NEUTRAL).
-    fn entity_sound(
-        &mut self,
-        sound: Option<&'static str>,
-        volume: f32,
-        pitch: f32,
-    ) -> Result<(), String> {
-        if let Some(name) = sound
-            && !self.game.entity_silent(self.id)
-        {
-            let at = [self.at.x, self.at.y, self.at.z];
-            self.game.audio.play_on(6, name, Some(at), volume, pitch);
-        }
-        Ok(())
-    }
-    fn block_sound(
-        &mut self,
-        _: BlockPos,
-        _: Option<&'static str>,
-        _: f32,
-        _: f32,
-    ) -> Result<(), String> {
-        Ok(())
-    }
-    // `Level.broadcastEntityEvent`.
-    fn broadcast_entity_event(&mut self, event: u8) -> Result<(), String> {
-        let at = [self.at.x, self.at.y, self.at.z];
-        self.game.lan_entity_event(self.id as i32, event as i8, at);
-        Ok(())
-    }
-    fn destroy_block(&mut self, _: BlockPos, _: bool) -> Result<bool, String> {
-        Ok(false)
-    }
-    fn set_block(&mut self, _: BlockPos, _: BlockStateId, _: u32) -> Result<bool, String> {
-        Ok(false)
-    }
-    fn block_event(
-        &mut self,
-        _: LandingEvent,
-        _: BlockPos,
-        _: BlockStateId,
-        _: bool,
-    ) -> Result<(), String> {
-        Ok(())
-    }
-    fn level_event(&mut self, _: i32, _: BlockPos, _: i32) -> Result<(), String> {
-        Ok(())
-    }
-}
+use horizon_core::{geometry::Vec3, position::BlockPos, random::RandomSource};
+use horizon_world::level::LevelEvent;
 
 impl Game<'_> {
-    /// `Block.fallOn` for entity `id`, which isn't living, landing at `at`
-    /// (its box `bounds`) after falling `fall`, at `getOnPosLegacy` in its
-    /// supporting column. Returns the distance it called `causeFallDamage`
-    /// with: none on powder snow, the fall plus 2.5 on a stalagmite's tip,
-    /// half on a bed. A client runs none of it.
-    pub(super) fn non_living_fall_on(
-        &mut self,
-        id: u32,
-        at: Vec3,
-        bounds: Aabb,
-        support: Option<BlockPos>,
-        fall: f64,
-    ) -> Option<f64> {
-        if self.remote.is_some() || self.options.execution_role.is_client() {
-            return None;
-        }
-        let pos = self.legacy_on_pos(at, support);
-        let state = self.world.block(pos.x, pos.y, pos.z);
-        let motion = self.motion;
-        let mut landing = NonLivingLanding {
-            game: self,
-            id,
-            at,
-            bounds,
-            fall_damage: None,
-        };
-        if let Err(e) =
-            motion
-                .landing
-                .fall_on(&mut landing, state, pos, LandingEntityKind::Other, fall)
-        {
-            log::warn!("Horizon: fallOn: {e}");
-        }
-        landing.fall_damage
-    }
     /// `FallingBlockEntity.causeFallDamage`: impact damage and anvil wear,
     /// before block effects and portal handling can transfer the entity.
-    pub(super) fn falling_block_impact(&mut self, block: &mut FallingBlock, distance: f64) {
+    pub(super) fn falling_block_impact(&mut self, block: &mut FallingBlock) {
         let name = self.res.facts().get(block.state).name.clone();
         let anvil = name.ends_with("anvil");
         let stalactite = matches!(
             &*name,
             "minecraft:pointed_dripstone" | "minecraft:sulfur_spike"
         );
-        if let Some(impact) = block.damage.impact(distance) {
+        if let Some(impact) = block.damage.impact(block.fall_distance) {
             if impact.amount > 0.0 {
                 let mob_kind = if stalactite {
                     horizon_client::mobs::DamageKind::FallingStalactite
@@ -221,12 +29,10 @@ impl Game<'_> {
                     position: Some([block.position.x, block.position.y, block.position.z]),
                     ..Default::default()
                 };
-                let bounds = block.bounds();
                 falling_block::hurt_mobs_with_kind(
                     crate::game::entity::damage_level_of!(self, &attack),
                     &mut self.mobs,
                     block.position,
-                    bounds,
                     impact.amount,
                     mob_kind,
                 );
@@ -241,8 +47,9 @@ impl Game<'_> {
                 } else {
                     "minecraft:falling_block"
                 };
-                self.falling_hurt_player(block.id, block.position, bounds, impact.amount, kind);
+                self.falling_hurt_player(block.id, block.position, impact.amount, kind);
                 if let Some(host) = self.lan.as_ref() {
+                    let bounds = falling_block::bounds(block.position);
                     let conns = host
                         .hub
                         .guests
@@ -259,22 +66,14 @@ impl Game<'_> {
                         .collect::<Vec<_>>();
                     for conn in conns {
                         self.guest_hit_by(conn, |g| {
-                            g.falling_hurt_player(
-                                block.id,
-                                block.position,
-                                bounds,
-                                impact.amount,
-                                kind,
-                            )
+                            g.falling_hurt_player(block.id, block.position, impact.amount, kind)
                         });
                     }
                 }
             }
-            // `this.random.nextFloat()`: the falling block's own (unseeded)
-            // random, not the level's.
             if anvil
                 && impact.wear_chance > 0.0
-                && horizon_client::random_source::entity().next_float() < impact.wear_chance
+                && self.world.random.next_float() < impact.wear_chance
                 && let Some(mut state) = self.pack.assets.registry.state(block.state).cloned()
             {
                 if falling_block::wear_anvil(&mut state) {
@@ -297,25 +96,21 @@ impl Game<'_> {
         let name = self.res.facts().get(block.state).name.clone();
         let anvil = name.ends_with("anvil");
         // Fallable.onBrokenAfterFall: the anvil's, the pointed dripstone's and
-        // the sulfur spike's level event (AnvilBlock and SpeleothemBlock send
-        // none from a silent entity).
+        // the sulfur spike's level event.
         let sound_event = match &*name {
             "minecraft:pointed_dripstone" => Some(1045),
             "minecraft:sulfur_spike" => Some(1052),
             _ if anvil => Some(1029),
             _ => None,
         };
-        let silent = block.silent();
         if block.damage.cancel_drop {
             if let Some(id) = sound_event {
-                if !silent {
-                    self.level_events.push(LevelEvent::LevelEvent {
-                        id,
-                        pos: BlockPos::new(pos[0], pos[1], pos[2]),
-                        data: 0,
-                        source: None,
-                    });
-                }
+                self.level_events.push(LevelEvent::LevelEvent {
+                    id,
+                    pos: BlockPos::new(pos[0], pos[1], pos[2]),
+                    data: 0,
+                    source: None,
+                });
             } else if self
                 .res
                 .facts()
@@ -335,37 +130,19 @@ impl Game<'_> {
                     pos: at,
                     event: "minecraft:block_destroy",
                     state: None,
-                    sourceless: true,
+                    sourceless: false,
                 });
             }
             return;
         }
-        let stuck_in_water = self.concrete_stuck_in_water(block.state, pos);
-        // `block_changed_by`: the landing is the falling block's change, its UUID the one it was
-        // loaded with or the one the server gives its id.
-        let _landing_cause = horizon_world::level::change_cause::active().then(|| {
-            let words = match &block.saved {
-                Some(saved) => saved.0,
-                None => self.uuid_for(block.id),
-            };
-            let uuid = words
-                .iter()
-                .fold(0u128, |uuid, w| (uuid << 32) | u128::from(*w as u32));
-            horizon_world::level::change_cause::enter(
-                horizon_world::level::change_cause::ChangeCause::Entity {
-                    kind: "minecraft:falling_block".to_owned(),
-                    uuid,
-                },
-            )
-        });
         let landing = self.with_level(|b, level, ticks| {
             b.falling_block_landed(
                 level,
                 ticks,
                 BlockPos::new(pos[0], pos[1], pos[2]),
                 block.state,
-                stuck_in_water,
-                silent,
+                false,
+                false,
             )
         });
         if let Landing::Placed(state) = landing {
@@ -416,7 +193,7 @@ impl Game<'_> {
                 .rules
                 .bool_at(horizon_client::gamerules::vanilla::ENTITY_DROPS)
         {
-            if let Some(id) = sound_event.filter(|_| !silent) {
+            if let Some(id) = sound_event {
                 self.level_events.push(LevelEvent::LevelEvent {
                     id,
                     pos: BlockPos::new(pos[0], pos[1], pos[2]),
@@ -429,25 +206,16 @@ impl Game<'_> {
             self.drop_falling_block(block.state, block.position);
         }
     }
-    fn falling_hurt_player(
-        &mut self,
-        entity: u32,
-        position: Vec3,
-        bounds: Aabb,
-        amount: f32,
-        kind: &str,
-    ) {
+    fn falling_hurt_player(&mut self, entity: u32, position: Vec3, amount: f32, kind: &str) {
         if self.creative || self.spectator() {
             return;
         }
-        if self
-            .player
-            .as_ref()
-            .is_none_or(|p| p.health.dead_or_dying() || !bounds.intersects(p.bounds()))
-        {
+        if self.player.as_ref().is_none_or(|p| {
+            p.health.dead_or_dying() || !falling_block::bounds(position).intersects(p.bounds())
+        }) {
             return;
         }
-        let Some(id) = self.health_resources.damage.id(kind) else {
+        let Some(id) = self.motion.health.damage.id(kind) else {
             return;
         };
         let attack = horizon_client::health::Attack {
@@ -462,275 +230,28 @@ impl Game<'_> {
         if outcome.hurt {
             // LivingEntity.hurtServer: ENTITY_HURT_PLAYER, the falling block
             // (`DamageSources.fallingBlock(this)` and the like) being both the
-            // causing and the direct entity. Stashed for `record_combat` to
-            // fire with the hurt's Criterion event, as in `hurt_player_from`.
+            // causing and the direct entity.
             let block = horizon_client::advancements::EntityView {
                 kind: "minecraft:falling_block".into(),
                 position: [position.x, position.y, position.z],
                 ..Default::default()
             };
-            self.combat.criterion_views.push((
-                horizon_client::advancements::DamageView {
-                    kind: kind.to_owned(),
-                    direct: Some(block.clone()),
-                    is_direct: true,
-                    source: Some(block),
-                    original: amount,
-                    actual: outcome.dealt,
-                    blocked: false,
-                },
-                self.player_effect_views(),
-            ));
+            self.trigger_entity_hurt_player(&horizon_client::advancements::DamageView {
+                kind: kind.to_owned(),
+                direct: Some(block.clone()),
+                is_direct: true,
+                source: Some(block),
+                original: amount,
+                actual: outcome.dealt,
+                blocked: false,
+            });
         }
-    }
-}
-
-impl FallingBlock {
-    /// `Entity.isSilent`: a falling block keeps `Silent` in the tag it was
-    /// summoned, loaded or `/data`-modified with.
-    fn silent(&self) -> bool {
-        self.saved
-            .as_ref()
-            .is_some_and(|saved| horizon_client::entity_nbt::flag(&saved.1, "Silent"))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::game::{FallingBlock, Game, native_entity_refs::tests::with_game};
-    use horizon_client::chunk::Chunk;
-    use horizon_core::position::BlockPos;
-
-    /// `AnvilBlock.onLand` / `onBrokenAfterFall` and
-    /// `SpeleothemBlock.onBrokenAfterFall`: a silent falling block sends no
-    /// land (1031) or break (1029, 1045) level event; a loud one does.
-    #[test]
-    #[ignore = "daily"]
-    fn a_silent_falling_anvil_or_dripstone_lands_and_breaks_without_a_sound() {
-        use horizon_core::nbt::Tag;
-        use horizon_world::level::LevelEvent;
-        with_game(|game| {
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            game.block_ticks
-                .add_empty_chunk(horizon_core::position::ChunkPos::new(0, 0))
-                .unwrap();
-            let registry = game.pack.assets.registry;
-            let stone = registry.default_state("minecraft:stone").unwrap();
-            let anvil = registry.default_state("minecraft:anvil").unwrap();
-            // A falling stalactite tip: pointing down, nothing above to hang from.
-            let dripstone = registry
-                .id_by_properties(
-                    "minecraft:pointed_dripstone",
-                    &[
-                        ("thickness", "tip"),
-                        ("vertical_direction", "down"),
-                        ("waterlogged", "false"),
-                    ],
-                )
-                .unwrap();
-            let air = registry.default_state("minecraft:air").unwrap();
-            let block = |state, silent: bool, cancel_drop: bool| {
-                let at = Vec3::new(0.5, 61.0, 0.5);
-                let tag = Tag::Compound([("Silent".into(), Tag::Byte(i8::from(silent)))].into());
-                let damage = horizon_client::falling_block::Damage {
-                    cancel_drop,
-                    ..Default::default()
-                };
-                FallingBlock {
-                    on_ground: true,
-                    support: Default::default(),
-                    attachment_lifetime: Default::default(),
-                    rotation: [0.0; 2],
-                    join: Default::default(),
-                    id: 0,
-                    state,
-                    start_pos: BlockPos::new(0, 70, 0),
-                    position: at,
-                    previous: at,
-                    velocity: Vec3::ZERO,
-                    age: 10,
-                    no_gravity: false,
-                    portal: Default::default(),
-                    drop_item: true,
-                    fall_distance: 0.0,
-                    stuck: Vec3::ZERO,
-                    damage,
-                    saved: Some(Box::new(([0, 0, 0, 1], tag))),
-                    size_answer: None,
-                }
-            };
-            let heard = |game: &mut Game<'_>, f: FallingBlock| {
-                game.world.set(0, 60, 0, stone).unwrap();
-                game.world.set(0, 61, 0, air).unwrap();
-                game.level_events.clear();
-                game.finish_falling_block(f, [0, 61, 0]);
-                game.level_events
-                    .iter()
-                    .filter_map(|e| match e {
-                        LevelEvent::LevelEvent { id, .. } => Some(*id),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-            };
-            // Landed and placed: AnvilBlock.onLand.
-            assert_eq!(heard(game, block(anvil, false, false)), [1031]);
-            assert_eq!(heard(game, block(anvil, true, false)), Vec::<i32>::new());
-            // Destroyed on the fall (cancelDrop): onBrokenAfterFall.
-            assert_eq!(heard(game, block(anvil, false, true)), [1029]);
-            assert_eq!(heard(game, block(anvil, true, true)), Vec::<i32>::new());
-            // The stalactite can't survive where it lands: it breaks.
-            assert_eq!(heard(game, block(dripstone, false, false)), [1045]);
-            assert_eq!(
-                heard(game, block(dripstone, true, false)),
-                Vec::<i32>::new()
-            );
-        });
-    }
-
-    /// `FallingBlockEntity.tick`'s `isStuckInWater`: concrete powder falling
-    /// into floating water (air below it) stops in the first water cell and
-    /// sets into concrete, instead of falling through.
-    #[test]
-    #[ignore = "daily"]
-    fn concrete_powder_stops_and_sets_in_the_first_water_it_falls_into() {
-        with_game(|game| {
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            game.block_ticks
-                .add_empty_chunk(horizon_core::position::ChunkPos::new(0, 0))
-                .unwrap();
-            let registry = game.pack.assets.registry;
-            let water = registry.default_state("minecraft:water").unwrap();
-            let stone = registry.default_state("minecraft:stone").unwrap();
-            let powder = registry
-                .default_state("minecraft:red_concrete_powder")
-                .unwrap();
-            let concrete = registry.default_state("minecraft:red_concrete").unwrap();
-            game.world.set(0, 50, 0, stone).unwrap();
-            game.world.set(0, 61, 0, water).unwrap();
-            game.world.set(0, 62, 0, water).unwrap();
-            let at = Vec3::new(0.5, 70.0, 0.5);
-            game.falling.push(FallingBlock {
-                on_ground: false,
-                support: Default::default(),
-                attachment_lifetime: Default::default(),
-                rotation: [0.0; 2],
-                join: Default::default(),
-                id: 71,
-                state: powder,
-                start_pos: BlockPos::new(0, 70, 0),
-                position: at,
-                previous: at,
-                velocity: Vec3::ZERO,
-                age: 0,
-                no_gravity: false,
-                portal: Default::default(),
-                drop_item: true,
-                fall_distance: 0.0,
-                stuck: Vec3::ZERO,
-                damage: Default::default(),
-                saved: None,
-                size_answer: None,
-            });
-            let mut ticks = 0;
-            while !game.falling.is_empty() {
-                assert!(ticks < 200, "the powder never landed");
-                game.tick_one_falling(0, &[]).unwrap();
-                ticks += 1;
-            }
-            assert_eq!(
-                game.world.block(0, 62, 0),
-                concrete,
-                "it sets in the top water cell"
-            );
-            assert_eq!(game.world.block(0, 61, 0), water, "the water below stays");
-            assert!(game.dropped.is_empty(), "it does not break into an item");
-        });
-    }
-
-    /// `FallingBlockEntity.tick`'s `moveVec > 1.0` clip: concrete powder
-    /// faster than a block a tick sets in the first water source block its
-    /// path crossed: the top of a deep pool, and a one-block water layer it
-    /// passed through within the tick.
-    #[test]
-    #[ignore = "daily"]
-    fn fast_concrete_powder_sets_in_the_first_water_source_it_crossed() {
-        with_game(|game| {
-            let registry = game.pack.assets.registry;
-            let water = registry.default_state("minecraft:water").unwrap();
-            let air = registry.default_state("minecraft:air").unwrap();
-            let stone = registry.default_state("minecraft:stone").unwrap();
-            let powder = registry
-                .default_state("minecraft:red_concrete_powder")
-                .unwrap();
-            let concrete = registry.default_state("minecraft:red_concrete").unwrap();
-            for (id, pool, case) in [
-                (72, 60..=62, "a deep pool"),
-                (73, 62..=62, "one water layer over air"),
-            ] {
-                game.world
-                    .chunks
-                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-                let _ = game
-                    .block_ticks
-                    .add_empty_chunk(horizon_core::position::ChunkPos::new(0, 0));
-                game.world.set(0, 50, 0, stone).unwrap();
-                for y in pool.clone() {
-                    game.world.set(0, y, 0, water).unwrap();
-                }
-                // Three blocks a tick down: from 64 it ends the tick at
-                // 60.96, past the pool's top block.
-                let at = Vec3::new(0.5, 64.0, 0.5);
-                game.falling.push(FallingBlock {
-                    on_ground: false,
-                    support: Default::default(),
-                    attachment_lifetime: Default::default(),
-                    rotation: [0.0; 2],
-                    join: Default::default(),
-                    id,
-                    state: powder,
-                    start_pos: BlockPos::new(0, 64, 0),
-                    position: at,
-                    previous: at,
-                    velocity: Vec3::new(0.0, -3.0, 0.0),
-                    age: 0,
-                    no_gravity: false,
-                    portal: Default::default(),
-                    drop_item: true,
-                    fall_distance: 0.0,
-                    stuck: Vec3::ZERO,
-                    damage: Default::default(),
-                    saved: None,
-                    size_answer: None,
-                });
-                game.tick_one_falling(0, &[]).unwrap();
-                assert!(
-                    game.falling.is_empty(),
-                    "{case}: it stops in its first tick"
-                );
-                assert_eq!(
-                    game.world.block(0, 62, 0),
-                    concrete,
-                    "{case}: it sets in the top water block"
-                );
-                let below = if pool.start() < &62 { water } else { air };
-                assert_eq!(
-                    game.world.block(0, 61, 0),
-                    below,
-                    "{case}: the cell below is untouched"
-                );
-                assert_eq!(
-                    game.world.block(0, 51, 0),
-                    air,
-                    "{case}: nothing lands on the floor"
-                );
-            }
-        });
-    }
-
+    use crate::game::{Game, native_entity_refs::tests::with_game};
     use horizon_client::{items::ItemStack, motion::PlayerMotion};
     use horizon_core::{equipment_slot::EquipmentSlot, geometry::Vec3};
     use mod_api::{
@@ -827,13 +348,7 @@ mod tests {
         *log.lock().unwrap() = Log::default();
     }
     fn hit(game: &mut Game<'_>) {
-        game.falling_hurt_player(
-            241,
-            Vec3::ZERO,
-            horizon_client::falling_block::bounds(Vec3::ZERO),
-            8.0,
-            ANVIL,
-        );
+        game.falling_hurt_player(241, Vec3::ZERO, 8.0, ANVIL);
     }
     fn health(game: &Game<'_>) -> f32 {
         game.player.as_ref().unwrap().health.health()
@@ -843,7 +358,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn a_canceled_wear_leaves_the_helmet_and_its_share_of_the_hit() {
         with_player(|game, log| {
             start(game, log, Some(iron_helmet()));
@@ -874,7 +389,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn the_answered_wear_runs_on_the_real_host_before_the_cooldown_refuses() {
         with_player(|game, log| {
             start(game, log, Some(iron_helmet()));
@@ -894,7 +409,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn a_helmet_the_hit_breaks_stops_protecting_in_that_hit() {
         with_player(|game, log| {
             let mut helmet = iron_helmet();
@@ -912,7 +427,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn no_helmet_or_a_refused_hit_fires_no_helmet_wear() {
         with_player(|game, log| {
             start(game, log, None);

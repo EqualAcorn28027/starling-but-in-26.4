@@ -1,4 +1,4 @@
-//! A window crossing a passage its server told it of (arismoko/horizon#3775): it moves itself through,
+//! A window crossing a passage its server told it of (#3775): it moves itself through,
 //! tells the server, and the server's all-relative zero position packet leaves it where it
 //! is with its velocity, and stops its mining.
 use super::tests::connect_menu_test;
@@ -91,7 +91,7 @@ fn scene(game: &mut crate::game::Game<'_>, at: [f64; 3]) -> (ConnReader, ConnWri
 /// position and velocity as they are, is confirmed with where the player is, aborts the
 /// dig, starts the attack strength again and marks the block predictions made so far.
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_window_crosses_and_keeps_its_velocity_through_the_acceptance() {
     with_client_game(|game| {
         let (mut reader, _server) = scene(game, [0.5, 65.0, 8.25]);
@@ -154,8 +154,6 @@ fn a_window_crosses_and_keeps_its_velocity_through_the_acceptance() {
         assert_eq!(player.position, Vec3::new(24.75, 65.0, 8.5));
         assert_eq!(player.velocity, Vec3::new(-0.25, -0.0784, 0.0));
         assert_eq!((game.yaw, game.pitch), (90.0, 0.0));
-        // The relative acceptance keeps the place carried through, so the frame still eases.
-        assert_eq!(game.previous_position, Vec3::new(25.0, 65.0, 8.5));
         let r = game.remote.as_ref().unwrap();
         assert!(!r.is_destroying);
         assert_eq!(r.destroying, Some(([3, 64, 3], 1, 0.0)));
@@ -181,7 +179,7 @@ fn a_window_crosses_and_keeps_its_velocity_through_the_acceptance() {
 /// Refused on the window with nothing moved or sent: a passage it does not hold, and while
 /// riding. The server's refusal is kept for the mods until the next crossing.
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_window_refuses_what_it_cannot_cross_and_keeps_the_servers_refusal() {
     with_client_game(|game| {
         let (mut reader, _server) = scene(game, [0.5, 65.0, 8.25]);
@@ -244,7 +242,7 @@ impl mod_api::Hooks for Silence {
 /// A mod cancels the crossing's payload: `Cancelled`, the player stays as it was, nothing
 /// waits, so the next crossing is tried afresh (and cancelled again, still not `Pending`).
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES and an isolated process for native mods"]
 fn a_crossing_a_mod_cancels_on_the_wire_moves_nothing() {
     let mods = vec![mod_api::ModEntry::new("silence", Box::new(Silence))];
     mod_platform::testing::with_mods(mods.into(), || {

@@ -14,7 +14,7 @@ use winit::keyboard::KeyCode;
 /// A game at play with no world: input reaches the mappings, as in `Screen::Playing`.
 use crate::game::execution_role::ExecutionRole;
 
-pub(super) fn playing(test: impl FnOnce(&mut Game)) {
+fn playing(test: impl FnOnce(&mut Game)) {
     let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
     let settings = Settings::default();
     let loaded = load_resources(
@@ -64,7 +64,7 @@ impl crate::game::event_loop::EventLoopCtl for NoEventLoop {
 }
 
 /// Hold `button` through the real press dispatcher, including its action ownership.
-pub(super) fn pad_press(game: &mut Game, button: Button, action: &str) {
+fn pad_press(game: &mut Game, button: Button, action: &str) {
     assert!(
         game.settings
             .controller
@@ -90,7 +90,7 @@ fn pad_release(game: &mut Game, button: Button) {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_keyboard_release_keeps_the_sneak_the_pad_went_on_to_hold() {
     playing(|game| {
         // Hold mode: toggling, the pad's press would flip it.
@@ -106,7 +106,7 @@ fn a_keyboard_release_keeps_the_sneak_the_pad_went_on_to_hold() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn keyboard_handoff_keeps_what_the_pad_holds() {
     playing(|game| {
         game.mapped_key(KeyCode::KeyW, true, false, KeyCode::KeyW, Source::Keyboard)
@@ -123,28 +123,8 @@ fn keyboard_handoff_keeps_what_the_pad_holds() {
     });
 }
 
-/// Start is the menu key only while nothing is bound to it: a player who maps Start to an
-/// action gets that action in play, not the menu screen.
 #[test]
-#[ignore = "daily"]
-fn a_remapped_start_runs_its_action_in_play() {
-    playing(|game| {
-        game.settings
-            .controller
-            .bind("key.jump", Some(Button::Start));
-        pad_press(game, Button::Start, "key.jump");
-        assert!(
-            game.keys.held(Action::Jump),
-            "Start runs the action bound to it"
-        );
-        assert_eq!(game.screen, Screen::Playing, "the menu did not open");
-        pad_release(game, Button::Start);
-        assert!(!game.keys.held(Action::Jump), "the release ends the action");
-    });
-}
-
-#[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn pad_smooth_camera_binding_toggles_the_cinematic_camera() {
     playing(|game| {
         game.settings
@@ -162,7 +142,7 @@ fn with_player(game: &mut Game) {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn bumpers_step_the_hotbar_where_the_wheel_does() {
     playing(|game| {
         game.selected = 8;
@@ -182,7 +162,7 @@ fn bumpers_step_the_hotbar_where_the_wheel_does() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_spectators_bumpers_set_the_flying_speed_as_the_wheel_does() {
     playing(|game| {
         with_player(game);
@@ -198,7 +178,7 @@ fn a_spectators_bumpers_set_the_flying_speed_as_the_wheel_does() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn readers_of_the_movement_keys_see_the_stick() {
     playing(|game| {
         game.focused = true;
@@ -220,7 +200,7 @@ fn readers_of_the_movement_keys_see_the_stick() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn pad_number_actions_select_the_hotbar_as_their_keys_do() {
     playing(|game| {
         with_player(game);
@@ -230,60 +210,12 @@ fn pad_number_actions_select_the_hotbar_as_their_keys_do() {
         // This tests the one-shot number action, not all actions sharing D-pad up
         // (the default chat binding would open a screen before the number action).
         game.pad_action("key.hotbar.3", true).unwrap();
-        game.select_queued_hotbar();
-        assert_eq!(game.selected, 2);
-        game.release_tick_targets();
-
-        // Physical hotbar presses drain in ascending slot order (0..9), at most once per slot per
-        // tick even when `select_queued_hotbar` is called multiple times (before drop/swap/pick).
-        game.key_pressed(KeyCode::Digit7, KeyCode::Digit7).unwrap();
-        game.key_pressed(KeyCode::Digit2, KeyCode::Digit2).unwrap();
-        game.key_pressed(KeyCode::Digit2, KeyCode::Digit2).unwrap();
-        game.key_pressed(KeyCode::Digit5, KeyCode::Digit5).unwrap();
-        game.select_queued_hotbar();
-        assert_eq!(game.selected, 6);
-        // Second drain in the same tick must not consume the repeated Digit2 press.
-        game.select_queued_hotbar();
-        assert_eq!(game.selected, 6);
-        assert_eq!(game.physical_hotbar_presses.count(1), 1);
-        game.release_tick_targets();
-        // Next tick consumes the retained repeat of Digit2.
-        game.select_queued_hotbar();
-        assert_eq!(game.selected, 1);
-        assert!(game.physical_hotbar_presses.is_empty());
-        game.release_tick_targets();
-
-        // Arrival order across sources: a mod click queued first does not override a physical
-        // press queued after it (the slot a queued drop in the same tick then uses), and a
-        // physical press queued first does not override a later mod click.
-        use mod_api::prelude::ClientInputClientHost;
-        assert_eq!(
-            ClientInputClientHost::click_mapping(game, "key.hotbar.3"),
-            Ok(())
-        );
-        game.key_pressed(KeyCode::Digit8, KeyCode::Digit8).unwrap();
-        game.key_pressed(KeyCode::KeyQ, KeyCode::KeyQ).unwrap();
-        assert_eq!(game.selected, 7);
-        game.key_pressed(KeyCode::Digit4, KeyCode::Digit4).unwrap();
-        game.select_queued_hotbar();
-        assert_eq!(game.selected, 7);
-        game.release_tick_targets();
-        game.select_queued_hotbar();
-        assert_eq!(game.selected, 3);
-        game.release_tick_targets();
-        game.key_pressed(KeyCode::Digit2, KeyCode::Digit2).unwrap();
-        assert_eq!(
-            ClientInputClientHost::click_mapping(game, "key.hotbar.8"),
-            Ok(())
-        );
-        game.select_queued_hotbar();
-        assert_eq!(game.selected, 7);
-        game.release_tick_targets();
+        assert_eq!(game.hotbar_presses.entries(), [2]);
     });
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_held_pad_toolbar_action_counts_as_the_toolbar_key() {
     playing(|game| {
         game.settings
@@ -297,7 +229,7 @@ fn a_held_pad_toolbar_action_counts_as_the_toolbar_key() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn the_pads_attack_and_use_reach_what_the_mouse_tells_mods() {
     playing(|game| {
         assert_eq!(game.native_clicks(), (0, 0));
@@ -313,7 +245,7 @@ fn the_pads_attack_and_use_reach_what_the_mouse_tells_mods() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn the_mouse_letting_go_leaves_what_the_pad_holds_and_back() {
     playing(|game| {
         game.mouse_mapping(MouseButton::Left, true, Source::Keyboard)
@@ -341,7 +273,7 @@ fn the_mouse_letting_go_leaves_what_the_pad_holds_and_back() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_release_from_a_screen_can_not_strand_the_pads_attack() {
     playing(|game| {
         // The mouse went down in play, and came up where the mappings didn't hear it.
@@ -356,70 +288,11 @@ fn a_release_from_a_screen_can_not_strand_the_pads_attack() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn keyboard_handoff_keeps_the_attack_the_pad_holds() {
     playing(|game| {
         pad_press(game, Button::RightTrigger, "key.attack");
         game.release_keyboard_mouse();
         assert!(game.left);
     });
-}
-
-/// Splitscreen, turned on, leaves P1 the pad only if it plays with it.
-#[test]
-#[ignore = "daily"]
-fn the_last_press_while_playing_says_whether_the_pad_plays() {
-    use super::Played;
-    const PAD: Played<super::PadId> = Played::Pad(None);
-    const KEYS: Played<super::PadId> = Played::KeyboardMouse;
-    playing(|game| {
-        let tap = |game: &mut Game| {
-            game.pad.inject_button(Button::South, true);
-            game.poll_pads(&NoEventLoop);
-            game.pad.inject_button(Button::South, false);
-            game.poll_pads(&NoEventLoop);
-        };
-        let w = KeyCode::KeyW;
-        let click = |game: &mut Game| {
-            for down in [true, false] {
-                game.mouse_mapping(MouseButton::Left, down, Source::Keyboard)
-                    .unwrap();
-            }
-        };
-        assert_eq!(game.pad.played, KEYS, "untouched");
-        tap(game);
-        assert_eq!(game.pad.played, PAD);
-
-        // Held since before the pad's press, W only repeats.
-        game.mapped_key_event(w, true, false).unwrap();
-        assert_eq!(game.pad.played, KEYS);
-        tap(game);
-        game.mapped_key_event(w, true, true).unwrap();
-        assert_eq!(game.pad.played, PAD);
-        click(game);
-        assert_eq!(game.pad.played, KEYS, "the mouse too");
-        // The pad's held drop repeats its key.
-        let q = KeyCode::KeyQ;
-        game.mapped_key(q, true, true, q, Source::Pad).unwrap();
-        assert_eq!(game.pad.played, KEYS);
-
-        // In a menu neither says anything.
-        game.screen = Screen::Paused;
-        tap(game);
-        assert_eq!(game.pad.played, KEYS);
-        game.pad.played = PAD;
-        game.mapped_key_event(w, true, false).unwrap();
-        assert_eq!(game.pad.played, PAD);
-    });
-}
-
-#[test]
-fn the_pad_that_plays_is_not_the_last_one_touched() {
-    use super::Played;
-    let mut played = Played::Pad(Some(1));
-    played.gone(2);
-    assert_eq!(played.pad(), Some(1), "another one going says nothing");
-    played.gone(1);
-    assert_eq!(played.pad(), None, "its id may be another's now");
-    assert_eq!(Played::<usize>::KeyboardMouse.pad(), None);
 }

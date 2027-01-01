@@ -1,19 +1,18 @@
 //! The Windows setup window: `horizon-launcher-setup.exe` installs, `horizon-launcher.exe
 //! uninstall` removes. The launcher's own sky and plates (docs/design-system.md, "Night"); the
 //! work is `horizon_launcher::installer`, on a thread, reported over a channel.
+use crate::glass_ui;
 use crate::scene;
 use crate::shell::{c, text};
 use crate::sky::Sky;
 use crate::theme::{self, night, Theme};
 use crate::titlebar;
 use crate::Kind;
-use crate::{glass_ui, location_page};
 use gpui::{
     div, prelude::*, px, size, App, Bounds, ClickEvent, Context, Div, PathPromptOptions, Render,
     Task, Window, WindowBounds, WindowOptions,
 };
-use horizon_launcher::backend::{self, Settings};
-use horizon_launcher::data_location::Roots;
+use horizon_launcher::backend::Settings;
 use horizon_launcher::i18n::{self, tr};
 use horizon_launcher::installer::{self, Mode, Options, Step};
 use std::sync::mpsc::{channel, Receiver};
@@ -44,7 +43,6 @@ pub struct Setup {
     /// frame.
     settings_stamp: Option<(std::time::SystemTime, u64)>,
     options: Options,
-    data_roots: Option<Roots>,
     /// An install is already there: the button says Update.
     update: bool,
     stage: Stage,
@@ -59,7 +57,7 @@ pub fn open(mode: Mode, cx: &mut App) {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(760.), px(520.))),
             titlebar: Some(titlebar::options()),
-            app_id: Some("horizon-launcher".into()),
+            app_id: Some(horizon_launcher::identity::APP_ID.into()),
             ..Default::default()
         },
         |window, cx| cx.new(|cx| Setup::new(mode, window, cx)),
@@ -81,17 +79,8 @@ fn step_text(step: Step) -> String {
     }
 }
 
-fn setup_data_roots() -> Roots {
-    Roots {
-        launcher: backend::data_dir(),
-        game: backend::game_home(),
-        build: backend::build_dir(),
-    }
-}
-
 impl Setup {
     fn new(mode: Mode, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        crate::startup::after_first_frame(window, crate::startup::cleanup_updates);
         let settings = Settings::load();
         i18n::set(settings.language());
         titlebar::apply_appearance(window, settings.appearance);
@@ -104,7 +93,6 @@ impl Setup {
             sky_wake: None,
             settings_stamp: Self::settings_stamp(),
             options: Options::new(),
-            data_roots: (mode == Mode::Install).then(setup_data_roots),
             update: installer::installed().is_some(),
             stage: Stage::Welcome,
             rx: None,
@@ -113,7 +101,8 @@ impl Setup {
 
     /// The settings file's write time and size, to notice a change made in the launcher.
     fn settings_stamp() -> Option<(std::time::SystemTime, u64)> {
-        let meta = std::fs::metadata(backend::data_dir().join("settings.json")).ok()?;
+        let meta =
+            std::fs::metadata(horizon_launcher::backend::data_dir().join("settings.json")).ok()?;
         Some((meta.modified().ok()?, meta.len()))
     }
 
@@ -289,28 +278,10 @@ impl Setup {
             Stage::Welcome if self.mode == Mode::Install => {
                 body = body
                     .child(text(night::UI, c(n.ink_soft)).child(
-                        tr("Installs Horizon Launcher for this account. No administrator needed.")
+                        tr(if cfg!(horizon_fork_launcher) { "Installs Horizon Fork Launcher (arismoko) for this account. No administrator needed." } else { "Installs Horizon Launcher for this account. No administrator needed." })
                             .to_string(),
                     ))
                     .child(self.folder_row(cx))
-                    .children(self.data_roots.as_ref().map(|roots| {
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.))
-                            .child(text(night::CAPTION, c(n.muted)).child(tr("Data folder")))
-                            .children([
-                                (tr("Game downloads and launcher data"), &roots.launcher),
-                                (tr("Game saves and instances"), &roots.game),
-                                (tr("Native-mod builds and compiler"), &roots.build),
-                            ].into_iter().map(|(label, path)| {
-                                text(night::CAPTION, c(n.ink_soft))
-                                    .child(location_page::data_path(label, path))
-                            }))
-                            .children(location_page::move_hint().map(|hint| {
-                                text(night::CAPTION, c(n.muted)).child(hint)
-                            }))
-                    }))
                     .child(self.toggle(
                         "desktop",
                         self.options.desktop,
@@ -336,7 +307,7 @@ impl Setup {
             Stage::Welcome => {
                 body = body
                     .child(text(night::UI, c(n.ink_soft)).child(
-                        tr("Removes Horizon Launcher from this computer. Your worlds and the game's folder stay.")
+                        tr(if cfg!(horizon_fork_launcher) { "Removes Horizon Fork Launcher (arismoko) from this computer. Your worlds and the game's folder stay." } else { "Removes Horizon Launcher from this computer. Your worlds and the game's folder stay." })
                             .to_string(),
                     ))
                     .child(self.toggle(
@@ -375,8 +346,18 @@ impl Setup {
             }
             Stage::Done { left } => {
                 let said = match self.mode {
-                    Mode::Install => tr("Horizon Launcher is installed.").to_string(),
-                    Mode::Uninstall => tr("Horizon Launcher was removed.").to_string(),
+                    Mode::Install => tr(if cfg!(horizon_fork_launcher) {
+                        "Horizon Fork Launcher (arismoko) is installed."
+                    } else {
+                        "Horizon Launcher is installed."
+                    })
+                    .to_string(),
+                    Mode::Uninstall => tr(if cfg!(horizon_fork_launcher) {
+                        "Horizon Fork Launcher (arismoko) was removed."
+                    } else {
+                        "Horizon Launcher was removed."
+                    })
+                    .to_string(),
                 };
                 body = body.child(text(night::TITLE, c(n.ink)).child(said));
                 if !left.is_empty() {
@@ -397,10 +378,17 @@ impl Setup {
                 if self.mode == Mode::Install {
                     body = body.child(
                         div().flex().items_center().justify_end().child(
-                            crate::button("launch", tr("Launch Horizon"), Kind::Primary, &t)
-                                .on_click(
-                                    cx.listener(|this, _: &ClickEvent, _, cx| this.launch(cx)),
-                                ),
+                            crate::button(
+                                "launch",
+                                tr(if cfg!(horizon_fork_launcher) {
+                                    "Launch Horizon Fork Launcher (arismoko)"
+                                } else {
+                                    "Launch Horizon"
+                                }),
+                                Kind::Primary,
+                                &t,
+                            )
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.launch(cx))),
                         ),
                     );
                 }
@@ -425,7 +413,9 @@ impl Setup {
             .flex()
             .flex_col()
             .gap(px(18.))
-            .child(text(night::DISPLAY, c(n.ink)).child(tr("Horizon Launcher")))
+            .child(
+                text(night::DISPLAY, c(n.ink)).child(tr(horizon_launcher::identity::WINDOW_TITLE)),
+            )
             .child(body)
     }
 }
@@ -456,13 +446,10 @@ impl Render for Setup {
         glass_ui::set_on(t.glass);
         glass_ui::set_light(!t.dark);
         glass_ui::set_look(t.look);
-        // Defer atlas frees until a frame actually painted content, not a cached-layer replay.
-        let painted = crate::glass::begin_build(window);
+        crate::glass::begin_build(window);
         crate::glass::set_look(t.look);
         crate::glass::set_light(!t.dark);
-        if painted {
-            self.sky.free_replaced(window);
-        }
+        self.sky.free_replaced(window);
         // The launcher's own backdrop: the redesign's scene in the dark look, tinted by the
         // player's accent as the launcher tints it, and the dawn sky in the light one (the
         // redesign has no light scene yet). The setup therefore looks like the client it
@@ -474,14 +461,10 @@ impl Render for Setup {
         let sky = if t.dark {
             self.scene.clone().into_any_element()
         } else {
-            crate::sky::frost(&t.night, (viewport.width.into(), viewport.height.into()));
-            // The setup has no rail or top bar to keep particles off ([`crate::frame::keep_clear`]
-            // is the launcher's layout): they drift everywhere, as they did before areas were kept.
             let (sky, next) = self.sky.render(
                 &t.night,
                 (viewport.width.into(), viewport.height.into()),
                 window.scale_factor(),
-                crate::rain::Keep::default(),
                 window.is_window_active(),
                 Instant::now(),
             );
@@ -498,8 +481,6 @@ impl Render for Setup {
             .size_full()
             .bg(t.side)
             .child(sky)
-            // Acknowledge content paints (including non-glass themes) so atlas frees are gated.
-            .child(crate::glass::content_paint_ack())
             .children(titlebar::render(&t, window))
             .child(
                 div()
@@ -511,69 +492,5 @@ impl Render for Setup {
                     .child(card),
             )
             .children(titlebar::resize_handles(window))
-    }
-}
-
-#[cfg(test)]
-mod data_folder_tests {
-    use super::*;
-    use std::{env, fs, path::PathBuf, process::Command};
-
-    #[test]
-    fn setup_reads_distinct_configured_data_roots() {
-        const CHILD: &str = "HORIZON_SETUP_DATA_TEST_CHILD";
-        const LOCATION_FILE: &str = "HORIZON_LAUNCHER_LOCATION_FILE";
-        if env::var_os(CHILD).is_some() {
-            let roots = horizon_launcher::data_location::configured_roots()
-                .unwrap()
-                .unwrap();
-            assert_ne!(roots.launcher, roots.build);
-            assert_eq!(setup_data_roots(), roots);
-            return;
-        }
-
-        let tool_safe = |path: &std::path::Path| {
-            path.is_absolute()
-                && path
-                    .to_str()
-                    .is_some_and(|s| s.is_ascii() && !s.bytes().any(|b| b.is_ascii_whitespace()))
-        };
-        let temp = env::temp_dir().canonicalize().unwrap();
-        let base = if tool_safe(&temp) {
-            temp
-        } else {
-            // A Windows profile can put TEMP under a path the build tools cannot use.
-            env::var_os("ProgramData")
-                .map(PathBuf::from)
-                .filter(|path| tool_safe(path))
-                .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
-        };
-        let scratch = tempfile::tempdir_in(base).unwrap();
-        let roots = Roots {
-            launcher: scratch.path().join("launcher"),
-            game: scratch.path().join("game"),
-            build: scratch.path().join("build"),
-        };
-        for path in [&roots.launcher, &roots.game, &roots.build] {
-            fs::create_dir(path).unwrap();
-        }
-        let config = serde_json::json!({ "version": 1, "roots": roots });
-        let pointer = scratch.path().join("location.json");
-        fs::write(&pointer, serde_json::to_vec(&config).unwrap()).unwrap();
-
-        // The location is cached per process. CI also sets home overrides for other tests.
-        let result = Command::new(env::current_exe().unwrap())
-            .args([
-                "--include-ignored",
-                "--exact",
-                "setup_page::data_folder_tests::setup_reads_distinct_configured_data_roots",
-            ])
-            .env(CHILD, "1")
-            .env(LOCATION_FILE, pointer)
-            .env_remove("HORIZON_LAUNCHER_HOME")
-            .env_remove("HORIZON_HOME")
-            .status()
-            .unwrap();
-        assert!(result.success());
     }
 }

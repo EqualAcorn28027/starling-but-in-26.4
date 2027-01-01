@@ -2,27 +2,30 @@
 """The Nightly, the only build Horizon ships (.github/workflows/nightly-build.yml, docs/release-flow.md "Nightly").
 
     nightly.py pick [--force]      which commit tonight's nightly builds: GitHub outputs and nightly-notes.md
+    nightly.py pick --kind snapshot   a snapshot of NIGHTLY_BASE (default main's head), a commit of main
+                                   with the gate green: built alone, published as snapshot-<date>-<short>
     nightly.py rotate              renames the current `nightly` pre-release to nightly-<its date>, frees the tag
     nightly.py prune [--days 7]    deletes the nightly-<date> pre-releases and tags older than that, nothing else
+    nightly.py prune-snapshots [--days 7]   deletes the snapshot-<date>-<short> pre-releases older than that, but
+                                   the newest; never an sdk-<sha> SDK (snapshots and nightlies reference those)
     nightly.py prune-builds [--days 7]   deletes the nightly/build-<date>-<n> branches older than that, but the
                                    newest and any a published nightly points to (Ludovic, 2026-10-27)
     nightly.py keep-source <sha> <date>  tags the nightly's commit nightly-source/<date>-<short>, for good
     nightly.py sdk-archives        the assets the SDK's packing legs make (tools/prebuilt_game.py gather), one per line
     nightly.py sdk-assets          every asset a complete sdk-<sha> release holds: those, sdk.json and the signed sums
     nightly.py sdk-index <sha> <out>     writes sdk-<sha>'s sdk.json to <out>, checked against its SHA256SUMS
-    nightly.py sdk-previous <sha> <surface> <calls>  prints the SDK published before <sha> on its history, and writes its
-                                   surface.json and calls.json to the outputs, reconstructing calls for an older
-                                   SDK that predates calls.json; prints nothing when there is none
-    nightly.py base <sha>          checks <sha> by the Nightly's base rule (green_base, with DRY_RUN and
-                                   NIGHTLY_OFF_MAIN) and prints it in full: prebuilt-game.yml's commit gets that rule
+    nightly.py sdk-previous <sha> <out>  prints the SDK published before <sha> on its history, and writes its
+                                   surface.json to <out>, checked; prints nothing when there is none
 
 A nightly builds main plus the pull requests the trusted reviewers picked (the set: tools/ci/nightly_set.py), merged
 in their order and pushed as nightly/build-<date>-<n>; with no set, main alone. Main is its newest commit where
-this repository's checks passed (`checks` and `parity-main`), as for a release
+this repository's checks passed (`dyna-checks` on the fork, `checks` and `parity-main` upstream), as for a release
 (release_train.green_main_head), or NIGHTLY_BASE when the caller gives that commit. It is published as the
 `nightly` pre-release; the previous one stays a week as nightly-<date>.
-On horizon-rust/horizon the Nightly is exactly main's commit (PR picks are refused), and the SDK built for that commit
-(`sdk-<sha>`, published first by nightly-build.yml) is its pair: its sdk.json goes into the Nightly's signed sums.
+On arismoko/horizon only, the base is the commit `daily-green` points to (the newest daily run that passed every
+leg, which also published its SDK: release_train.daily_green_commit), with a complete published `sdk-<sha>` release
+of the current package format for that exact SHA, whose sdk.json the Nightly carries in its signed sums. An explicit base that is any other commit, or has no SDK, fails; PR picks are
+disabled, and the final SHA is rechecked before pushing.
 Its notes list what reached main since the previous nightly, then the picked pull requests. Runs from main's
 checkout with `gh`; it reads and merges the branches with git and never runs anything from them.
 
@@ -55,6 +58,8 @@ else:  # run as tools/ci/nightly.py: its folder is on the path
 DATED = re.compile(r"^nightly-(\d{4}-\d{2}-\d{2})$")
 TITLE_DATE = re.compile(r"Nightly (\d{4}-\d{2}-\d{2})")
 SOURCE_TAG = "nightly-source/"
+# Load from the trusted workflow checkout before pick() switches to a possibly older green tree.
+FORK_PLAYERS = Path(__file__).with_name("nightly-arismoko.md").read_text().strip()
 
 
 @dataclass
@@ -109,8 +114,12 @@ def notes(today: str, chosen: Ref, main: Ref, picked: list[dict], left_out: list
     fixed = [pr for pr in shown if "feature" not in pr["labels"]]
     built = f"main ({main.sha[:7]})" + (f" with {len(picked)} pull requests merged in" if picked else "")
     # The banner first: people who land on the Nightly ran its game zip for the launcher (a player, 2026-10-30).
-    parts = [train.PLAYERS, f"Nightly {today} · {chosen.sha[:7]}: {built}, built from `{chosen.name}` ({chosen.sha}).",
-             source_line(today, chosen.sha), PLAYERS]
+    fork = train.REPO == "arismoko/horizon"
+    parts = [FORK_PLAYERS if fork else train.PLAYERS,
+             f"Nightly {today} · {chosen.sha[:7]}: {built}, built from `{chosen.name}` ({chosen.sha}).",
+             source_line(today, chosen.sha)]
+    if not fork:
+        parts.append(PLAYERS)
     if not shown and not picked:
         parts.append("Nothing new for players on main since the previous Nightly.")
     if new:
@@ -122,8 +131,7 @@ def notes(today: str, chosen: Ref, main: Ref, picked: list[dict], left_out: list
             f"- {ns.plain(e['title'])} (#{e['number']}) by {e['author']}, at {e['head'][:7]}, picked by {e['asked_by']}"
             for e in picked))
     if left_out:
-        # Each reason's title is already cut (build_set), so a long one never cuts the reason itself.
-        parts.append(f"### Left out ({len(left_out)})\n" + "\n".join(f"- {ns.plain(why, None)}" for why in left_out))
+        parts.append(f"### Left out ({len(left_out)})\n" + "\n".join(f"- {ns.plain(why)}" for why in left_out))
     if issues:
         parts.append("### Known issues\n" + "\n".join(issues))
     contributors = sorted({pr["author"] for pr in shown if pr["author"] and pr["author"] != train.MAINTAINER})
@@ -147,7 +155,7 @@ def refresh(entries: list[dict], get, patterns: list[str]) -> tuple[list[dict], 
     for e in entries:
         pr = get(e["number"])
         if pr is not None and pr.state == "merged":
-            left_out.append(f"#{e['number']} {ns.plain(e['title'])}: merged, so it's in main")
+            left_out.append(f"#{e['number']} {e['title']}: merged, so it's in main")
         elif why := ns.check(pr, e["number"], patterns):
             left_out.append(f"{why}: left out")
         else:
@@ -182,11 +190,10 @@ def build_set(main: Ref, prs: list[dict], left_out: list[str], today: str, force
     gone = set(ns.fetch_heads([(e["number"], e["head"]) for e in prs]))
     kept = []
     for e in prs:
-        title = ns.plain(e["title"])
         if e["number"] in gone:
-            left_out.append(f"#{e['number']} {title}: its head {e['head'][:7]} is gone; ask for it again")
+            left_out.append(f"#{e['number']} {e['title']}: its head {e['head'][:7]} is gone; ask for it again")
         elif bad := [f for f in ns.changed_files(main.sha, e["head"]) if ns.guarded(f, patterns)]:
-            left_out.append(f"#{e['number']} {title}: changes `{bad[0]}`, which only the council merges (CODEOWNERS)")
+            left_out.append(f"#{e['number']} {e['title']}: changes `{bad[0]}`, which only Ludovic merges")
         else:
             kept.append(e)
     try:
@@ -195,8 +202,8 @@ def build_set(main: Ref, prs: list[dict], left_out: list[str], today: str, force
         state, _, _ = ns.load_state()
         asked_in = issue or next((x["issue"] for x in reversed(state.get("log", [])) if x.get("issue")), "")
         stop(repo, asked_in, f"the build stopped: {c.text()}")
-    if repo == "horizon-rust/horizon" and sha != main.sha:
-        stop(repo, issue, f"the build stopped: final source {sha} is not main's commit {main.sha}, the one an SDK is built for.")
+    if repo == "arismoko/horizon" and (sha != main.sha or not sdk_ready(sha)):
+        stop(repo, issue, f"the build stopped: final source {sha} is not the SDK-paired main commit.")
     previous = git("ls-remote", "--tags", "origin", "refs/tags/nightly").split("\t")[0] or None
     build = force or previous != sha
     name = "(unchanged)"
@@ -216,8 +223,6 @@ def build_set(main: Ref, prs: list[dict], left_out: list[str], today: str, force
             name = ns.next_build(today, done)
         if not ns.push(sha, name, token):
             stop(repo, issue, f"could not push {name}")
-        if dry_run:  # at once, so the workflow's cleanup deletes it even if pick fails after this
-            output(pushed=name)
         record = {"ref": name, "sha": sha, "main": main.sha, "at": dt.datetime.now(dt.timezone.utc).isoformat(
             timespec="seconds"), "event": event, "dry_run": dry_run, "run": os.environ.get("GITHUB_RUN_ID", ""),
             "prs": [{k: e[k] for k in ("number", "head", "title", "author", "asked_by")} for e in kept],
@@ -245,32 +250,20 @@ SDK_LEGS = (("x86_64-unknown-linux-gnu", ""), ("x86_64-unknown-linux-gnu", "-ser
 # tools/prebuilt_game.py gather) and the API source (tools/sdk_api_source.py). What the publish job refuses to
 # release without (`nightly.py sdk-archives`), and what a mod tool's fetch needs.
 SDK_ARCHIVES = tuple(f"{kind}-{target}{side}.tar.xz" for target, side in SDK_LEGS
-                     for kind in ("runtime", "api", "engine")) + ("api-source.tar.xz", "build-data.tar.xz", "surface.json", "calls.json")
-# SDKs published before the calls boundary became an asset remain usable as historical baselines. Their calls are
-# reconstructed from the source commit when a surface comparison needs them.
-LEGACY_SDK_ARCHIVES = tuple(name for name in SDK_ARCHIVES if name != "calls.json")
+                     for kind in ("runtime", "api", "engine")) + ("api-source.tar.xz", "build-data.tar.xz", "surface.json")
 # Beside them in the release: the index and the signed sums (`horizon_mod_package::sdk::BESIDE_ASSETS`).
 SDK_INDEX = "sdk.json"
 SDK_ASSETS = SDK_ARCHIVES + (SDK_INDEX, "SHA256SUMS", "SHA256SUMS.sig")
-LEGACY_SDK_ASSETS = LEGACY_SDK_ARCHIVES + (SDK_INDEX, "SHA256SUMS", "SHA256SUMS.sig")
-
-
-def sdk_shas(required: tuple[str, ...]) -> set[str]:
-    """Snapshot of the complete published `sdk-<sha>` releases; API failures fail closed."""
-    releases = train.gh_json("api", "--paginate", "--slurp",
-                             f"repos/{train.REPO}/releases?per_page=100")
-    return {release["tag_name"].removeprefix("sdk-")
-            for page in releases for release in page
-            if not release["draft"] and re.fullmatch(r"sdk-[0-9a-f]{40}", release["tag_name"])
-            and set(required) <= {asset["name"] for asset in release["assets"]}}
 
 
 def ready_sdk_shas() -> set[str]:
-    return sdk_shas(SDK_ASSETS)
-
-
-def legacy_sdk_shas() -> set[str]:
-    return sdk_shas(LEGACY_SDK_ASSETS)
+    """Snapshot of the complete published `sdk-<sha>` releases; API failures fail closed."""
+    releases = train.gh_json("api", "--paginate", "--slurp",
+                             f"repos/arismoko/horizon/releases?per_page=100")
+    return {release["tag_name"].removeprefix("sdk-")
+            for page in releases for release in page
+            if not release["draft"] and re.fullmatch(r"sdk-[0-9a-f]{40}", release["tag_name"])
+            and set(SDK_ASSETS) <= {asset["name"] for asset in release["assets"]}}
 
 
 def sdk_ready(sha: str) -> bool:
@@ -289,17 +282,17 @@ def listed(name: str, data: bytes, sums: str) -> bool:
 
 def signature_check(sha: str, folder: Path, names: list[str]) -> list[str]:
     """The command that checks sdk-<sha>'s SHA256SUMS signature in `folder` as the launcher does (horizon-release-sign,
-    with this repository's keys and the tag the signature must name), and the bytes of `names` against it."""
+    with the fork's keys and the tag the signature must name), and the bytes of `names` against it."""
     return ["cargo", "run", "--locked", "--quiet", "-p", "horizon-release-sign", "--", "verify",
-            "--repository", train.REPO, "--tag", f"sdk-{sha}",
+            "--repository", "arismoko/horizon", "--tag", f"sdk-{sha}",
             *(argument for name in names for argument in ("--only", name)), str(folder)]
 
 
 def released(sha: str, name: str) -> bytes:
-    """The asset `name` of sdk-<sha>, once its SHA256SUMS signature is this repository's for `sdk-<sha>` and its bytes match
+    """The asset `name` of sdk-<sha>, once its SHA256SUMS signature is the fork's for `sdk-<sha>` and its bytes match
     them ([`signature_check`])."""
     with tempfile.TemporaryDirectory() as folder:
-        gh("release", "download", f"sdk-{sha}", "--repo", train.REPO, "--dir", folder,
+        gh("release", "download", f"sdk-{sha}", "--repo", "arismoko/horizon", "--dir", folder,
            "--pattern", name, "--pattern", "SHA256SUMS", "--pattern", "SHA256SUMS.sig")
         data = (Path(folder) / name).read_bytes()
         if not listed(name, data, (Path(folder) / "SHA256SUMS").read_text()):
@@ -309,38 +302,6 @@ def released(sha: str, name: str) -> bytes:
         if checked.returncode != 0:
             raise SystemExit(f"sdk-{sha}'s signature does not check: {checked.stderr.strip()}")
         return data
-
-
-def release_asset_names(sha: str) -> set[str]:
-    """The names in a published SDK release, used to identify a pre-calls.json baseline."""
-    document = json.loads(gh("release", "view", f"sdk-{sha}", "--repo", train.REPO, "--json", "assets"))
-    return {asset["name"] for asset in document["assets"]}
-
-
-def reconstruct_calls(sha: str) -> bytes:
-    """Recreate calls.json for an SDK published before the boundary was released as an asset."""
-    root = Path(__file__).resolve().parents[2]
-    with tempfile.TemporaryDirectory(prefix="sdk-calls-") as temporary:
-        folder = Path(temporary)
-        archive = folder / "source.tar"
-        with archive.open("wb") as output:
-            subprocess.run(["git", "archive", sha, "Cargo.toml", "Cargo.lock", "crates", "docs", "tools/layering"],
-                           cwd=root, stdout=output, check=True)
-        source = folder / "source"
-        source.mkdir()
-        subprocess.run(["tar", "-xf", str(archive)], cwd=source, stdout=sys.stderr, stderr=sys.stderr, check=True)
-        calls = folder / "calls.json"
-        subprocess.run(["cargo", "run", "--locked", "--release", "-q", "-p", "horizon-stage", "--bin",
-                        "horizon-stage", "--", "surface", str(source), str(folder / "surface.json"), "--calls",
-                        str(calls)], cwd=root, stdout=sys.stderr, stderr=sys.stderr, check=True)
-        return calls.read_bytes()
-
-
-def previous_calls(sha: str) -> bytes:
-    """Fetch a published calls boundary, or reconstruct it for a legacy SDK."""
-    if "calls.json" in release_asset_names(sha):
-        return released(sha, "calls.json")
-    return reconstruct_calls(sha)
 
 
 def checked_index(sha: str, index: bytes) -> dict:
@@ -371,9 +332,8 @@ def published_index(sha: str) -> bytes:
 def previous_sdk(sha: str) -> str:
     """The build id of the newest complete SDK published before `sha` on its history (the fewest commits behind
     it), or "" when there is none: what this build's surface is compared with."""
-    complete = ready_sdk_shas() | legacy_sdk_shas()
     behind = {}
-    for other in complete - {sha}:
+    for other in ready_sdk_shas() - {sha}:
         if is_ancestor(other, sha):
             behind[other] = int(git("rev-list", "--count", f"{other}..{sha}"))
     return min(behind, key=behind.get) if behind else ""
@@ -381,59 +341,36 @@ def previous_sdk(sha: str) -> str:
 
 def require_sdk(sha: str) -> None:
     """Refuse before rotating/publishing Nightly if its SDK disappeared or its index is not this build's."""
-    if not sdk_ready(sha):
-        raise SystemExit(f"Nightly publication refused: {sha} has no complete published sdk-{sha} release")
-    published_index(sha)
+    if os.environ.get("GITHUB_REPOSITORY") == "arismoko/horizon":
+        if not sdk_ready(sha):
+            raise SystemExit(f"Nightly publication refused: {sha} has no complete published sdk-{sha} release")
+        published_index(sha)
 
 
-def green_base(repo: str, issue: str, base: str = "") -> Ref:
-    """The main commit a nightly builds on: `base` or NIGHTLY_BASE, else main's newest commit where checks and
-    parity-main passed (what releases ship), so a merge that breaks main never reaches a nightly: it builds on the
-    commit before.
-    Only a dry run with NIGHTLY_OFF_MAIN (the `off_main` input) builds a base off main, from a dry-run/* branch
-    ([`off_main_base`]); the input set with a base on main stops too, so the run's name never says "off main"
-    wrongly."""
-    sha = base or os.environ.get("NIGHTLY_BASE", "").strip() or train.green_main_head(parity=True)
-    if not sha:
-        stop(repo, issue, "the build stopped: no recent commit of main passed both checks and parity-main, so "
-                          "none is green to build on. The next build after they pass takes it.")
-    off_main = os.environ.get("NIGHTLY_OFF_MAIN") == "true"
-    if is_ancestor(sha, "refs/remotes/origin/main"):
-        if off_main:
-            stop(repo, issue, f"the build stopped: off_main is set, but {sha[:9]} is on main.")
-    elif not (off_main and os.environ.get("DRY_RUN") == "true"):
-        stop(repo, issue, f"the build stopped: {sha[:9]} is not on main."
-             + (f" A dry run can build it with off_main=true: {HOW}" if os.environ.get("DRY_RUN") == "true" else ""))
+def green_base(repo: str, issue: str) -> Ref:
+    """NIGHTLY_BASE, else a green main commit from this repository's checks
+    (dyna-checks on the fork, checks plus parity-main upstream), never an untested fallback."""
+    explicit = os.environ.get("NIGHTLY_BASE", "").strip()
+    fork = repo == "arismoko/horizon"
+    if explicit:
+        sha = explicit
+    elif fork:
+        sha = train.daily_green_commit()
     else:
-        return off_main_base(repo, issue, sha)
+        sha = train.green_main_head(parity=True)
+    if not sha:
+        checks = "every leg of a daily run (no `daily-green` tag yet)" if fork else "checks and parity-main"
+        stop(repo, issue, f"the build stopped: no recent commit of main passed {checks}, so "
+                          "none is green to build on. The next build after they pass takes it.")
+    if not is_ancestor(sha, "refs/remotes/origin/main"):
+        stop(repo, issue, f"the build stopped: {sha[:9]} is not on main.")
     sha = git("rev-parse", sha)
+    if fork and explicit and sha != train.daily_green_commit():
+        stop(repo, issue, f"the build stopped: {sha} is not the commit `daily-green` points to; a nightly builds "
+                          "only the newest fully green daily run's commit, never an older one without its own daily run.")
+    if fork and not sdk_ready(sha):
+        stop(repo, issue, f"the build stopped: {sha} has no complete published sdk-{sha} release.")
     return Ref("main", sha, dt.datetime.fromisoformat(git("show", "-s", "--format=%cI", sha)))
-
-
-DRY_RUN_PREFIX = "dry-run/"
-BRANCHES = "refs/nightly-base/"
-HOW = (f"Push the commit to {DRY_RUN_PREFIX}<name>, dispatch the workflow from main with base=<full sha> (the "
-       "prebuilt game's: commit=<full sha>) and off_main=true, and delete the branch afterwards.")
-
-
-def off_main_base(repo: str, issue: str, base: str) -> Ref:
-    """A dry run's base off main (the `off_main` input): a commit a dry-run/* branch holds. Only people with push
-    rights create those, and pushing there is them saying "this commit may be dry-run built"; other branches don't
-    count, since some hold outside code nobody reviewed (fork snapshots, Dependabot's). GitHub serves a fork's commits
-    by SHA from this repository too, so having or fetching the commit proves nothing: only the dry-run/* heads are
-    fetched, fresh, and one of them must contain it; the SHA itself and refs/pull/* are never fetched."""
-    git("fetch", "--quiet", "--no-tags", "--prune", "origin", f"+refs/heads/{DRY_RUN_PREFIX}*:{BRANCHES}*")
-    found = subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"{base}^{{commit}}"],
-                           capture_output=True, text=True)
-    sha = found.stdout.strip()
-    branches = [] if found.returncode else [
-        DRY_RUN_PREFIX + ref.removeprefix(BRANCHES) for ref in git(
-            "for-each-ref", "--contains", sha, "--format=%(refname)", BRANCHES).splitlines()]
-    if not branches:
-        stop(repo, issue, f"the build stopped: no {DRY_RUN_PREFIX}* branch of {repo or 'this repository'} holds "
-                          f"{base[:9]}, so a dry run does not build it. {HOW}")
-    print(f"dry run off main: base {sha} is not on main; branch `{branches[0]}` holds it")
-    return Ref("off main", sha, dt.datetime.fromisoformat(git("show", "-s", "--format=%cI", sha)))
 
 
 def pick(force: bool) -> None:
@@ -447,9 +384,9 @@ def pick(force: bool) -> None:
     repo, token = os.environ.get("GITHUB_REPOSITORY", ""), os.environ.get("GH_TOKEN", "")
     main = green_base(repo, os.environ.get("NIGHTLY_ISSUE", ""))
     dry_run = os.environ.get("DRY_RUN") == "true"
-    if repo == "horizon-rust/horizon":
+    if repo == "arismoko/horizon":
         if os.environ.get("NIGHTLY_PRS", "").strip():
-            stop(repo, os.environ.get("NIGHTLY_ISSUE", ""), "a Nightly builds main's commit, the one its SDK is built for, not PR picks")
+            stop(repo, os.environ.get("NIGHTLY_ISSUE", ""), "fork Nightlies require an SDK-paired main commit, not PR picks")
         return build_set(main, [], [], today, force, dry_run)
     if spec := os.environ.get("NIGHTLY_PRS", "").strip():  # a dry run's own set; the saved one stays
         return build_set(main, requested(spec, ns.lookup(repo)), [], today, force, dry_run)
@@ -469,47 +406,31 @@ def pick(force: bool) -> None:
     build_set(main, prs, left_out, today, force, dry_run)
 
 
-def archive_mod_index(dated: str) -> None:
-    """Keep the displaced Nightly's signed SDK index, without copying the game archives."""
-    names = (SDK_INDEX, "SHA256SUMS", "SHA256SUMS.v2.sig")
-
-    def download(tag: str, folder: Path) -> None:
-        gh("release", "download", tag, "--dir", str(folder),
-           *(arg for name in names for arg in ("--pattern", name)))
-
-    def verify(version: str, folder: Path) -> None:
-        subprocess.run(["cargo", "run", "--locked", "--quiet", "-p", "horizon-release-sign", "--", "verify",
-                        "--repository", train.REPO, "--tag", version, "--signature", "SHA256SUMS.v2.sig",
-                        "--only", SDK_INDEX, str(folder)], check=True)
-
-    with tempfile.TemporaryDirectory() as scratch:
-        folder = Path(scratch)
-        download(dated, folder)
-        sha = json.loads((folder / SDK_INDEX).read_bytes())["build"]["commit"]
-        if not re.fullmatch(r"[0-9a-f]{40}", sha):
-            raise SystemExit(f"{dated}'s SDK index does not name a full commit")
-        version = f"{dated}-{sha[:7]}"
-        verify(version, folder)
-        archive = f"mod-index-{version}"
-        paths = [str(folder / name) for name in names]
-        existing = gh("release", "view", archive, "--json", "isDraft", check=False)
-        if not existing:
-            gh("release", "create", archive, "--target", sha, "--prerelease", "--latest=false",
-               "--title", f"Mod SDK index for {version}", "--notes", "Signed metadata for native mod builds.", *paths)
-            return
-        release = json.loads(existing)
-        if release["isDraft"]:
-            # A failed upload can leave the draft that gh release create used to stage its assets.
-            gh("release", "upload", archive, "--clobber", *paths)
-            gh("release", "edit", archive, "--draft=false", "--prerelease", "--latest=false")
-            return
-        # A rerun of the same build can sign different game archives while keeping the same SDK.
-        kept = folder / "kept"
-        kept.mkdir()
-        download(archive, kept)
-        verify(version, kept)
-        if (kept / SDK_INDEX).read_bytes() != (folder / SDK_INDEX).read_bytes():
-            raise SystemExit(f"{archive} differs from {dated}; keeping the dated release")
+def pick_snapshot() -> None:
+    """A snapshot (release.yml kind snapshot, docs/release-flow.md "Snapshot"): a commit of main whose gate passed
+    (checked again here, so a hand dispatch can't skip it), with its SDK published, built alone: no picked pull
+    requests, no build branch, no nightly-state record, no daily cap. Unchanged since the same day's snapshot of the
+    same commit, it is skipped (a tag is never replaced). It is published as snapshot-<date>-<short>, its own tag and version."""
+    git("fetch", "--quiet", "origin", "+refs/heads/main:refs/remotes/origin/main")
+    repo, dry_run = os.environ.get("GITHUB_REPOSITORY", ""), os.environ.get("DRY_RUN") == "true"
+    sha = train.channel_head("snapshot", os.environ.get("NIGHTLY_BASE", "").strip())
+    sdk = repo != "arismoko/horizon" or sdk_ready(sha)
+    if not sdk:
+        if not dry_run:
+            stop(repo, "", f"the snapshot stopped: {sha} has no complete published SDK (release.yml publishes it first).")
+        print(f"::warning::{sha} has no published SDK yet: a real snapshot publishes sdk-{sha} first; this dry run "
+              "carries no sdk.json")
+    today = dt.datetime.now(dt.timezone.utc).date().isoformat()
+    tag = train.build_tag("snapshot", today, sha)
+    # A tag is never replaced: the same day's snapshot of the same commit is that build already (a dry run builds).
+    build = dry_run or not gh("release", "view", tag, "--json", "tagName", check=False)
+    with open("nightly-notes.md", "w") as f:
+        f.write(f"Snapshot {today} · {sha[:7]}: main at {sha}, built to test it after merge. Not a Nightly: no "
+                "launcher offers or updates to it; a developer installs it with "
+                f"`horizon-launcher install {tag}`. Its SDK is the release sdk-{sha}.\n\n{train.DISCLAIMER}\n")
+    output(build=str(build).lower(), sha=sha, short=sha[:7], source="main", date=today, version=f"snapshot-{today}",
+           nightly=f"{today} {sha[:7]}", source_tag="", tag=tag, sdk=str(sdk).lower())
+    print(f"{'build' if build else f'skip ({tag} is already published)'}: {tag} {sha}")
 
 
 def rotate() -> None:
@@ -518,11 +439,8 @@ def rotate() -> None:
     if not current:
         return
     m = TITLE_DATE.search(json.loads(current)["name"])
-    dated = f"nightly-{m.group(1)}" if m else f"nightly-{dt.datetime.now(dt.timezone.utc).date() - dt.timedelta(days=1)}"
-    previous = gh("release", "view", dated, "--json", "assets", check=False)
-    if previous:
-        if any(asset["name"] == SDK_INDEX for asset in json.loads(previous)["assets"]):
-            archive_mod_index(dated)
+    dated = f"nightly-{m.group(1)}" if m else f"nightly-{dt.date.today() - dt.timedelta(days=1)}"
+    if gh("release", "view", dated, "--json", "tagName", check=False):
         gh("release", "delete", dated, "--cleanup-tag", "--yes")  # a second nightly the same day replaces the first
     gh("release", "edit", "nightly", "--tag", dated)
     gh("api", "-X", "DELETE", f"repos/{os.environ['GITHUB_REPOSITORY']}/git/refs/tags/nightly", check=False)
@@ -530,13 +448,7 @@ def rotate() -> None:
 
 
 def stale(tags: list[dict], today: dt.date, days: int) -> list[str]:
-    """The dated nightly pre-releases older than `days`: never a release, never `nightly` itself.
-
-    `days` is a retention window and must be non-negative: a negative value would move the
-    cutoff past today and mark every dated nightly, including today's, for deletion.
-    """
-    if days < 0:
-        raise ValueError(f"--days must be non-negative, got {days}")
+    """The dated nightly pre-releases older than `days`: never a release, never `nightly` itself."""
     cutoff = today - dt.timedelta(days=days)
     return [r["tagName"] for r in tags if r["isPrerelease"] and (m := DATED.match(r["tagName"]))
             and dt.date.fromisoformat(m.group(1)) < cutoff]
@@ -545,6 +457,28 @@ def stale(tags: list[dict], today: dt.date, days: int) -> list[str]:
 def prune(days: int) -> None:
     tags = json.loads(gh("release", "list", "--limit", "200", "--json", "tagName,isPrerelease"))
     for tag in stale(tags, dt.datetime.now(dt.timezone.utc).date(), days):
+        gh("release", "delete", tag, "--cleanup-tag", "--yes")
+        print(f"deleted {tag}")
+
+
+SNAPSHOT = re.compile(r"^snapshot-(\d{4}-\d{2}-\d{2})-[0-9a-f]{7,40}$")
+
+
+def stale_snapshots(tags: list[dict], today: dt.date, days: int) -> list[str]:
+    """The snapshot pre-releases older than `days`, never the newest one, never anything not named
+    snapshot-<date>-<short> (an sdk-<sha> SDK above all)."""
+    snapshots = [r["tagName"] for r in tags if r["isPrerelease"] and SNAPSHOT.match(r["tagName"])]
+    if not snapshots:
+        return []
+    newest = max(snapshots, key=lambda tag: SNAPSHOT.match(tag).group(1))
+    cutoff = today - dt.timedelta(days=days)
+    return [tag for tag in snapshots
+            if tag != newest and dt.date.fromisoformat(SNAPSHOT.match(tag).group(1)) < cutoff]
+
+
+def prune_snapshots(days: int) -> None:
+    tags = json.loads(gh("release", "list", "--limit", "200", "--json", "tagName,isPrerelease"))
+    for tag in stale_snapshots(tags, dt.datetime.now(dt.timezone.utc).date(), days):
         gh("release", "delete", tag, "--cleanup-tag", "--yes")
         print(f"deleted {tag}")
 
@@ -608,46 +542,49 @@ def keep_source(sha: str, today: str) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("pick").add_argument("--force", action="store_true")
+    picker = sub.add_parser("pick")
+    picker.add_argument("--force", action="store_true")
+    picker.add_argument("--kind", choices=["nightly", "snapshot"], default="nightly")
     sub.add_parser("rotate")
     sub.add_parser("require-sdk").add_argument("sha")
     sub.add_parser("sdk-archives")
     sub.add_parser("sdk-assets")
-    sub.add_parser("base").add_argument("sha")
     index = sub.add_parser("sdk-index")
     index.add_argument("sha")
     index.add_argument("out", type=Path)
     previous = sub.add_parser("sdk-previous")
     previous.add_argument("sha")
-    previous.add_argument("surface", type=Path)
-    previous.add_argument("calls", type=Path)
+    previous.add_argument("out", type=Path)
     sub.add_parser("prune").add_argument("--days", type=int, default=7)
+    sub.add_parser("prune-snapshots").add_argument("--days", type=int, default=7)
     sub.add_parser("prune-builds").add_argument("--days", type=int, default=7)
     keep = sub.add_parser("keep-source")
     keep.add_argument("sha")
     keep.add_argument("date")
     args = ap.parse_args()
     if args.cmd == "pick":
-        pick(args.force)
+        if args.kind == "snapshot":
+            pick_snapshot()
+        else:
+            pick(args.force)
     elif args.cmd == "require-sdk":
         require_sdk(args.sha)
     elif args.cmd == "sdk-archives":
         print("\n".join(SDK_ARCHIVES))
     elif args.cmd == "sdk-assets":
         print("\n".join(SDK_ASSETS))
-    elif args.cmd == "base":
-        print(green_base(os.environ.get("GITHUB_REPOSITORY", ""), "", args.sha.strip()).sha)
     elif args.cmd == "sdk-index":
         args.out.write_bytes(published_index(args.sha))
     elif args.cmd == "sdk-previous":
         if build := previous_sdk(args.sha):
-            args.surface.write_bytes(released(build, "surface.json"))
-            args.calls.write_bytes(previous_calls(build))
+            args.out.write_bytes(released(build, "surface.json"))
             print(build)
     elif args.cmd == "rotate":
         rotate()
     elif args.cmd == "prune-builds":
         prune_builds(args.days)
+    elif args.cmd == "prune-snapshots":
+        prune_snapshots(args.days)
     elif args.cmd == "keep-source":
         keep_source(args.sha, args.date)
     else:

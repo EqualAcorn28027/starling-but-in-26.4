@@ -4,7 +4,7 @@
 //! reads, and resolve each through `Host::player`, so a guest's turn names its
 //! player once and a player whose handle cannot resolve is left out.
 use super::Game;
-use mod_api::{ChunkRef, EntityRef, LevelRef, PlayerRef};
+use mod_api::{ChunkRef, LevelRef, PlayerRef};
 
 impl Game<'_> {
     /// `ServerLevel.players`: the online players of an open server level, each once.
@@ -32,26 +32,6 @@ impl Game<'_> {
                 .collect(),
         )
     }
-
-    /// `TrackedEntity.seenBy`: the online players currently tracking `entity` (in its level
-    /// or via a viewed level), excluding the entity itself.
-    pub(super) fn entity_trackers(&self, entity: EntityRef) -> Option<Vec<PlayerRef>> {
-        if self.remote.is_some() || !self.entity_is_valid(entity) {
-            return None;
-        }
-        let level = entity.level(self)?;
-        self.native_level_world(level)?;
-        let dimension = level.dimension_id();
-        let id = entity.id() as i32;
-        Some(
-            self.lan
-                .iter()
-                .flat_map(|h| h.hub.guests.iter())
-                .filter(|g| g.tracks_entity(dimension, id))
-                .filter_map(|g| self.player(g.uuid))
-                .collect(),
-        )
-    }
 }
 
 #[cfg(test)]
@@ -75,7 +55,7 @@ mod tests {
     /// The host and two guests, each named once with their own entity, in and
     /// out of guest turns; a guest in another level is that level's.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn level_players_name_host_and_guests_once_during_turns() {
         with_guests(|game| {
             park_the_nether(game);
@@ -110,7 +90,7 @@ mod tests {
             let host = game.lan.as_mut().unwrap();
             let moved = host.hub.guests.connection_index(13).unwrap();
             host.hub.guests.update(moved, |guest| {
-                guest.dimension = "minecraft:the_nether".into();
+                guest.dimension = "minecraft:the_nether".to_owned();
             });
             assert_eq!(uuids(level.online_players(game)), Some(vec![99, 12]));
             assert_eq!(uuids(nether.online_players(game)), Some(vec![13]));
@@ -121,7 +101,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn level_players_leave_out_fake_players() {
         with_guests(|game| {
             let _serving = super::super::integrated::tests::install_serving(game, false);
@@ -150,7 +130,7 @@ mod tests {
     /// A guest watches a chunk once it is sent inside its view, and stops when
     /// it moves away or the chunk falls past its view distance.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn chunk_watchers_follow_sent_chunks_inside_the_view() {
         with_guests(|game| {
             park_the_nether(game);
@@ -202,7 +182,7 @@ mod tests {
             let host = game.lan.as_mut().unwrap();
             let near = host.hub.guests.connection_index(12).unwrap();
             host.hub.guests.update(near, |g| {
-                g.dimension = "minecraft:the_nether".into();
+                g.dimension = "minecraft:the_nether".to_owned();
             });
             assert_eq!(
                 uuids(chunk.watchers(game)),
@@ -224,22 +204,6 @@ mod tests {
                 uuids(ChunkRef::new(level, [i32::MIN, i32::MAX]).watchers(game)),
                 Some(vec![])
             );
-        });
-    }
-
-    /// `EntityRef::trackers` lists the online players tracking an entity (in its level),
-    /// excluding the entity itself, and returns `None` for a stale or invalid handle.
-    #[test]
-    #[ignore = "daily"]
-    fn entity_trackers_lists_tracking_guests_and_handles_stale() {
-        with_guests(|game| {
-            let _serving = super::super::integrated::tests::install_serving(game, false);
-            let level = game.level(game.dim.id()).unwrap();
-            let target = game.player(12).unwrap().entity();
-            assert_eq!(uuids(target.trackers(game)), Some(vec![]));
-            let stale =
-                super::EntityRef::new(WorldEpoch::new(level.epoch().get() + 1), target.id());
-            assert_eq!(stale.trackers(game), None);
         });
     }
 }

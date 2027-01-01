@@ -60,12 +60,9 @@ pub fn main() -> horizon_client::Result<()> {
         let mut item = ItemEntity {
             attachment_lifetime: Default::default(),
             fall_distance: 0.0,
-            random: horizon_core::random::EntityRandom::own(
-                horizon_core::random::LegacyRandom::new(0),
-            ),
+            random: horizon_core::random::LegacyRandom::new(0),
             rotation: [0.0; 2],
             join: Default::default(),
-            section_order: 0,
             health: 5,
             fire_ticks: 0,
             id: 1,
@@ -76,7 +73,6 @@ pub fn main() -> horizon_client::Result<()> {
             previous: position,
             velocity: Vec3::ZERO,
             on_ground: false,
-            support: Default::default(),
             age: 0,
             pickup_delay: 0,
             bob_offset: 0.0,
@@ -87,17 +83,11 @@ pub fn main() -> horizon_client::Result<()> {
             no_gravity: true,
             vertical_collision: false,
             horizontal_collision: false,
-            size_answer: None,
         };
         output.push_str(f[0]);
         for _ in 0..2 {
-            // As the game ticks an item: `Entity.baseTick`'s burning, then the block effects.
             if item.health > 0 {
-                let in_lava = item.in_lava(&world, &facts);
-                item.burning_tick(in_lava, &can_hurt);
-            }
-            if item.health > 0 {
-                item.environment_tick(&world, &facts, &can_hurt, false);
+                item.environment_tick(&world, &facts, assets.registry, &can_hurt);
             }
             output.push_str(&format!(
                 "\t{},{},{}",

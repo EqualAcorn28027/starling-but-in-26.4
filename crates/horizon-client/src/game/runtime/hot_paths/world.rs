@@ -31,7 +31,6 @@ impl Game<'_> {
         self.tick_chunks.clear();
         self.sync_tick_chunks();
         self.mobs.clear();
-        self.last_hurt_by_player.clear();
         self.dropped.clear();
         self.orbs.clear();
         self.hoppers.clear();

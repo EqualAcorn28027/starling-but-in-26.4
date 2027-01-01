@@ -6,6 +6,9 @@ use mod_api::{
 use std::process::Command;
 use std::sync::Mutex;
 use std::time::Duration;
+#[path = "support/no_hooks.rs"]
+mod no_hooks;
+
 struct Log(Mutex<Vec<String>>);
 static LOG: Log = Log(Mutex::new(Vec::new()));
 impl log::Log for Log {
@@ -55,15 +58,11 @@ fn module(reply: &Writer, depth: i32) -> horizon_mod_wasm::WasmMod {
         (func $recurse (param i32) (result i32)
             local.get 0 i32.eqz if (result i32) i32.const 0 else
             local.get 0 i32.const 1 i32.sub call $recurse i32.const 1 i32.add end)
-        (func (export "horizon_hook") (param i32) (result i64) {hook}))"#,
+        (func (export "horizon_hook") (param i32) (result i64)
+            i32.const {depth} call $recurse i32.const 60000 i32.ne if unreachable end
+            {stores} i64.const {}))"#,
         *mod_api::wire::LAYOUT,
-        hook = horizon_mod_wasm::fixture::answering::<&str>(
-            &[],
-            &format!(
-                "i32.const {depth} call $recurse i32.const 60000 i32.ne if unreachable end {stores} i64.const {}",
-                (2048u64 << 32) | reply.bytes().len() as u64
-            )
-        )
+        (2048u64 << 32) | reply.bytes().len() as u64
     ))
     .unwrap();
     horizon_mod_wasm::fixture::module(&bytes).unwrap()
@@ -196,11 +195,9 @@ fn limited(soft: libc::rlim_t, hard: libc::rlim_t) -> Command {
     command
 }
 fn main() {
-    // This is the same function re-exported as horizon_platform::run_main, around
-    // horizon-server/src/main.rs. No test worker or hand-off.
-    horizon_guest_stack::run_main(probe);
-}
-fn probe() {
+    // This is the same function re-exported as horizon_platform::prepare_main_stack,
+    // the first call in horizon-server/src/main.rs. No test worker or hand-off.
+    horizon_guest_stack::prepare_main();
     if std::env::args().any(|arg| arg == "--child") {
         proof();
         return;

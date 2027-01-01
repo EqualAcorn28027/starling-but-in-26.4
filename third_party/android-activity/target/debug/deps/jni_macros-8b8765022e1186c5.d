@@ -1,0 +1,12 @@
+/root/.codebuddy/artifact/starling-src/third_party/android-activity/target/debug/deps/jni_macros-8b8765022e1186c5.d: /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/jni-macros-0.22.5/src/lib.rs /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/jni-macros-0.22.5/src/bind_java_type.rs /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/jni-macros-0.22.5/src/mangle.rs /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/jni-macros-0.22.5/src/native_method.rs /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/jni-macros-0.22.5/src/signature.rs /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/jni-macros-0.22.5/src/str.rs /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/jni-macros-0.22.5/src/types.rs /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/jni-macros-0.22.5/src/utils.rs
+
+/root/.codebuddy/artifact/starling-src/third_party/android-activity/target/debug/deps/libjni_macros-8b8765022e1186c5.so: /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/jni-macros-0.22.5/src/lib.rs /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/jni-macros-0.22.5/src/bind_java_type.rs /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/jni-macros-0.22.5/src/mangle.rs /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/jni-macros-0.22.5/src/native_method.rs /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/jni-macros-0.22.5/src/signature.rs /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/jni-macros-0.22.5/src/str.rs /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/jni-macros-0.22.5/src/types.rs /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/jni-macros-0.22.5/src/utils.rs
+
+/root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/jni-macros-0.22.5/src/lib.rs:
+/root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/jni-macros-0.22.5/src/bind_java_type.rs:
+/root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/jni-macros-0.22.5/src/mangle.rs:
+/root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/jni-macros-0.22.5/src/native_method.rs:
+/root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/jni-macros-0.22.5/src/signature.rs:
+/root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/jni-macros-0.22.5/src/str.rs:
+/root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/jni-macros-0.22.5/src/types.rs:
+/root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/jni-macros-0.22.5/src/utils.rs:

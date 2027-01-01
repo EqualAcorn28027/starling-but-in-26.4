@@ -7,16 +7,41 @@ use horizon_client::chunk::Chunk;
 use horizon_core::position::ChunkPos;
 use std::sync::Arc;
 
-fn game<'a>(resources: &'a mut Option<std::sync::Arc<crate::game::Resources>>) -> Game<'a> {
+fn game() -> Game<'static> {
     let root = std::path::PathBuf::from(
         std::env::var_os("HORIZON_TEST_RESOURCES")
             .expect("set HORIZON_TEST_RESOURCES to prepared resources"),
     );
-    let mut game = crate::game::game_tests::tests::loaded_game(
-        resources,
-        root.clone(),
-        crate::game::execution_role::ExecutionRole::IntegratedServer,
-    );
+    let settings = Settings::default();
+    let loaded = load_resources(
+        horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
+        Vec::new(),
+        None,
+        &root,
+        &settings,
+        std::time::Instant::now(),
+        false,
+        execution_role::ExecutionRole::IntegratedServer,
+        &Progress::new(),
+        &mut |_, _| unreachable!(),
+    )
+    .unwrap();
+    let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
+    options.resources = root.clone();
+    options.execution_role = execution_role::ExecutionRole::IntegratedServer;
+    let res: &'static _ = Box::leak(Box::new(loaded.resources));
+    let mut game = Game::new(
+        res,
+        loaded.pack,
+        loaded.gui.unwrap(),
+        options,
+        settings,
+        Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
+            root.clone(),
+        )),
+        None,
+    )
+    .unwrap();
     game.build_registries();
     game.set_allow_commands(true);
     game.world
@@ -32,10 +57,9 @@ fn game<'a>(resources: &'a mut Option<std::sync::Arc<crate::game::Resources>>) -
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_summoned_mobs_name_shows_the_entity_on_hover() {
-    let mut resources = None;
-    let mut game = game(&mut resources);
+    let mut game = game();
     assert!(game.run_command("summon minecraft:pig 4.5 64 4.5 {NoAI:1b}"));
     let id = game.mobs.last().unwrap().id;
     let uuid = horizon_client::save::uuid_text(game.persist.uuid_of(id).expect("a UUID"));

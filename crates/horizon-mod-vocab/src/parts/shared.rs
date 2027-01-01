@@ -28,17 +28,17 @@ impl<P: ?Sized> Attached<P> {
             part,
         }
     }
-    // hidden: the game's goal registration reads these (arismoko/horizon#1077)
+    // hidden: the game's goal registration reads these (#1077)
     #[doc(hidden)]
     pub fn mod_id(&self) -> &'static str {
         self.mod_id
     }
-    // hidden: the game's goal registration reads these (arismoko/horizon#1077)
+    // hidden: the game's goal registration reads these (#1077)
     #[doc(hidden)]
     pub fn type_name(&self) -> &'static str {
         self.type_name
     }
-    // hidden: the game's goal registration reads these (arismoko/horizon#1077)
+    // hidden: the game's goal registration reads these (#1077)
     #[doc(hidden)]
     pub fn part(&self) -> &Arc<P> {
         &self.part
@@ -59,15 +59,6 @@ pub struct Parts {
     pub(crate) key_mappings: Vec<(&'static str, crate::KeyRegistration)>,
     /// Settings by owner, in registration order (`Registrar::register_setting`).
     pub(crate) settings: Vec<(&'static str, crate::SettingSpec)>,
-    /// Categories by owner and setting key (`Registrar::categorize_setting`), one entry per
-    /// setting: a later call replaces the earlier category.
-    pub(crate) setting_categories: Vec<(&'static str, String, String)>,
-    /// Visibility rules by owner and setting key (`Registrar::show_setting_when_choice`):
-    /// `(owner, key, when_key, when_value)`, one entry per setting, a later call replacing the
-    /// earlier rule.
-    pub(crate) setting_visibility: Vec<(&'static str, String, String, crate::SettingValue)>,
-    /// Touch buttons by owner, in registration order (`Registrar::register_touch_button`).
-    pub(crate) touch_buttons: Vec<(&'static str, crate::TouchButtonSpec)>,
     /// Block parts, and block entity parts as the block parts they also are.
     pub(crate) blocks: HashMap<Box<str>, Vec<Attached<dyn BlockPart>>>,
     /// Block entity parts by block, for the hooks asked by block (`block_entity`, `screen`).
@@ -96,9 +87,6 @@ pub struct Parts {
     pub(crate) default_block_containers: HashMap<Box<str>, Vec<(usize, crate::ModContainer)>>,
     pub(crate) default_block_fluids: HashMap<Box<str>, Vec<(usize, crate::ModFluidTanks)>>,
     pub(crate) default_block_energy: HashMap<Box<str>, Vec<(usize, crate::ModEnergyBuffer)>>,
-    /// Mod blocks whose container stacks don't scatter when their block entity goes, by block,
-    /// with the mods that said so ([`DefaultCapabilitiesRegistrar::block_container_keeps_contents`]).
-    pub(crate) kept_block_containers: HashMap<Box<str>, Vec<(usize, ())>>,
     pub(crate) default_item_containers:
         HashMap<Box<str>, Vec<(usize, Arc<dyn crate::ItemContainerProvider>)>>,
     /// Item capability providers by capability name, then by item, in registration order.
@@ -106,14 +94,6 @@ pub struct Parts {
     /// Entity capability providers by capability name, then by entity type, in registration
     /// order.
     pub(crate) entity_capabilities: Capabilities<EntityProviderOf>,
-    /// Entity capability providers covering all living entity types (`LIVING_ENTITY_FAMILY`),
-    /// by capability name, in registration order.
-    pub(crate) entity_living_capabilities:
-        HashMap<&'static str, Vec<CapabilityPart<EntityProviderOf>>>,
-    /// Entity capability providers covering all entity types (`ALL_ENTITY_FAMILY`),
-    /// by capability name, in registration order.
-    pub(crate) entity_all_capabilities:
-        HashMap<&'static str, Vec<CapabilityPart<EntityProviderOf>>>,
     /// The mods' own item places (`ItemPlace::Mod`), by provider name.
     pub(crate) place_providers: HashMap<&'static str, PlaceProviderPart>,
     /// The tooltip appenders, in registration order.
@@ -125,7 +105,8 @@ pub struct Parts {
     /// Separately declared mod recipe types.
     pub(crate) recipe_types: HashMap<Box<str>, usize>,
     /// Serializer IDs, their produced recipe types and retained owners.
-    pub(crate) recipe_serializers: HashMap<Box<str>, (usize, String, crate::RecipeOwner)>,
+    pub(crate) recipe_serializers:
+        HashMap<Box<str>, (usize, String, Arc<dyn crate::CraftingRecipeHandler>)>,
     /// Entity selector tokens the mods registered, by name, in registration order.
     pub(crate) entity_selectors: Vec<EntitySelectorInfo>,
     /// Frozen raw payload declarations and their sole receiving owners.
@@ -602,9 +583,7 @@ pub(crate) fn next_provider<P: Clone>(
 ) -> Option<(P, &'static str, bool)> {
     while let Some(part) = parts.get(*index as usize) {
         *index += 1;
-        if crate::mod_index_on(part.mod_index)
-            && !part.disabled.load(std::sync::atomic::Ordering::Acquire)
-        {
+        if crate::mod_index_on(part.mod_index) {
             return Some((part.provider.clone(), part.mod_id, part.before_game));
         }
     }

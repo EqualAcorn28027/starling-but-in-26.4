@@ -3,7 +3,6 @@ use super::*;
 impl Game<'_> {
     /// Draws the open station or brewing stand screen; false when none is open.
     pub(in crate::game) fn draw_station(&mut self, batch: &mut HudBatch) -> bool {
-        let cursor = self.cursor.pixel();
         if self
             .station
             .as_ref()
@@ -24,9 +23,7 @@ impl Game<'_> {
             return false;
         }
         // `SmithingScreen.containerTick`: the icons of the empty slots follow the template.
-        // `CyclingSlotBackground.extractRenderState`'s `a` is the screen's
-        // `getGameTimeDeltaTicks`, not the camera residual.
-        let (now, delta_ticks) = (self.visual_ticks(), self.clock.game_time_delta_ticks());
+        let (now, partial) = (self.visual_ticks(), self.clock.camera_fraction() as f32);
         if let Some(s) = self.station.as_mut().filter(|s| s.kind == Kind::Smithing) {
             let template = s.inputs[0].as_ref().map(|t| t.item.clone());
             let (base, base_len, additions, additions_len) =
@@ -41,7 +38,7 @@ impl Game<'_> {
             }
         }
         let (ox, oy) = self.inventory_origin(batch);
-        let local = (cursor.0 - ox, cursor.1 - oy);
+        let local = (self.cursor.0 - ox, self.cursor.1 - oy);
         let mut tooltip: Option<Vec<(horizon_client::text::Text, u32)>> = None;
         let mut anvil_name = false;
         // Keep item tooltips as stacks until drawing: text alone loses the
@@ -58,13 +55,13 @@ impl Game<'_> {
             let (fuel, total_fuel, brew, total_brew) =
                 (b.fuel, b.total_fuel, b.brew_time, b.total_brew_time);
             let atlas = &self.gui.atlas;
-            // `BrewingStandScreen.extractBackground`: the panel is not a GUI atlas sprite.
-            batch.texture_blit_baked(
+            Self::part(
+                batch,
                 atlas,
                 "gui/container/brewing_stand",
-                [ox, oy, 176.0, 166.0],
-                [0.0; 2],
-                [256.0; 2],
+                (0.0, 0.0),
+                (176.0, 166.0),
+                (ox, oy),
             );
             self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Background);
             let fuel_len = if total_fuel > 0 {
@@ -132,9 +129,8 @@ impl Game<'_> {
                 (302, "potion"),
                 (304, "brewing_fuel"),
             ] {
-                if self.slot_mut(i).is_none()
-                    && let Some((sx, sy)) = self.slot_position_any(i)
-                {
+                if self.slot_mut(i).is_none() {
+                    let (sx, sy) = self.station_slot_position(i).unwrap_or_default();
                     batch.sprite(
                         &self.gui.atlas,
                         &format!("gui/sprites/container/slot/{icon}"),
@@ -151,12 +147,13 @@ impl Game<'_> {
             crate::game::screen_info::name_container(|| title.plain());
             {
                 let atlas = &self.gui.atlas;
-                batch.texture_blit_baked(
+                Self::part(
+                    batch,
                     atlas,
                     kind.texture(),
-                    [ox, oy, 176.0, 166.0],
-                    [0.0; 2],
-                    [256.0; 2],
+                    (0.0, 0.0),
+                    (176.0, 166.0),
+                    (ox, oy),
                 );
                 self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Background);
                 let (tx, ty) = kind.title_pos();
@@ -184,14 +181,12 @@ impl Game<'_> {
                         open,
                         flip,
                     );
-                    if s.inputs[1].is_none()
-                        && let Some((sx, sy)) = self.slot_position_any(INPUT + 1)
-                    {
+                    if s.inputs[1].is_none() {
                         batch.sprite(
                             atlas,
                             "gui/sprites/container/slot/lapis_lazuli",
-                            ox + sx,
-                            oy + sy,
+                            ox + 35.0,
+                            oy + 47.0,
                         );
                     }
                     let mut names = LegacyRandom::new(i64::from(self.level.xp_seed));
@@ -454,10 +449,8 @@ impl Game<'_> {
                         if s.inputs[i].is_some() {
                             continue;
                         }
-                        let Some((sx, sy)) = self.slot_position_any(INPUT + i) else {
-                            continue;
-                        };
-                        for (icon, alpha) in cycling.shown(delta_ticks) {
+                        let (sx, sy) = kind.input_pos(i);
+                        for (icon, alpha) in cycling.shown(partial) {
                             batch.sprite_scaled(
                                 atlas,
                                 &format!("gui/sprites/container/slot/{icon}"),
@@ -470,7 +463,7 @@ impl Game<'_> {
                             );
                         }
                     }
-                    if s.smithing_error {
+                    if s.inputs.iter().all(Option::is_some) && s.result.is_none() {
                         batch.sprite(
                             atlas,
                             "gui/sprites/container/smithing/error",
@@ -489,8 +482,8 @@ impl Game<'_> {
                     // what the template wants there.
                     let hovered = (0..3).find(|&i| {
                         // AbstractContainerScreen.isHovering: a pixel round the slot.
-                        self.slot_position_any(INPUT + i)
-                            .is_some_and(|(sx, sy)| inside(local, sx - 1.0, sy - 1.0, 18.0, 18.0))
+                        let (sx, sy) = kind.input_pos(i);
+                        inside(local, sx - 1.0, sy - 1.0, 18.0, 18.0)
                     });
                     match (hovered, &s.inputs[0]) {
                         (Some(0), None) => {
@@ -552,15 +545,16 @@ impl Game<'_> {
                         // graphics.item: the icon only, without the count.
                         let shown: Vec<(usize, ItemStack)> = (start
                             ..(start + 12).min(s.stone.recipes.len()))
-                            .filter_map(|i| {
-                                let recipe = s.stone.recipes.get(i)?;
-                                Some((
+                            .map(|i| {
+                                (
                                     i,
                                     ItemStack {
                                         count: 1,
-                                        ..recipe.result.clone()
+                                        ..self.stations().recipes.stonecutting[s.stone.recipes[i]]
+                                            .result
+                                            .clone()
                                     },
-                                ))
+                                )
                             })
                             .collect();
                         for (index, result) in shown {
@@ -608,7 +602,7 @@ impl Game<'_> {
             self.draw_slot_item(batch, drag.as_ref(), i, &stack, ox + sx, oy + sy);
         }
         self.draw_hovered_slot_highlight(batch, true, ox, oy);
-        if let Some(slot) = self.slot_at(batch, cursor.0, cursor.1)
+        if let Some(slot) = self.slot_at(batch, self.cursor.0, self.cursor.1)
             && tooltip.is_none()
             && tooltip_stack.is_none()
             && let Some(stack) = self.slot_mut(slot).clone()
@@ -621,12 +615,12 @@ impl Game<'_> {
         if self.carried.is_some() {
             self.draw_carried(batch);
             if let Some(stack) = tooltip_stack.filter(|s| self.tooltip_with_carried(s)) {
-                self.draw_stack_tooltip(batch, &stack, cursor.0, cursor.1);
+                self.draw_stack_tooltip(batch, &stack, self.cursor.0, self.cursor.1);
             }
         } else if let Some(stack) = tooltip_stack {
-            self.draw_stack_tooltip(batch, &stack, cursor.0, cursor.1);
+            self.draw_stack_tooltip(batch, &stack, self.cursor.0, self.cursor.1);
         } else if let Some(lines) = tooltip {
-            self.draw_tooltip_lines(batch, &lines, cursor.0, cursor.1);
+            self.draw_tooltip_lines(batch, &lines, self.cursor.0, self.cursor.1);
         }
         if let Some(tooltip) = browser_tip {
             self.draw_mod_browser_tooltip(batch, tooltip);

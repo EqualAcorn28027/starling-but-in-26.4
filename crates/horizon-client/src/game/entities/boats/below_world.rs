@@ -21,7 +21,13 @@ impl Game<'_> {
         if !below_world(self.boats[i].position.y, self.world.shape.min_y) {
             return false;
         }
-        self.kill_vehicle_object(super::super::commands::Target::Boat(self.boats[i].id));
+        self.eject_boat_mobs(i, true);
+        let id = self.boats[i].id;
+        self.release_vehicle_container(id);
+        self.unpack_loot(super::super::container_loot::LootTarget::Boat(id), None);
+        let b = self.boats.remove(i);
+        self.drop_vehicle_contents(b.position.components(), &b.items);
+        self.boat_removed(&b);
         true
     }
 
@@ -39,7 +45,11 @@ impl Game<'_> {
         if !below_world(self.carts[i].position.y, self.world.shape.min_y) {
             return Some(i);
         }
-        self.kill_vehicle_object(super::super::commands::Target::Cart(id));
+        self.eject_cart_mobs(i);
+        self.release_vehicle_container(id);
+        self.unpack_loot(super::super::container_loot::LootTarget::Cart(id), None);
+        let c = self.carts.remove(i);
+        self.drop_vehicle_contents(c.position.components(), &c.items);
         self.native_tick_post_one(round, id, kind);
         None
     }
@@ -64,7 +74,7 @@ mod tests {
     /// its chunk storage extends lower, and spills the container's contents.
     /// Vehicles on the line or above it survive this tick.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn a_tick_discards_the_vehicles_under_the_world() {
         use horizon_client::chunk::Chunk;
         use horizon_core::position::ChunkPos;
@@ -109,7 +119,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn saved_deep_end_boat_loads_then_is_discarded_and_extreme_scans_terminate() {
         use super::super::Boat;
         use horizon_client::{chunk::Chunk, motion::PlayerMotion};

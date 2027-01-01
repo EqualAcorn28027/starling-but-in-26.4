@@ -1,4 +1,4 @@
-//! A state's `PathType` follows the `isPathfindable(LAND)` answer a mod part gave (arismoko/horizon#3179). The
+//! A state's `PathType` follows the `isPathfindable(LAND)` answer a mod part gave (#3179). The
 //! expected types are vanilla 26.3's `WalkNodeEvaluator.getPathTypeFromState`: air and the
 //! block-specific types come first, then `Blocked` when the state is not land-pathfindable, else
 //! `Water` for a water state, else `Open`.
@@ -48,21 +48,13 @@ fn a_states_path_type_follows_the_land_answer_its_parts_gave() {
     );
     // Glass becomes land; grass, seagrass, the fence, the leaves and air stop being land.
     let glass = state("minecraft:glass");
-    let land: Box<[u8]> = (0..data.states.len())
-        .map(|i| {
-            let id = BlockStateId(i as u32);
-            PathComputationType::ALL
-                .into_iter()
-                .filter(|&kind| {
-                    if kind == PathComputationType::Land {
-                        id == glass
-                    } else {
-                        data.block_pathfindable(id, kind)
-                    }
-                })
-                .fold(0, |bits, kind| bits | PartAnswers::pathfindable_bit(kind))
-        })
-        .collect();
+    let land = |id: BlockStateId, kind: PathComputationType, own: bool| {
+        if kind == PathComputationType::Land {
+            id == glass
+        } else {
+            own
+        }
+    };
     data.resolve_parts(
         &facts,
         &PartAnswers {

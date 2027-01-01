@@ -11,24 +11,46 @@ pub const HELP: &[&str] = &[
     "fill X1 Y1 Z1 X2 Y2 Z2 STATE   fill a box with a block state without updates",
     "particle NAME X Y Z [DX DY DZ] [COUNT]  spawn particles (vanilla /particle spread)",
     "signedit X Y Z [front|back]    open the sign editor for the sign at X Y Z",
-    "section-draws [flat|indirect]  how terrain sections are drawn (A/B checks); replies the mode",
+    "section-draws [flat|indirect|direct]  how terrain sections are drawn: flat, indirect multi-draws or a call per section (A/B checks); replies the mode",
+    "sky-order [early|late]         the vanilla sky before or after solid terrain, on Android's Vulkan (A/B checks); replies the mode",
     "section-layout compact|wide    solid quads' layout in the arena, all meshed again (A/B checks); replies compact",
     "section-cull [on|off]          occlusion culling of solid sections (A/B checks); replies the mode",
+    "static-cutout [on|off]         cutouts without their fade while nothing fades, on Adreno's Vulkan (A/B checks); replies the mode",
     "section-sides [on|off]         leave out solid quads facing away from the eye (A/B checks); replies the mode",
     "gpu-culling [on|off|auto]     GPU Culling as its setting sets it, not saved (A/B checks); replies the mode",
     "render-capture on|off|DIR      keep copies of the meshes drawn (on), or write the next frame's scene to DIR for scene_replay",
+    "settled-terrain [on|off]       less work for whole sections without RGSS, on Adreno's Vulkan (A/B checks); replies the mode",
 ];
 
 impl Game<'_> {
+    pub(super) fn settled_terrain_command(&mut self, words: &[&str]) -> Result<Option<Value>> {
+        let r = self.renderer.as_mut().ok_or("no renderer")?;
+        match words.get(1).copied() {
+            None => {}
+            Some("on") => r.set_settled_terrain(true)?,
+            Some("off") => r.set_settled_terrain(false)?,
+            Some(other) => return Err(format!("unknown settled terrain mode {other}").into()),
+        }
+        Ok(Some(
+            json!({ "ok": true, "settled_terrain": r.settled_terrain_on(),
+                "single_pass_active": r.settled_single_active }),
+        ))
+    }
     /// Parse `name[k=v,...]` into a registry state (defaults for missing properties).
     fn parse_state(&self, text: &str) -> Result<BlockStateId> {
         parse_state(self.pack.assets.registry, text)
     }
-    pub(super) fn render_command(
-        &mut self,
-        words: &[&str],
-        reply: &std::sync::mpsc::Sender<String>,
-    ) -> Result<Option<Value>> {
+    pub(super) fn sky_order_command(&mut self, words: &[&str]) -> Result<Option<Value>> {
+        let r = self.renderer.as_mut().ok_or("no renderer")?;
+        match words.get(1).copied() {
+            None => {}
+            Some("early") => r.set_late_sky(false)?,
+            Some("late") => r.set_late_sky(true)?,
+            Some(other) => return Err(format!("unknown sky order {other}").into()),
+        }
+        Ok(Some(json!({ "ok": true, "late": r.late_sky_on() })))
+    }
+    pub(super) fn render_command(&mut self, words: &[&str]) -> Result<Option<Value>> {
         let int = |i: usize| -> Result<i32> {
             Ok(words
                 .get(i)
@@ -107,45 +129,23 @@ impl Game<'_> {
                     .filter(|e| matches!(e, horizon_client::containers::BlockEntity::Sign(_)))
                     .ok_or("no sign there")?;
                 self.world.block_entities.get_or_insert_with(key, || entity);
-                let front = words.get(4) != Some(&"back");
-                if self.remote.is_some() {
-                    // A held applicator would be applied instead of opening
-                    // the editor (it waxes/dyes the sign and consumes the
-                    // item), so refuse rather than send that click.
-                    if self.held().is_some_and(|stack| {
-                        matches!(
-                            &*stack.item,
-                            "minecraft:honeycomb" | "minecraft:glow_ink_sac" | "minecraft:ink_sac"
-                        ) || self.items().get(&stack.item).is_some_and(|i| i.dye.is_some())
-                    }) {
-                        return Err(
-                            "the main hand holds a sign applicator (dye, ink sac or honeycomb); \
-                             signedit would apply it instead of opening the editor"
-                                .into(),
-                        );
-                    }
-                    // Ask the server to open the editor, as a click would:
-                    // it reserves the sign for this player and answers with
-                    // OpenSignEditor, which the update on close is checked
-                    // against. (The side is the one the player faces.) The
-                    // reply waits for that answer (or a timeout), so a
-                    // following `type` finds the editor open.
-                    self.remote_click_block([key.0, key.1, key.2]);
-                    self.pending_sign_edit = Some((
-                        [key.0, key.1, key.2],
-                        reply.clone(),
-                        std::time::Instant::now(),
-                    ));
-                    return Ok(None);
-                } else {
-                    // The window's own world: reserve the editor here, as
-                    // `SignBlock.openTextEdit` does, so the close saves.
-                    self.open_text_edit(key, front);
-                }
+                self.open_sign_editor(key, words.get(4) != Some(&"back"));
                 Ok(Some(json!({ "ok": true })))
             }
             other => Err(format!("unknown render command {other}").into()),
         }
+    }
+    pub(super) fn static_cutout_command(&mut self, words: &[&str]) -> Result<Option<Value>> {
+        let r = self.renderer.as_mut().ok_or("no renderer")?;
+        match words.get(1).copied() {
+            None => {}
+            Some("on") => r.set_static_cutout(true)?,
+            Some("off") => r.set_static_cutout(false)?,
+            Some(other) => return Err(format!("unknown static cutout mode {other}").into()),
+        }
+        Ok(Some(
+            json!({ "ok": true, "static_cutout": r.static_cutout_on() }),
+        ))
     }
 }
 

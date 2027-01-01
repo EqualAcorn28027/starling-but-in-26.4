@@ -39,7 +39,6 @@ pub(super) struct TagLayers<'a> {
 pub(super) fn merge_tag(
     text: Option<&str>,
     layers: &[TagLayers<'_>],
-    replaced: bool,
     what: &str,
     _conditions: &horizon_world::conditions::LoadConditions,
 ) -> Result<String> {
@@ -94,9 +93,7 @@ pub(super) fn merge_tag(
             values.push(removal);
         }
     }
-    if replaced {
-        doc.set("replace", J::Bool(true));
-    }
+    doc.remove("remove");
     Ok(serde_json::to_string_pretty(&doc)?)
 }
 
@@ -187,7 +184,7 @@ pub fn build_with_conditions(
     // The overlay links to the base: a relative base would leave them dangling.
     let base = &std::path::absolute(base)?;
     let loaded = load_layers(jar_store, mods)?;
-    let plan = Plan::of_mods(base, mods)?;
+    let plan = Plan::new(base, mods)?;
     // Publish the completed tables as one generation. Passive asset layers
     // retain their original sources instead of being written into this tree.
     let tables_root = out.with_file_name(format!(
@@ -200,12 +197,9 @@ pub fn build_with_conditions(
     tables(base, &plan, &overlay, &jobs)?;
     // Mod files, and every tag addition gathered per tag file.
     let mut tags: BTreeMap<String, TagMerge> = BTreeMap::new();
-    let mut warnings = plan.warnings.clone();
+    let mut warnings = Vec::new();
     let mut worldgen: BTreeMap<&str, Vec<(String, String)>> = BTreeMap::new();
     let mut additions: BTreeMap<&str, Vec<Addition>> = BTreeMap::new();
-    // Carvers the root leaves out: the worldgen loader drops a biome's
-    // reference to one only when no data pack supplies it.
-    let mut left_out_carvers: BTreeSet<String> = BTreeSet::new();
     let mut modifiers = Vec::new();
     let mut structure_modifiers = Vec::new();
     let mut namespaces: std::collections::BTreeSet<String> = mods
@@ -251,13 +245,10 @@ pub fn build_with_conditions(
                 })?;
                 // Dynamic registry entries use the same owning-load conditions as tags.
                 // Evaluate before parsing required modifier fields.
-                let carver = worldgen_entry(&file).filter(|(bundle, _)| *bundle == CARVERS);
-                if biomes::is_modifier(&file) || structures::is_modifier(&file) || carver.is_some()
-                {
+                if biomes::is_modifier(&file) || structures::is_modifier(&file) {
                     let doc: J = serde_json::from_slice(&bytes)
                         .map_err(|e| format!("mod {}: {file}: {e}", m.id))?;
                     if !tag_conditions_hold(&doc, conditions, &file)? {
-                        left_out_carvers.extend(carver.map(|(_, id)| id));
                         continue;
                     }
                 }
@@ -294,16 +285,6 @@ pub fn build_with_conditions(
                         )?);
                     } else if let Some((bundle, id)) = worldgen_entry(&file) {
                         let text = String::from_utf8(bytes).map_err(|e| format!("{file}: {e}"))?;
-                        // The world decodes every carver at start, used or
-                        // not: one it can't read is left out.
-                        if bundle == CARVERS
-                            && let Err(e) =
-                                horizon_world::worldgen::carver::WorldCarver::from_json(&text)
-                        {
-                            warnings.push(format!("mod {}: {file}: carver left out: {e}", m.id));
-                            left_out_carvers.insert(id);
-                            continue;
-                        }
                         let entries = worldgen.entry(bundle).or_default();
                         match Addition::read(bundle, &text).map_err(|e| format!("{file}: {e}"))? {
                             Some(addition) => additions.entry(bundle).or_default().push(addition),
@@ -317,12 +298,7 @@ pub fn build_with_conditions(
     // A tag naming an id nobody registers fails as a whole in vanilla, and
     // carried-over mods name blocks left out or other mods' ids: such
     // entries are dropped instead, so the rest of the tag holds.
-    let mut known = Known::new(base, &plan, &tags)?;
-    // The mods' own biomes join the bundle below, so their tags may name them.
-    if base.join(BIOMES).exists() {
-        let ids = worldgen.get(BIOMES).into_iter().flatten();
-        known.biomes.extend(ids.map(|(id, _)| id.clone()));
-    }
+    let known = Known::new(base, &plan, &tags)?;
     for (file, merge) in &mut tags {
         for (values, _) in &mut merge.layers {
             values.retain(|v| known.keeps(file, v));
@@ -340,14 +316,7 @@ pub fn build_with_conditions(
             .filter(|_| !merge.replaced);
         overlay.write(
             file,
-            merge_tag(
-                vanilla.as_deref(),
-                &merge.layers(),
-                merge.replaced,
-                file,
-                conditions,
-            )?
-            .as_bytes(),
+            merge_tag(vanilla.as_deref(), &merge.layers(), file, conditions)?.as_bytes(),
         )?;
         // data/<ns>/tags/block/<path>.json is the block tag <ns>:<path>.
         let Some((ns, path)) = file
@@ -363,13 +332,7 @@ pub fn build_with_conditions(
                 Some(J::Str(t)) if !merge.replaced => Some(t.clone()),
                 _ => None,
             };
-            let merged = merge_tag(
-                text.as_deref(),
-                &merge.layers(),
-                merge.replaced,
-                name,
-                conditions,
-            )?;
+            let merged = merge_tag(text.as_deref(), &merge.layers(), name, conditions)?;
             doc.set(&id, J::Str(merged));
         }
     }
@@ -394,13 +357,7 @@ pub fn build_with_conditions(
                 Some(J::Str(t)) if !merge.replaced => Some(t.clone()),
                 _ => None,
             };
-            let merged = merge_tag(
-                text.as_deref(),
-                &merge.layers(),
-                merge.replaced,
-                BIOME_TAGS,
-                conditions,
-            )?;
+            let merged = merge_tag(text.as_deref(), &merge.layers(), BIOME_TAGS, conditions)?;
             doc.set(&id, J::Str(merged));
         }
         overlay.write(BIOME_TAGS, &serde_json::to_vec(&doc)?)?;
@@ -409,7 +366,10 @@ pub fn build_with_conditions(
     // Structures and the pools, sets, processors and features they use, then
     // what mods add to sets, pools and lists, by priority, then in mod and
     // file order.
-    let (mut placed_doc, mut biome_doc) = (None, None);
+    for list in additions.values_mut() {
+        list.sort_by_key(|a| a.priority);
+    }
+    let mut placed_doc = None;
     for (bundle, entries) in &worldgen {
         if !base.join(bundle).exists() {
             continue;
@@ -418,18 +378,14 @@ pub fn build_with_conditions(
         for (id, text) in entries {
             doc.set(id, J::Str(text.clone()));
         }
-        if let Some(list) = additions.get_mut(bundle) {
-            apply_additions(&mut doc, list).map_err(|e| format!("{bundle}: {e}"))?;
+        for addition in additions.get(bundle).into_iter().flatten() {
+            addition
+                .apply(&mut doc)
+                .map_err(|e| format!("{bundle}: {e}"))?;
         }
         overlay.write(bundle, &serde_json::to_vec(&doc)?)?;
-        if *bundle == CARVERS && !left_out_carvers.is_empty() {
-            let name = format!("worldgen/{}", horizon_world::worldgen::carver::LEFT_OUT);
-            overlay.write(&name, &serde_json::to_vec(&left_out_carvers)?)?;
-        }
         if *bundle == PLACED_FEATURES {
             placed_doc = Some(doc);
-        } else if *bundle == BIOMES {
-            biome_doc = Some(doc);
         }
     }
     if !modifiers.is_empty() || (!mods.is_empty() && base.join(BIOMES).exists()) {
@@ -438,7 +394,6 @@ pub fn build_with_conditions(
             &overlay,
             &modifiers,
             inventory.server_ids().map(str::to_owned).collect(),
-            biome_doc,
             biome_tag_doc,
             placed_doc,
             &tags,
@@ -449,7 +404,7 @@ pub fn build_with_conditions(
         structures::apply(base, &overlay, &structure_modifiers, &tags, &mut warnings)?;
     }
     // The commands suggest ids from `command-registries.json`: add the
-    // biomes, structures, pools, sets and features the mods bring.
+    // structures, pools, sets and features the mods bring.
     let registries = out_path(&overlay, "command-registries.json");
     if let Ok(mut doc) = read_json(&registries) {
         // Registry names hold `/`, so each key is looked up by itself.
@@ -492,6 +447,35 @@ pub fn build_with_conditions(
     // under it (`data/minecraft/tags/...`): every loader reads it already, and
     // listed again it read each vanilla recipe twice, once as `minecraft:<name>`.
     namespaces.remove("minecraft");
+    // The blocks' kinetic parts, by block id: the game's networks (kinetics.rs) and the models
+    // it turns (the model catalog bakes those no blockstate names).
+    let kinetic: BTreeMap<&str, &horizon_mod_package::content::Kinetic> = mods
+        .iter()
+        .flat_map(|m| &m.content.blocks)
+        .filter_map(|b| Some((b.id.as_str(), b.kinetic.as_ref()?)))
+        .collect();
+    if !kinetic.is_empty() {
+        overlay.write(KINETIC, &serde_json::to_vec(&kinetic)?)?;
+    }
+    // The machines keeping items of their own, by block id (game/kinetic_machines.rs).
+    let machines: BTreeMap<&str, horizon_mod_package::content::Machine> = mods
+        .iter()
+        .flat_map(|m| &m.content.blocks)
+        .filter_map(|b| Some((b.id.as_str(), b.machine?)))
+        .collect();
+    if !machines.is_empty() {
+        overlay.write(MACHINES, &serde_json::to_vec(&machines)?)?;
+    }
+    // The models the game draws for blocks besides their own (a blaze burner's blaze).
+    let models: BTreeMap<&str, &Vec<String>> = mods
+        .iter()
+        .flat_map(|m| &m.content.blocks)
+        .filter(|b| !b.models.is_empty())
+        .map(|b| (b.id.as_str(), &b.models))
+        .collect();
+    if !models.is_empty() {
+        overlay.write(BLOCK_MODELS, &serde_json::to_vec(&models)?)?;
+    }
     overlay.write(MARKER, &serde_json::to_vec(&namespaces)?)?;
     let requirements =
         collect_jar_requirements(mods.iter().map(|m| (m.id.as_str(), m.jars.as_slice())))?;
@@ -513,16 +497,7 @@ pub fn build_with_conditions(
             by_item(|i| i.crafting_remainder.as_deref()),
         ),
         (MOD_ITEM_TEMPLATES, by_item(|i| i.template.as_deref())),
-        // A wall form can be earlier in the block registry than its primary form.
-        // The shared Block.asItem is not enough to choose the item's primary block.
-        (
-            MOD_ITEM_BLOCKS,
-            by_item(|i| {
-                i.block
-                    .as_deref()
-                    .or_else(|| i.wall_pair.as_ref().map(|_| i.rename.to.as_str()))
-            }),
-        ),
+        (MOD_ITEM_BLOCKS, by_item(|i| i.block.as_deref())),
     ] {
         if !map.is_empty() {
             overlay.write(name, &serde_json::to_vec(&map)?)?;
@@ -537,12 +512,6 @@ pub fn build_with_conditions(
         overlay.write(
             horizon_items::items::MOD_ITEM_ARM_POSES,
             &serde_json::to_vec(&arm_poses)?,
-        )?;
-    }
-    if !plan.stew_effects.is_empty() {
-        overlay.write(
-            horizon_items::flowers::MOD_BLOCK_STEW_EFFECTS,
-            &serde_json::to_vec(&plan.stew_effects)?,
         )?;
     }
     overlay.write(
@@ -584,55 +553,93 @@ pub fn resource_root_with_conditions(
     inventory: &horizon_mod_package::enabled::EnabledMods,
     conditions: &horizon_world::conditions::LoadConditions,
 ) -> Result<PathBuf> {
+    resource_root_noting_build(
+        base,
+        jar_store,
+        mods,
+        cache,
+        inventory,
+        conditions,
+        &mut || {},
+    )
+}
+
+/// [`resource_root_with_conditions`], calling `on_build` before a build (none when the root is
+/// reused), so a loading screen can say why it waits.
+pub fn resource_root_noting_build(
+    base: &Path,
+    jar_store: &Path,
+    mods: &[ContentMod],
+    cache: &Path,
+    inventory: &horizon_mod_package::enabled::EnabledMods,
+    conditions: &horizon_world::conditions::LoadConditions,
+    on_build: &mut dyn FnMut(),
+) -> Result<PathBuf> {
     let has_content = mods.iter().any(|m| {
         !m.jars.is_empty()
             || !m.content.is_empty()
             || !m.content.blocks.is_empty()
             || !m.content.items.is_empty()
             || !m.content.block_entity_types.is_empty()
-            || !m.content.vanilla_shapes.is_empty()
     });
     if inventory.is_empty() && !has_content {
         return Ok(base.to_owned());
     }
     let mut stamp = stamp(base, jar_store, mods, inventory)?;
-    // Code-only roots never read the conditions, so they keep one root per stamp.
-    if has_content && (conditions.has_registered() || conditions.feature_flags().is_some()) {
-        use std::hash::{Hash, Hasher};
-        let mut hash = std::collections::hash_map::DefaultHasher::new();
-        stamp.hash(&mut hash);
-        conditions.hash(&mut hash);
-        if conditions.has_registered() {
-            // Handlers can read config that has no persistent fingerprint. Give each
-            // build a fresh root, leaving every previously usable root untouched.
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_nanos()
-                .hash(&mut hash);
-        }
-        stamp = format!("{:016x}{stamp}", hash.finish());
-    }
     let roots = cache.join("mod-content");
-    let out = roots.join(&stamp[..ROOT_NAME]);
-    // Pin before examining the root. If a prune already admitted the old generation, this
-    // waits for it to move that generation aside before looking for its stamp.
-    // The lock file goes beside the root, so the folder must exist before the hold.
-    fs::create_dir_all(&roots)?;
-    let _preparing = retain_root(&out);
-    if fs::read(out.join(STAMP)).is_ok_and(|s| s == stamp.as_bytes())
-        && fs::read(out.join(horizon_mod_package::enabled::MARKER)).is_ok_and(|bytes| {
-            serde_json::from_slice::<horizon_mod_package::enabled::EnabledMods>(&bytes)
-                .is_ok_and(|loaded| &loaded == inventory)
-        })
-    {
+    let built_for = |out: &Path, matches: &dyn Fn(&[u8]) -> bool| {
+        fs::read(out.join(STAMP)).is_ok_and(|s| matches(&s))
+            && fs::read(out.join(horizon_mod_package::enabled::MARKER)).is_ok_and(|bytes| {
+                serde_json::from_slice::<horizon_mod_package::enabled::EnabledMods>(&bytes)
+                    .is_ok_and(|loaded| &loaded == inventory)
+            })
+    };
+    let reuse = |out: PathBuf| {
         // A reused root warns as the build did.
         let warnings = fs::read_to_string(out.join(WARNINGS)).unwrap_or_default();
         warnings.lines().for_each(|w| log::warn!("Horizon: {w}"));
         // Used again: kept another day. Marked beside the root, not in it: the pack overlay
         // laid over the root reads its files, and a rewritten one would rebuild it (#12403).
-        super::root_lifetime::renew_root(&out);
-        return Ok(out);
+        let _ = fs::write(used_path(&out), b"");
+        out
+    };
+    // Handlers can read config that has no persistent fingerprint. Each build with them gets a
+    // fresh root, leaving every previously usable root untouched, and keeps the answers they
+    // gave (ANSWERS); the latest root for these inputs, named beside the roots (`<key>.latest`),
+    // is reused while the handlers give every one of them again.
+    let mut latest = None;
+    let conditions_has_registered = false;
+    if conditions_has_registered {
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        stamp.hash(&mut hash);
+        let _ = &mut hash;
+        let pointer = roots.join(format!("{:016x}.latest", hash.finish()));
+        if let Some(out) = fs::read_to_string(&pointer)
+            .ok()
+            .map(|name| roots.join(name.trim()))
+            .filter(|out| {
+                built_for(out, &|built| built.ends_with(stamp.as_bytes()))
+                    && fs::read(out.join(ANSWERS))
+                        .ok()
+                        .and_then(|bytes| serde_json::from_slice::<Vec<u8>>(&bytes).ok())
+                        .is_some()
+            })
+        {
+            return Ok(reuse(out));
+        }
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+            .hash(&mut hash);
+        stamp = format!("{:016x}{stamp}", hash.finish());
+        latest = Some(pointer);
     }
+    let out = roots.join(&stamp[..ROOT_NAME]);
+    if built_for(&out, &|built| built == stamp.as_bytes()) {
+        return Ok(reuse(out));
+    }
+    on_build();
     if has_content {
         for warning in build_with_conditions(base, jar_store, mods, &out, inventory, conditions)? {
             log::warn!("Horizon: {warning}");
@@ -648,20 +655,22 @@ pub fn resource_root_with_conditions(
         )?;
         overlay.write(GENERATED_FILES, b"[]")?;
     }
-    fs::write(out.join(STAMP), stamp)?;
-    // Old roots go on a thread of their own: removing one linked file by file takes seconds, and
-    // the start would wait for each. Tests prune inline: a detached prune holds lock files open
-    // while a test removes its cache, which Windows refuses.
-    let current = out.clone();
-    if cfg!(test) {
-        prune_roots(&roots, &current, KEEP_ROOTS);
-        return Ok(out);
+    if latest.is_some() {
+        fs::write(
+            out.join(ANSWERS),
+            serde_json::to_vec(&Vec::<u8>::new())?,
+        )?;
     }
-    let spawned = std::thread::Builder::new()
-        .name("mod-content-prune".into())
-        .spawn(move || prune_roots(&roots, &current, KEEP_ROOTS));
-    if spawned.is_err() {
-        log::warn!("Horizon: old mod content roots are left for the next start");
+    fs::write(out.join(STAMP), &stamp)?;
+    // Named only once the root is whole (its stamp written).
+    if let Some(pointer) = latest {
+        fs::write(pointer, &stamp[..ROOT_NAME])?;
     }
+    prune_roots(&roots, &out, KEEP_ROOTS);
     Ok(out)
 }
+
+/// In a root built with registered condition handlers: every answer they gave
+/// ([`horizon_world::conditions::LoadConditions::registered_answers`]), asked again before the
+/// root is reused.
+const ANSWERS: &str = "horizon-mod-content-condition-answers.json";

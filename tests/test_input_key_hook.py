@@ -25,9 +25,11 @@ mod keybinds {
     }
 }
 #[derive(Default)]
-struct Game { calls: Vec<&'static str> }
+struct Game { calls: Vec<&'static str>, keys: Vec<(String, bool)> }
 impl Game {
     fn native_panel_key(&mut self, name: &'static str) { self.calls.push(name); }
+    // Starling's old key hook (game/starling/native_compat.rs).
+    fn native_key(&mut self, key: &str, pressed: bool) { self.keys.push((key.to_owned(), pressed)); }
     METHOD
 }
 #[test]
@@ -38,6 +40,8 @@ fn panel_receives_only_named_nonrepeat_presses() {
     game.native_panel_key_event(1, false, false);
     game.native_panel_key_event(2, true, false);
     assert_eq!(game.calls, ["key.keyboard.a"]);
+    // The old hook hears the named key going down and up, never a repeat.
+    assert_eq!(game.keys, [("key.keyboard.a".to_owned(), true), ("key.keyboard.a".to_owned(), false)]);
 }
 """.replace("METHOD", actual)
         target = ROOT / "target"
@@ -99,12 +103,13 @@ enum PhysicalKey { Code(i32), Unidentified(i32) }
 struct KeyEvent { physical_key: PhysicalKey, text: &'static str, state: ElementState, repeat: bool }
 enum WindowEvent { KeyboardInput { event: KeyEvent, is_synthetic: bool }, Other }
 fn glfw_modifiers(bits: u32) -> u32 { bits }
-struct Game { window: Option<Window>, modifiers: u32, early: bool, input: bool, unclaimed_window: bool,
+// Starling's window_handler.rs reads the unmodified key through a function of its own (Android has no modifier
+// supplement).
+fn key_without_modifiers(event: &KeyEvent) -> &'static str { event.text }
+struct Game { window: Option<Window>, modifiers: u32, early: bool, input: bool,
               calls: Vec<&'static str>, observed: Vec<(&'static str, Option<&'static str>, u32, KeyAction, u32)> }
 impl Game {
     fn scripted_run(&self) -> bool { false }
-    fn loading_overlay_preview_blocks_key(&self, _: &KeyEvent) -> bool { false }
-    fn loading_overlay_preview_active(&self) -> bool { false }
     fn with_user_input<R>(&mut self, input: bool, f: impl FnOnce(&mut Self) -> R) -> R {
         let was = std::mem::replace(&mut self.input, input);
         let result = f(self);
@@ -125,6 +130,8 @@ impl Game {
         let name = name.unwrap_or("key.keyboard.unknown");
         self.calls.push("hook"); self.observed.push((name, layout, raw, action, modifiers));
     }
+    // Starling's old key hook (native_compat.rs), called beside the new one.
+    fn native_input_key_old(&mut self, _: &KeyEvent, _: u32) {}
     METHOD
 }
 #[test]
@@ -139,7 +146,7 @@ fn all_actions_consumption_and_window_gates() {
                 for (window, id, synthetic, fires) in [(true,7,false,true), (true,8,false,false),
                     (true,7,true,false), (false,7,false,false)] {
                     let mut game = Game { window: window.then_some(Window), modifiers: 5, early, input: false,
-                        unclaimed_window: false, calls: vec![], observed: vec![] };
+                        calls: vec![], observed: vec![] };
                     game.window_event(&ActiveEventLoop, id, WindowEvent::KeyboardInput { event: original.clone(), is_synthetic: synthetic });
                     let mut expected = vec!["handle"];
                     if !early { expected.push("finish"); }
@@ -150,16 +157,10 @@ fn all_actions_consumption_and_window_gates() {
             }
         }
     }
-    let mut game = Game { window: Some(Window), modifiers: 5, early: false, input: false,
-        unclaimed_window: false, calls: vec![], observed: vec![] };
+    let mut game = Game { window: Some(Window), modifiers: 5, early: false, input: false, calls: vec![], observed: vec![] };
     game.window_event(&ActiveEventLoop, 7, WindowEvent::Other);
     assert!(game.observed.is_empty());
-    // Nor does a person's key at an agent's window no one has clicked yet.
-    let mut game = Game { window: Some(Window), modifiers: 5, early: false, input: false,
-        unclaimed_window: true, calls: vec![], observed: vec![] };
-    let key = KeyEvent { physical_key: PhysicalKey::Code(1), text: "z", state: ElementState::Pressed, repeat: false };
-    game.window_event(&ActiveEventLoop, 7, WindowEvent::KeyboardInput { event: key, is_synthetic: false });
-    assert!(game.observed.is_empty());
+
 }
 """.replace("METHOD", actual)
         target = ROOT / "target"

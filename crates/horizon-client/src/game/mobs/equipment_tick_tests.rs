@@ -1,5 +1,5 @@
 //! `LivingEntity.aiStep` -> `EntityEquipment.tick` -> `CompassItem.inventoryTick` for mobs, and
-//! the compass-only rule a player's `Inventory.tick` shares with them (arismoko/horizon#3221).
+//! the compass-only rule a player's `Inventory.tick` shares with them (#3221).
 use super::Game;
 use horizon_client::{items::ItemStack, motion::PlayerMotion};
 use horizon_core::{geometry::Vec3, nbt::Tag, position::BlockPos};
@@ -56,7 +56,7 @@ fn tracked(stack: &ItemStack) -> bool {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES and scratch homes/cwd"]
 fn a_mobs_compass_loses_a_broken_lodestone_and_keeps_the_others() {
     let mut resources = None;
     let mut game = lodestone_world(&mut resources);
@@ -128,7 +128,7 @@ fn a_mobs_compass_loses_a_broken_lodestone_and_keeps_the_others() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES and scratch homes/cwd"]
 fn a_players_non_compass_keeps_its_lodestone_tracker() {
     let mut resources = None;
     let mut game = lodestone_world(&mut resources);

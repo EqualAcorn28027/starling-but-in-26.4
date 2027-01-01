@@ -127,10 +127,7 @@ async fn uploads_come_back_grouped_and_anonymous() {
             i["version"].as_str().unwrap(),
             Payload::Benchmark(i["data"].clone()),
         );
-        let mut sent = Batch::new(&install_id(name), vec![item]);
-        sent.delete_hash =
-            horizon_telemetry::consent::delete_hash_hex(&format!("test-delete-secret-{name}"));
-        let body = batch::encode(&sent);
+        let body = batch::encode(&Batch::new(&install_id(name), vec![item]));
         let res = router(app.clone())
             .oneshot(
                 Request::post("/v1/batch")
@@ -172,7 +169,6 @@ async fn uploads_come_back_grouped_and_anonymous() {
     let res = router(app.clone())
         .oneshot(
             Request::delete(format!("/v1/installs/{}", install_id("a3")))
-                .header("authorization", "Bearer test-delete-secret-a3")
                 .body(Body::empty())
                 .unwrap(),
         )

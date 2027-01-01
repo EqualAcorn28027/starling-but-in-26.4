@@ -1,19 +1,12 @@
 # Your first native mod
 
-A native mod is a Rust crate that implements hooks from the mod API. `cargo horizon-mod` compiles it on your machine
-against the exact Horizon build it pins, then runs that build with your mod loaded. In this page you
+A native mod is a Rust crate that implements hooks from the mod API. The launcher compiles it on your machine
+against the exact Horizon build an instance plays, then runs that instance with your mod in it. In this page you
 make a mod that greets every player who joins.
 
-With Rust 1.95 or newer, [install the mod tool from Git](first-content-mod.md#1-install-the-mod-tool).
-If you already have a Horizon checkout, you can instead install from its root:
-
-```sh
-cargo install --locked --path crates/cargo-horizon-mod
-```
-
-You don't need the launcher. Make the mod outside the Horizon checkout. Choose a build with
-[SDK](../reference/sdk.md) files for your platform. The compiler must match that SDK: if the tool
-reports a Rust version mismatch, run `rustup toolchain install VERSION` with the version it requests.
+You need the Horizon launcher (`horizon-launcher`) with an instance, and the `cargo horizon-mod` tool, which you
+install with Rust's `cargo` ([as in the content mod tutorial](first-content-mod.md#1-install-the-mod-tool)). The
+native build itself uses the launcher's own pinned Rust toolchain, not yours.
 
 ## 1. Make the project
 
@@ -22,12 +15,8 @@ cargo horizon-mod new greeter --template native
 cd greeter
 ```
 
-By default `new` pins the current Nightly. If it reports that Nightly has no SDK, choose a
-[signed SDK release](../reference/sdk/01-release.md) with client files for your platform.
-Run `cargo horizon-mod new greeter --template native --horizon BUILD` instead, replacing `BUILD`
-with the full commit after `sdk-` in the release tag.
-
-The tool writes a flat project and fetches the pinned SDK:
+This writes a flat project, pinned to the build of the current Nightly (or to `--horizon <build>`), and fetches
+that build's [SDK](../reference/sdk.md):
 
 ```text
 greeter/
@@ -39,8 +28,8 @@ greeter/
 └── .horizon/sdk/        # the pinned SDK: fetched by the tool, never committed or packed
 ```
 
-After cloning a mod, run `cargo horizon-mod build` before opening the project in an editor to restore
-`.horizon/sdk/`.
+After a fresh clone, run any `cargo horizon-mod` command once before opening the project in an editor: it fetches
+`.horizon/sdk/` again.
 
 `cargo horizon-mod update` moves the pin to a newer Horizon later.
 
@@ -65,33 +54,16 @@ After cloning a mod, run `cargo horizon-mod build` before opening the project in
 ## 3. Build and play
 
 ```sh
-cargo horizon-mod build
+horizon-launcher native-build . --instance "My Instance" --trust-native-code
 ```
 
-`build` packs the source into `target/horizon-mod/greeter.hmod`, then fetches the pinned SDK's compiled
-client files into your user cache and compiles a local library. Share the `.hmod`, not the library.
-The [player's launcher](../how-to/native-mods/04-what-the-launcher-does.md) builds the source for their instance.
+The launcher downloads the prebuilt game for the pinned Horizon build, compiles your crate against it, and makes
+that build the one the instance plays. `--trust-native-code` records that you allow native code on this
+install: a native mod runs with your rights, outside any sandbox. Start the instance and join a world; the
+greeting appears in chat.
 
-To play, you also need prepared game resources. `run` doesn't prepare them. If you haven't already,
-[run `horizon-prepare` from a matching checkout](https://github.com/horizon-rust/horizon/blob/main/docs/native-client.md#run-from-a-checkout)
-with your own copy of Minecraft: Java Edition. Back in the mod project, replace `/path/to/resources`
-with the absolute path to the output folder containing `horizon-resources.json`:
-
-```sh
-cargo horizon-mod run -- --resources /path/to/resources
-```
-
-`run` compiles the library and starts the client in a scratch game folder. If the client reports
-`inconsistent code declaration` for the staged mod, it requires source files that `run` hasn't copied.
-Use a [launcher instance build](../how-to/native-mods/04-what-the-launcher-does.md) from your mod
-folder instead. Preparing the resources again won't fix that error.
-
-Join a world; the greeting appears in chat. After an edit, repeat `run` to try the change or `build`
-to repack the `.hmod`.
-
-Both commands save compiler output in `target/horizon-mod/native/<commit>/build.log`, where `<commit>`
-is the first 12 characters of the pinned Horizon commit. For failures before compilation, read the
-terminal output instead.
+After an edit, run `native-build` again. The [build log](../how-to/native-mods/05-build-log.md) shows the compiler's
+output when a build fails.
 
 ## Next
 

@@ -13,12 +13,6 @@ pub fn encode(p: (i32, i32, i32), e: &crate::containers::BlockEntity, block: &st
         if m.items.iter().any(Option::is_some) {
             map.insert("Items".into(), encode_items(&m.items));
         }
-        if let Some(shapes) = m.shapes() {
-            map.insert(
-                crate::containers::SHAPES_KEY.into(),
-                Tag::Compound(shapes.to_tag()),
-            );
-        }
         for (key, v) in [("x", p.0), ("y", p.1), ("z", p.2)] {
             map.insert(key.into(), Tag::Int(v));
         }
@@ -29,15 +23,14 @@ pub fn encode(p: (i32, i32, i32), e: &crate::containers::BlockEntity, block: &st
         BlockEntity::CopperGolemStatue(components) => components.clone(),
         _ => Compound::new(),
     };
-    // Inserted straight into the compound in the order the entries vec used
-    // to collect, so a repeated key still resolves to the later value.
-    let mut map = Compound::new();
-    map.insert("id".into(), string(block_entity_id(e, block)));
-    map.insert("x".into(), Tag::Int(p.0));
-    map.insert("y".into(), Tag::Int(p.1));
-    map.insert("z".into(), Tag::Int(p.2));
-    map.insert("keepPacked".into(), Tag::Byte(0));
-    map.insert("components".into(), Tag::Compound(components));
+    let mut entries = vec![
+        ("id", string(block_entity_id(e, block))),
+        ("x", Tag::Int(p.0)),
+        ("y", Tag::Int(p.1)),
+        ("z", Tag::Int(p.2)),
+        ("keepPacked", Tag::Byte(0)),
+        ("components", Tag::Compound(components)),
+    ];
     match e {
         // EnderChestBlockEntity saves nothing of its own: the items are the player's.
         BlockEntity::Chest(_) if block == "minecraft:ender_chest" => {}
@@ -47,195 +40,145 @@ pub fn encode(p: (i32, i32, i32), e: &crate::containers::BlockEntity, block: &st
             // writes no list for an empty box; other containers always do.
             let empty = matches!(&list, Tag::List(l) if l.is_empty());
             if !(empty && block.ends_with("shulker_box")) {
-                map.insert("Items".into(), list);
+                entries.push(("Items", list));
             }
         }
         BlockEntity::Furnace(f) => {
-            map.insert("Items".into(), encode_items(&f.items));
-            map.insert("lit_time_remaining".into(), Tag::Int(f.lit_remaining));
-            map.insert("lit_total_time".into(), Tag::Int(f.lit_total));
-            map.insert("cooking_time_spent".into(), Tag::Int(f.cooking_timer));
-            map.insert("cooking_total_time".into(), Tag::Int(f.cooking_total));
-            map.insert("speed_multiplier".into(), Tag::Float(f.speed.to_bits()));
+            entries.push(("Items", encode_items(&f.items)));
+            entries.push(("lit_time_remaining", Tag::Int(f.lit_remaining)));
+            entries.push(("lit_total_time", Tag::Int(f.lit_total)));
+            entries.push(("cooking_time_spent", Tag::Int(f.cooking_timer)));
+            entries.push(("cooking_total_time", Tag::Int(f.cooking_total)));
+            entries.push(("speed_multiplier", Tag::Float(f.speed.to_bits())));
             let used: Compound = f
                 .recipes_used
                 .iter()
                 .map(|(id, count)| (id.as_str().into(), Tag::Int(*count as i32)))
                 .collect();
-            map.insert("RecipesUsed".into(), Tag::Compound(used));
+            entries.push(("RecipesUsed", Tag::Compound(used)));
         }
         BlockEntity::Brewing(b) => {
-            map.insert("Items".into(), encode_items(&b.items));
-            map.insert("BrewTime".into(), Tag::Int(b.brew_time));
-            map.insert("total_brew_time".into(), Tag::Int(b.total_brew_time));
-            map.insert("Fuel".into(), Tag::Int(b.fuel));
-            map.insert("total_fuel".into(), Tag::Int(b.total_fuel));
-            map.insert("speed_multiplier".into(), Tag::Float(b.speed.to_bits()));
+            entries.push(("Items", encode_items(&b.items)));
+            entries.push(("BrewTime", Tag::Int(b.brew_time)));
+            entries.push(("total_brew_time", Tag::Int(b.total_brew_time)));
+            entries.push(("Fuel", Tag::Int(b.fuel)));
+            entries.push(("total_fuel", Tag::Int(b.total_fuel)));
+            entries.push(("speed_multiplier", Tag::Float(b.speed.to_bits())));
         }
-        BlockEntity::Sign(sign) => {
-            for (key, value) in sign.encode() {
-                map.insert(key.into(), value);
-            }
-        }
+        BlockEntity::Sign(sign) => entries.extend(sign.encode()),
         BlockEntity::Jukebox(j) => {
             if let Some(record) = j.record() {
-                map.insert("RecordItem".into(), item_to_nbt(record));
+                entries.push(("RecordItem", item_to_nbt(record)));
             }
             if j.song_clock_present {
-                map.insert("ticks_since_song_started".into(), Tag::Long(j.ticks));
+                entries.push(("ticks_since_song_started", Tag::Long(j.ticks)));
             }
         }
         BlockEntity::Beacon(b) => {
             if let Some(p) = &b.primary {
-                map.insert("primary_effect".into(), string(p));
+                entries.push(("primary_effect", string(p)));
             }
             if let Some(s) = &b.secondary {
-                map.insert("secondary_effect".into(), string(s));
+                entries.push(("secondary_effect", string(s)));
             }
-            map.insert("Levels".into(), Tag::Int(b.levels));
+            entries.push(("Levels", Tag::Int(b.levels)));
         }
         BlockEntity::Lectern(l) => {
             if let Some(book) = &l.book {
-                map.insert("Book".into(), item_to_nbt(book));
-                // `LecternBlockEntity.saveAdditional` writes the page field as
-                // it stands: loading and page turns clamp it, placing a book
-                // (`setBook`) leaves it at 0 even for a pageless book.
-                map.insert("Page".into(), Tag::Int(l.page));
+                entries.push(("Book", item_to_nbt(book)));
+                entries.push(("Page", Tag::Int(l.page)));
             }
         }
-        BlockEntity::Sculk(s) => {
-            for (key, value) in s.to_nbt() {
-                map.insert(key.into(), value);
-            }
-        }
+        BlockEntity::Sculk(s) => entries.extend(s.to_nbt()),
         BlockEntity::Shelf(shelf) => {
-            map.insert("Items".into(), encode_items(&shelf.items));
-            map.insert(
-                "align_items_to_bottom".into(),
+            entries.push(("Items", encode_items(&shelf.items)));
+            entries.push((
+                "align_items_to_bottom",
                 Tag::Byte(i8::from(shelf.align_to_bottom)),
-            );
+            ));
         }
         // ChiseledBookShelfBlockEntity.saveAdditional.
         BlockEntity::ChiseledBookshelf(b) => {
-            map.insert("Items".into(), encode_items(&b.items));
-            map.insert("last_interacted_slot".into(), Tag::Int(b.last_slot));
+            entries.push(("Items", encode_items(&b.items)));
+            entries.push(("last_interacted_slot", Tag::Int(b.last_slot)));
         }
         // CampfireBlockEntity.saveAdditional.
         BlockEntity::Campfire(c) => {
-            map.insert("Items".into(), encode_items(&c.items));
-            map.insert("CookingTimes".into(), Tag::IntArray(c.progress.to_vec()));
-            map.insert("CookingTotalTimes".into(), Tag::IntArray(c.total.to_vec()));
+            entries.push(("Items", encode_items(&c.items)));
+            entries.push(("CookingTimes", Tag::IntArray(c.progress.to_vec())));
+            entries.push(("CookingTotalTimes", Tag::IntArray(c.total.to_vec())));
         }
         BlockEntity::Crafter(c) => {
-            map.insert("Items".into(), encode_items(&c.items));
-            map.insert(
-                "disabled_slots".into(),
+            entries.push(("Items", encode_items(&c.items)));
+            entries.push((
+                "disabled_slots",
                 Tag::IntArray(
                     (0..9)
                         .filter(|&i| c.disabled[i])
                         .map(|i| i as i32)
                         .collect(),
                 ),
-            );
-            map.insert("triggered".into(), Tag::Int(c.triggered));
-            map.insert(
-                "crafting_ticks_remaining".into(),
-                Tag::Int(c.crafting_ticks),
-            );
+            ));
+            entries.push(("triggered", Tag::Int(c.triggered)));
+            entries.push(("crafting_ticks_remaining", Tag::Int(c.crafting_ticks)));
         }
         BlockEntity::Banner(b) => {
             if !b.layers.is_empty() {
-                map.insert("patterns".into(), crate::banner::layers_to_nbt(&b.layers));
+                entries.push(("patterns", crate::banner::layers_to_nbt(&b.layers)));
             }
             if let Some(name) = &b.name {
-                map.insert("CustomName".into(), name.clone());
+                entries.push(("CustomName", string(name)));
             }
         }
         BlockEntity::CreakingHeart(h) => {
             if let Some((_, uuid)) = h.creaking {
-                map.insert("creaking".into(), uuid_tag(uuid));
+                entries.push(("creaking", uuid_tag(uuid)));
             }
         }
         BlockEntity::Skull(s) => {
             if let Some(profile) = &s.profile {
-                map.insert("profile".into(), profile.clone());
+                entries.push(("profile", profile.clone()));
             }
             if let Some(sound) = &s.note_block_sound {
-                map.insert("note_block_sound".into(), string(sound));
+                entries.push(("note_block_sound", string(sound)));
             }
             if let Some(name) = &s.custom_name {
-                map.insert("custom_name".into(), name.clone());
+                entries.push(("custom_name", name.clone()));
             }
         }
         // TheEndGatewayBlockEntity.saveAdditional.
         BlockEntity::EndGateway(g) => {
-            map.insert("Age".into(), Tag::Long(g.age));
+            entries.push(("Age", Tag::Long(g.age)));
             if let Some(exit) = g.exit_portal {
-                map.insert("exit_portal".into(), Tag::IntArray(exit.to_vec()));
+                entries.push(("exit_portal", Tag::IntArray(exit.to_vec())));
             }
             if g.exact_teleport {
-                map.insert("ExactTeleport".into(), Tag::Byte(1));
+                entries.push(("ExactTeleport", Tag::Byte(1)));
             }
         }
-        BlockEntity::Spawner(s) => {
-            for (key, value) in s.save() {
-                map.insert(key.into(), value);
-            }
-        }
-        BlockEntity::TrialSpawner(s) => {
-            for (key, value) in s.save() {
-                map.insert(key.into(), value);
-            }
-        }
-        BlockEntity::Vault(v) => {
-            for (key, value) in v.save() {
-                map.insert(key.into(), value);
-            }
-        }
-        BlockEntity::Beehive(h) => {
-            for (key, value) in h.to_nbt() {
-                map.insert(key.into(), value);
-            }
-        }
-        BlockEntity::CommandBlock(c) => {
-            for (key, value) in c.save() {
-                map.insert(key.into(), value);
-            }
-        }
-        BlockEntity::StructureBlock(b) => {
-            for (key, value) in b.save() {
-                map.insert(key.into(), value);
-            }
-        }
-        BlockEntity::JigsawBlock(b) => {
-            for (key, value) in b.save() {
-                map.insert(key.into(), value);
-            }
-        }
-        BlockEntity::TestBlock(b) => {
-            for (key, value) in b.save() {
-                map.insert(key.into(), value);
-            }
-        }
-        BlockEntity::TestInstanceBlock(b) => {
-            for (key, value) in b.save() {
-                map.insert(key.into(), value);
-            }
-        }
+        BlockEntity::Spawner(s) => entries.extend(s.save()),
+        BlockEntity::TrialSpawner(s) => entries.extend(s.save()),
+        BlockEntity::Vault(v) => entries.extend(v.save()),
+        BlockEntity::Beehive(h) => entries.extend(h.to_nbt()),
+        BlockEntity::CommandBlock(c) => entries.extend(c.save()),
+        BlockEntity::StructureBlock(b) => entries.extend(b.save()),
+        BlockEntity::JigsawBlock(b) => entries.extend(b.save()),
+        BlockEntity::TestBlock(b) => entries.extend(b.save()),
+        BlockEntity::TestInstanceBlock(b) => entries.extend(b.save()),
         BlockEntity::Brushable(b) => {
             if let Some(table) = &b.loot_table {
-                map.insert("LootTable".into(), table.clone());
+                entries.push(("LootTable", table.clone()));
                 if let Some(seed) = &b.table_seed_tag {
-                    map.insert("LootTableSeed".into(), seed.clone());
+                    entries.push(("LootTableSeed", seed.clone()));
                 }
             } else if let Some(item) = &b.item {
-                map.insert("item".into(), item_to_nbt(item));
+                entries.push(("item", item_to_nbt(item)));
             }
         }
         // ConduitBlockEntity.saveAdditional: EntityReference.store.
         BlockEntity::Conduit(target) => {
             if let Some(uuid) = target {
-                map.insert("Target".into(), Tag::IntArray(uuid.to_vec()));
+                entries.push(("Target", Tag::IntArray(uuid.to_vec())));
             }
         }
         // Encoded above; an enchanting table's CustomName is the block name.
@@ -247,8 +190,8 @@ pub fn encode(p: (i32, i32, i32), e: &crate::containers::BlockEntity, block: &st
         | BlockEntity::Mod(_) => {}
         // PotentSulfurBlockEntity.saveAdditional.
         BlockEntity::PotentSulfur(sulfur) => {
-            map.insert("countdown".into(), Tag::Int(sulfur.waiting_countdown));
+            entries.push(("countdown", Tag::Int(sulfur.waiting_countdown)))
         }
     }
-    Tag::Compound(map)
+    Tag::compound(entries)
 }

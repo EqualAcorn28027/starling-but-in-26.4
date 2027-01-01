@@ -4,7 +4,7 @@
 //! settings they are and what device the game sees; which controller drives which player stays
 //! the splitscreen router's.
 use crate::{
-    gamepad::{self, GlyphOf, GlyphStyle, PadSettings},
+    gamepad::{self, GlyphOf, GlyphStyle, MenuJob, PadSettings},
     lang,
     options_ui::Event,
     pad_glyph::{Glyph, Glyphs},
@@ -54,47 +54,12 @@ pub enum Info {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Item {
     Option(Opt),
-    /// A switch this screen owns, not a vanilla option: it has no key in `Opt`.
-    Switch(Switch),
     /// Wait for a button to bind to this action.
     Bind(&'static str),
     ResetBinds,
     /// Opens the radial menu's pages (`radial_editor`).
     Radial,
     Info(Info),
-}
-
-/// A pad switch the controller screen lists itself, outside the oversized `Opt` matches
-/// (docs/layers.md#file-size).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Switch {
-    /// A broken block ticks the pad and a split buzzes, as in Bedrock.
-    BlockVibration,
-    /// An Xbox One pad's impulse triggers buzz with its handles.
-    ImpulseTriggers,
-}
-
-impl Switch {
-    fn caption(self) -> &'static str {
-        match self {
-            Switch::BlockVibration => "horizon.options.block_vibration",
-            Switch::ImpulseTriggers => "horizon.options.impulse_triggers",
-        }
-    }
-    fn on(self, s: &Settings) -> bool {
-        match self {
-            Switch::BlockVibration => s.controller.block_vibration,
-            Switch::ImpulseTriggers => s.controller.impulse_triggers,
-        }
-    }
-    fn toggle(self, s: &mut Settings) {
-        match self {
-            Switch::BlockVibration => s.controller.block_vibration = !s.controller.block_vibration,
-            Switch::ImpulseTriggers => {
-                s.controller.impulse_triggers = !s.controller.impulse_triggers
-            }
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -132,18 +97,16 @@ fn choice_description(opt: Opt, pad: &PadSettings) -> Option<&'static str> {
                 "Opens Steam's keyboard on a Steam Deck under Steam, and Horizon's otherwise."
             }
             gamepad::TextKeyboard::Horizon => "Always opens Horizon's keyboard.",
-            gamepad::TextKeyboard::Steam => {
-                "Opens Steam's keyboard when Steam started the game, and Horizon's otherwise."
-            }
+            gamepad::TextKeyboard::Steam => "Always opens Steam's keyboard.",
         },
         Opt::PadLightbar => match pad.lightbar {
             gamepad::Lightbar::Health => {
-                "The light on a DualSense or a DualShock 4 shows your health, from green through amber to red."
+                "A DualSense's light shows your health, from green through amber to red."
             }
             gamepad::Lightbar::Dimension => {
-                "The light on a DualSense or a DualShock 4 changes with the dimension you're in."
+                "A DualSense's light changes with the dimension you're in."
             }
-            gamepad::Lightbar::Off => "A DualSense or a DualShock 4 keeps its own light.",
+            gamepad::Lightbar::Off => "A DualSense keeps its own light.",
         },
         Opt::PadRadialMode => match pad.radial_mode {
             gamepad::RadialMode::Hold => "horizon.options.radial_mode.hold.about",
@@ -161,12 +124,6 @@ fn choice_description(opt: Opt, pad: &PadSettings) -> Option<&'static str> {
 fn option(opt: Opt, text: &'static str) -> Setting {
     Setting {
         item: Item::Option(opt),
-        text,
-    }
-}
-fn switch(setting: Switch, text: &'static str) -> Setting {
-    Setting {
-        item: Item::Switch(setting),
         text,
     }
 }
@@ -195,7 +152,7 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
             text: BIND_TEXT,
         })
         .collect();
-    vec![
+    let mut pages = vec![
         (
             Page::General,
             vec![
@@ -228,11 +185,6 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
                             Opt::PadLookDeadzone,
                             "How far the right stick moves before the view turns. Raise it if the view drifts.",
                         ),
-                        option(
-                            Opt::PadFlickStick,
-                            "The right stick turns you at once by the angle you push it, like a compass: flick right to face right. Let go to re-arm it.",
-                        ),
-                        option(Opt::PadFlickStickSensitivity, "How far a flick turns you."),
                     ],
                 ),
                 (
@@ -245,6 +197,14 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
                         option(
                             Opt::PadMoveDeadzone,
                             "How far the left stick moves before you walk. Raise it if you drift.",
+                        ),
+                        option(
+                            Opt::PadServerStick,
+                            "How the stick moves on a server: a server's anticheat may pull you back for the stick's own speed and angle.",
+                        ),
+                        option(
+                            Opt::PadStickPrompt,
+                            "When a server keeps pulling you back while the stick moves you, ask how the stick should move there.",
                         ),
                     ],
                 ),
@@ -362,34 +322,39 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
                     vec![
                         option(Opt::PadVibration, "Rumble when something happens to you."),
                         option(
-                            Opt::PadVibrationStrength,
-                            "How hard the handles buzz. Lower it if the pad rattles on a desk.",
-                        ),
-                        switch(
-                            Switch::ImpulseTriggers,
-                            "An Xbox One controller's triggers buzz with its handles.",
-                        ),
-                        option(
-                            Opt::PadImpulseStrength,
-                            "How hard an Xbox pad's triggers buzz. Lower it if its triggers rattle.",
-                        ),
-                        switch(
-                            Switch::BlockVibration,
-                            "A tick when you break a block and a short buzz when you split a stack, as in Bedrock.",
-                        ),
-                        option(
                             Opt::PadAdaptiveTriggers,
                             "A DualSense's triggers push back on bows and tools.",
                         ),
                         option(
                             Opt::PadLightbar,
-                            "What the light on a DualSense or a DualShock 4 shows, over USB or Bluetooth.",
+                            "What a DualSense's light shows, over USB or Bluetooth.",
                         ),
                     ],
                 ),
             ],
         ),
-    ]
+    ];
+    // A phone reads its controllers through Android (game/pad/android.rs): the DualSense's own
+    // output, Steam's keyboard and a window out of focus are the computer's only.
+    if cfg!(target_os = "android") {
+        for (_, groups) in &mut pages {
+            for (_, settings) in groups.iter_mut() {
+                settings.retain(|s| {
+                    !matches!(
+                        s.item,
+                        Item::Option(
+                            Opt::PadAdaptiveTriggers
+                                | Opt::PadLightbar
+                                | Opt::PadKeyboard
+                                | Opt::PadPlayInBackground
+                        )
+                    )
+                });
+            }
+            groups.retain(|(_, settings)| !settings.is_empty());
+        }
+    }
+    pages
 }
 
 /// The controller a player's game sees, from its own reader or the splitscreen router.
@@ -427,14 +392,12 @@ impl Item {
         match self {
             Item::Option(Opt::PadEnabled) => Some(c.enabled),
             Item::Option(Opt::PadVibration) => Some(c.vibration),
-            Item::Switch(Switch::BlockVibration) => Some(c.block_vibration),
-            Item::Switch(Switch::ImpulseTriggers) => Some(c.impulse_triggers),
             Item::Option(Opt::PadPlayInBackground) => Some(c.play_in_background),
             Item::Option(Opt::PadAdaptiveTriggers) => Some(c.adaptive_triggers),
-            Item::Option(Opt::PadFlickStick) => Some(c.flick_stick),
             Item::Option(Opt::PadInvertX) => Some(c.invert_x),
             Item::Option(Opt::PadInvertY) => Some(c.invert_y),
             Item::Option(Opt::PadCraftOnServers) => Some(c.craft_on_servers),
+            Item::Option(Opt::PadStickPrompt) => Some(c.stick_prompt),
             _ => None,
         }
     }
@@ -495,6 +458,7 @@ fn binding(action: &'static str, pad: &PadSettings, glyphs: Glyphs) -> Binding {
         capture: Capture::Pad(action),
         shown: Shown::Pad {
             glyph: Glyph::of(GlyphOf::Bound(action), pad, glyphs),
+            cancel: Glyph::menu(MenuJob::Start, glyphs),
         },
         shared,
         reset: if pad.is_default(action) {
@@ -527,12 +491,6 @@ fn row(setting: Setting, s: &Settings, context: &Context) -> Row<Item> {
                 ..Row::new(item, name, value).about(about)
             }
         }
-        Item::Switch(setting) => Row::new(
-            item,
-            lang::get(setting.caption()),
-            Value::Switch(setting.on(s)),
-        )
-        .about(about),
         Item::Bind(action) => {
             let name = lang::get(gamepad::action_caption(action));
             let value = Value::Binding(binding(action, &s.controller, context.glyphs));
@@ -572,7 +530,6 @@ impl Screen for ControllerScreen {
             id: page,
             name: lang::get(page.name()),
             about: lang::get(page.about()),
-            warning: None,
             groups: groups
                 .into_iter()
                 .map(|(name, settings)| Group {
@@ -594,10 +551,6 @@ impl Screen for ControllerScreen {
         match item {
             Item::Option(o) => {
                 o.cycle(s, back, self.framebuffer);
-                vec![Output::Event(Event::Changed)]
-            }
-            Item::Switch(setting) => {
-                setting.toggle(s);
                 vec![Output::Event(Event::Changed)]
             }
             Item::ResetBinds => {
@@ -631,7 +584,7 @@ impl Screen for ControllerScreen {
         let Item::Bind(action) = item else {
             return Vec::new();
         };
-        s.controller.reset_binding(action);
+        s.controller.bind(action, PadSettings::default_of(action));
         vec![Output::Event(Event::Changed)]
     }
     /// Whose profile these settings are, and the controller the game sees.
@@ -772,8 +725,6 @@ mod tests {
             Opt::PadGameplayGuide,
             Opt::PadCraftOnServers,
             Opt::PadVibration,
-            Opt::PadVibrationStrength,
-            Opt::PadImpulseStrength,
             Opt::PadPlayInBackground,
             Opt::PadAdaptiveTriggers,
             Opt::PadLightbar,
@@ -793,30 +744,6 @@ mod tests {
             Opt::PadRepeatInterval,
         ] {
             assert!(items.contains(&Item::Option(opt)), "{opt:?}");
-        }
-        for setting in [Switch::BlockVibration, Switch::ImpulseTriggers] {
-            assert!(items.contains(&Item::Switch(setting)), "{setting:?}");
-        }
-    }
-
-    /// A switch row ticks its pad setting and asks for the screen to save.
-    #[test]
-    fn a_switch_row_ticks_its_pad_setting() {
-        let mut s = Settings::default();
-        let mut ui = ui(Page::Device);
-        draw(&mut ui, &s, None);
-        for (item, read) in [
-            (
-                Item::Switch(Switch::BlockVibration),
-                (|s: &Settings| s.controller.block_vibration) as fn(&Settings) -> bool,
-            ),
-            (Item::Switch(Switch::ImpulseTriggers), |s: &Settings| {
-                s.controller.impulse_triggers
-            }),
-        ] {
-            let at = ui.point_at(&s, SIZE, item);
-            ui.click(&mut s, at, SIZE, false, false, false);
-            assert!(!read(&s) && ui.changed(), "{item:?}");
         }
     }
 
@@ -852,8 +779,8 @@ mod tests {
         assert!(!ui.changed());
     }
 
-    /// A press makes the host wait for a button; meanwhile the row is marked and the strip says
-    /// a click or a key cancels (no pad button is reserved, so Start stays bindable).
+    /// A press makes the host wait for a button; meanwhile the row is marked and the strip names
+    /// the button that cancels. Cancelled, it reads as before and nothing changed.
     #[test]
     fn a_binding_row_waits_for_a_button_and_cancelling_changes_nothing() {
         let mut s = Settings::default();
@@ -873,8 +800,9 @@ mod tests {
         let waiting = Some(Capture::Pad(JUMP));
         let shown = drawn(&mut ui, &s, waiting);
         assert!(shown.ends_with("> A <"), "{shown}");
+        let start = Glyph::menu(MenuJob::Start, Glyphs::default()).label();
         let said = strip(&mut ui, &s, waiting, jump).unwrap();
-        assert!(said.contains("cancels"), "{said}");
+        assert!(said.contains(start) && said.contains("cancels"), "{said}");
         // Another row's wait doesn't mark this one.
         let other = Some(Capture::Pad("key.sneak"));
         let unmarked = drawn(&mut ui, &s, other);
@@ -1042,44 +970,6 @@ mod tests {
     }
 
     #[test]
-    fn the_radial_reset_restores_the_current_sticks_valid_default() {
-        use gamepad::{RADIAL, RadialMode, RadialStick};
-        for stick in RadialStick::ALL {
-            let mut s = Settings::default();
-            s.controller.set_radial_stick(stick);
-            s.controller.radial_mode = RadialMode::Toggle;
-            s.controller.bind(RADIAL, Some(Button::LeftBumper));
-            s.controller.bind(JUMP, Some(Button::North));
-            let before = s.controller.clone();
-            let mut ui = ui(Page::Bindings);
-            let item = Item::Bind(RADIAL);
-            let (_, y) = ui.point_at(&s, SIZE, item);
-            let cols = Columns::of(SIZE.0, SIZE.1);
-            let on_reset = (cols.list_x + cols.list_w - 10.0, y);
-            assert_eq!(
-                ui.click(&mut s, on_reset, SIZE, false, false, false),
-                [CLICK, CHANGED]
-            );
-            let expected = (stick == RadialStick::Right).then_some(Button::DPadRight);
-            assert_eq!(s.controller.binding(RADIAL), expected, "{stick:?}");
-            assert!(matches!(
-                binding(RADIAL, &s.controller, ui.screen.context.glyphs).reset,
-                Reset::Default
-            ));
-            assert_eq!(s.controller.binding(JUMP), Some(Button::North));
-            assert_eq!(s.controller.radial_stick, stick);
-            assert_eq!(s.controller.radial_mode, before.radial_mode);
-            assert_eq!(s.controller.radial, before.radial);
-            assert_eq!(PadSettings::parse(&s.controller.serialize()), s.controller);
-            // Once reset, the same location is a binding row, not a working reset.
-            assert_eq!(
-                ui.click(&mut s, on_reset, SIZE, false, false, false),
-                [CLICK, Output::Bind(Capture::Pad(RADIAL))]
-            );
-        }
-    }
-
-    #[test]
     fn reading_rows_change_nothing_and_a_slider_steps_after_enter() {
         let mut s = Settings::default();
         let mut device = ui(Page::Device);
@@ -1097,20 +987,6 @@ mod tests {
         key(&mut general, &mut s, K::Enter);
         key(&mut general, &mut s, K::ArrowRight);
         assert!((s.controller.move_deadzone - deadzone - 0.01).abs() < 0.001);
-    }
-
-    /// A dead zone set by hand in the file, past the old slider's 50%, keeps its place on a nudge.
-    #[test]
-    fn a_wide_dead_zone_from_the_file_steps_from_where_it_is() {
-        let mut s = Settings {
-            controller: PadSettings::parse("lookDeadzone:0.8\n"),
-            ..Settings::default()
-        };
-        let mut general = ui(Page::General);
-        general.set_focus(Some(Target::Row(Item::Option(Opt::PadLookDeadzone))));
-        key(&mut general, &mut s, K::Enter);
-        key(&mut general, &mut s, K::ArrowLeft);
-        assert!((s.controller.look_deadzone - 0.79).abs() < 0.001);
     }
 
     /// Left and Right step a choice both ways, as `<` `>` show (#12332).

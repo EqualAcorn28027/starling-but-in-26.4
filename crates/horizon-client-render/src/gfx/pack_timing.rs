@@ -230,8 +230,6 @@ pub struct PassTiming {
     /// Whether timed frames are kept for `take_frames`.
     keep_frames: bool,
     frames: VecDeque<TimedFrame>,
-    /// The timed frame in flight was drawn before `clear_samples`: read back, not recorded.
-    stale: bool,
 }
 
 impl PassTiming {
@@ -288,7 +286,6 @@ impl PassTiming {
             gap: Duration::ZERO,
             timed_at: None,
             keep_frames: false,
-            stale: false,
             frames: VecDeque::new(),
         })
     }
@@ -355,16 +352,6 @@ impl PassTiming {
         self.keep_frames = on;
     }
 
-    /// Forgets every pass's times, so the medians hold only what runs from now on: a pass that
-    /// stopped running (vanilla's after a pack loaded) kept its last window for good.
-    pub fn clear_samples(&mut self) {
-        // A frame still on its way back holds times from before: it would put them back.
-        self.stale = matches!(self.stage, Stage::Running(_) | Stage::Reading(..));
-        self.samples.clear();
-        self.part_samples.clear();
-        self.counter_samples.clear();
-    }
-
     /// The frames timed since the last call, oldest first.
     pub fn take_frames(&mut self) -> Vec<TimedFrame> {
         self.frames.drain(..).collect()
@@ -398,11 +385,7 @@ impl PassTiming {
             }
             Stage::Reading(mapped, bytes) if mapped.load(Ordering::Acquire) => {
                 let bytes = *bytes;
-                if std::mem::take(&mut self.stale) {
-                    self.read.unmap();
-                } else {
-                    self.collect(bytes);
-                }
+                self.collect(bytes);
                 self.stage = Stage::Idle;
             }
             _ => {}
@@ -648,6 +631,24 @@ impl PassTiming {
         }
     }
 
+    /// Bounded distributions of the same completed queries used by the overlay.
+    /// Reuses the existing 15-sample window; adds no GPU queries or waits.
+    pub fn distributions(&self) -> serde_json::Value {
+        self.samples
+            .iter()
+            .take(CAPACITY as usize)
+            .filter(|(_, v)| !v.is_empty())
+            .map(|(name, values)| {
+                let mut values: Vec<_> = values.iter().copied().collect();
+                values.sort_by(f32::total_cmp);
+                let at =
+                    |p: usize| values[(values.len() * p).div_ceil(100).clamp(1, values.len()) - 1];
+                serde_json::json!({"stage":name, "p50_ms":at(50), "p95_ms":at(95), "p99_ms":at(99),
+                "max_ms":values.last(), "samples":values.len(), "window_samples":WINDOW})
+            })
+            .collect::<Vec<_>>()
+            .into()
+    }
     /// Files the counters of the counters frame just read (`words` are the whole readback).
     fn collect_counters(&mut self, words: &[u64]) {
         let first = (TIMESTAMP_BYTES / 8) as usize;
@@ -806,7 +807,6 @@ fn calibrate_fragment_unit(device: &wgpu::Device, queue: &wgpu::Queue) -> Option
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
-            texture_binding_view_dimension: None,
         })
         .create_view(&Default::default());
     let queries = device.create_query_set(&wgpu::QuerySetDescriptor {
@@ -1491,21 +1491,19 @@ mod tests {
 }";
 
     fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
-        let adapter = crate::gfx::test_gpu::adapter()?;
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
         let needed =
             wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES;
         if !adapter.features().contains(needed) {
-            crate::gfx::test_gpu::skip_or_fail("adapter lacks timestamp queries inside passes");
             return None;
         }
         eprintln!("pass parts on {}", adapter.get_info().name);
-        crate::gfx::test_gpu::request_device(
-            &adapter,
-            &wgpu::DeviceDescriptor {
-                required_features: needed,
-                ..Default::default()
-            },
-        )
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: needed,
+            ..Default::default()
+        }))
+        .ok()
     }
 
     /// The pass's median and its parts' medians after 20 timed frames of light, heavy, light2.
@@ -1612,26 +1610,22 @@ mod tests {
     const SIDE: u32 = 64;
 
     fn stats_device() -> Option<(wgpu::Device, wgpu::Queue)> {
-        let adapter = crate::gfx::test_gpu::adapter()?;
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
         let needed = wgpu::Features::TIMESTAMP_QUERY
             | wgpu::Features::PIPELINE_STATISTICS_QUERY
             | wgpu::Features::SHADER_EARLY_DEPTH_TEST;
         if adapter.get_info().backend != wgpu::Backend::Vulkan
             || !adapter.features().contains(needed)
         {
-            crate::gfx::test_gpu::skip_or_fail(
-                "adapter lacks Vulkan pipeline statistics and timestamp queries",
-            );
             return None;
         }
         eprintln!("pass counters on {}", adapter.get_info().name);
-        crate::gfx::test_gpu::request_device(
-            &adapter,
-            &wgpu::DeviceDescriptor {
-                required_features: needed,
-                ..Default::default()
-            },
-        )
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: needed,
+            ..Default::default()
+        }))
+        .ok()
     }
 
     struct Scene {
@@ -1657,7 +1651,6 @@ mod tests {
                         format,
                         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                         view_formats: &[],
-                        texture_binding_view_dimension: None,
                     })
                     .create_view(&Default::default())
             };
@@ -1865,25 +1858,22 @@ mod tests {
     #[ignore = "daily"]
     fn stages_split_a_render_pass_in_a_plain_frame_and_kept_frames_hold_them() {
         let _gpu = crate::gfx::test_gpu::lock();
-        let Some(adapter) = crate::gfx::test_gpu::adapter() else {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
             return;
         };
         let needed = wgpu::Features::TIMESTAMP_QUERY
             | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES
             | wgpu::Features::SHADER_EARLY_DEPTH_TEST;
         if !adapter.features().contains(needed) {
-            crate::gfx::test_gpu::skip_or_fail("no GPU with timestamps inside passes");
+            eprintln!("no GPU with timestamps inside passes: skipped");
             return;
         }
-        let Some((device, queue)) = crate::gfx::test_gpu::request_device(
-            &adapter,
-            &wgpu::DeviceDescriptor {
-                required_features: needed,
-                ..Default::default()
-            },
-        ) else {
-            return;
-        };
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: needed,
+            ..Default::default()
+        }))
+        .unwrap();
         device.on_uncaptured_error(std::sync::Arc::new(|e| panic!("{e}")));
         let scene = Scene::new(&device);
         let mut timing = PassTiming::new(&device, &queue).unwrap();
@@ -1923,54 +1913,5 @@ mod tests {
         let staged: f32 = f.parts[0].1.iter().map(|p| p.1).sum();
         assert!(staged <= world * 1.001, "{staged} > {world}");
         assert!(timing.take_frames().is_empty());
-
-        timing.clear_samples();
-        assert!(timing.medians().is_empty());
-        assert!(timing.part_medians().is_empty());
-        assert!(timing.counter_medians().is_empty());
-    }
-
-    /// A reset while a timed frame is on its way back: its times stay out of the medians once
-    /// it is read, and the frames after it are recorded.
-    #[test]
-    #[ignore = "daily"]
-    fn a_reset_leaves_out_the_frame_in_flight_and_records_the_next() {
-        let _gpu = crate::gfx::test_gpu::lock();
-        let Some(adapter) = crate::gfx::test_gpu::adapter() else {
-            return;
-        };
-        let needed = wgpu::Features::TIMESTAMP_QUERY
-            | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES
-            | wgpu::Features::SHADER_EARLY_DEPTH_TEST;
-        if !adapter.features().contains(needed) {
-            crate::gfx::test_gpu::skip_or_fail("no GPU with timestamps inside passes");
-            return;
-        }
-        let Some((device, queue)) = crate::gfx::test_gpu::request_device(
-            &adapter,
-            &wgpu::DeviceDescriptor {
-                required_features: needed,
-                ..Default::default()
-            },
-        ) else {
-            return;
-        };
-        device.on_uncaptured_error(std::sync::Arc::new(|e| panic!("{e}")));
-        let scene = Scene::new(&device);
-        let mut timing = PassTiming::new(&device, &queue).unwrap();
-        timing.gap = std::time::Duration::ZERO;
-        let frame = |timing: &mut PassTiming, name: &str| {
-            timing.begin(&device, &queue);
-            let mut encoder = device.create_command_encoder(&Default::default());
-            drop(scene.pass(&mut encoder, timing.writes(name)));
-            finish(timing, &device, &queue, encoder);
-        };
-        frame(&mut timing, "Before");
-        timing.clear_samples();
-        for _ in 0..6 {
-            frame(&mut timing, "After");
-        }
-        let names: Vec<String> = timing.medians().into_iter().map(|m| m.0).collect();
-        assert_eq!(names, ["After"]);
     }
 }

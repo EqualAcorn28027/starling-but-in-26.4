@@ -84,7 +84,6 @@ handler!(
     "ResourceHandler<FluidResource>"
 );
 handler!(dyn EnergyHandler, "EnergyHandler");
-handler!(dyn KineticHandler, "KineticHandler");
 handler!(dyn ItemStorage, "ItemStorage");
 handler!(
     dyn BlockCapabilityProvider<dyn ResourceHandler<ItemResource>>,
@@ -97,10 +96,6 @@ handler!(
 handler!(
     dyn BlockCapabilityProvider<dyn EnergyHandler>,
     "BlockCapabilityProvider<dyn EnergyHandler>"
-);
-handler!(
-    dyn BlockCapabilityProvider<dyn KineticHandler>,
-    "BlockCapabilityProvider<dyn KineticHandler>"
 );
 handler!(
     dyn BlockCapabilityProvider<dyn ItemStorage>,

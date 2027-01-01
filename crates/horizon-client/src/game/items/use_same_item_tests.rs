@@ -1,5 +1,5 @@
 //! `LivingEntity.updatingUsingItem` and `releaseUsingItem` go on only while the
-//! hand holds the item the use began with (`ItemStack.isSameItem`), as arismoko/horizon#3211 asks.
+//! hand holds the item the use began with (`ItemStack.isSameItem`), as #3211 asks.
 use super::item_use::interact_vibration_tests::with_game;
 use super::*;
 
@@ -37,7 +37,7 @@ fn arrows(game: &Game<'_>) -> u32 {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "requires prepared resources"]
 fn a_bow_put_in_place_of_the_apple_stops_the_use() {
     let lines = eating(5, |game| {
         *game.held_mut() = Some(ItemStack::new("minecraft:bow", 1));
@@ -51,7 +51,7 @@ fn a_bow_put_in_place_of_the_apple_stops_the_use() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "requires prepared resources"]
 fn replacing_the_apple_with_air_stops_the_use() {
     let lines = eating(5, |game| {
         assert!(game.run_command("item replace entity @s weapon.mainhand with air"));
@@ -62,7 +62,7 @@ fn replacing_the_apple_with_air_stops_the_use() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "requires prepared resources"]
 fn clearing_the_apple_ends_the_use_silently() {
     let lines = eating(5, |game| {
         assert!(game.run_command("clear @s minecraft:golden_apple"));
@@ -72,26 +72,8 @@ fn clearing_the_apple_ends_the_use_silently() {
     assert!(lines.is_empty(), "{lines:?}");
 }
 
-/// Dropping the whole stack being eaten: `split` empties the stack the use
-/// aliases, so `ServerPlayer.drop` stops the use itself, in the drop — the
-/// finish vibration fires there, unlike `/clear` above.
 #[test]
-#[ignore = "daily"]
-fn dropping_the_apple_being_eaten_finishes_with_a_vibration() {
-    let lines = eating(5, |game| {
-        game.attack_ticks = 100;
-        game.drop_held(true);
-        assert!(game.held().is_none(), "the whole stack left the hand");
-        assert_eq!(game.attack_ticks, 0, "the drop resets the attack ticker");
-        assert!(game.using.is_none(), "the drop itself ends the use");
-        game.tick_using();
-        assert!(game.using.is_none());
-    });
-    assert_eq!(lines, [FINISH]);
-}
-
-#[test]
-#[ignore = "daily"]
+#[ignore = "requires prepared resources"]
 fn another_apple_stack_goes_on_with_the_use() {
     eating(5, |game| {
         assert!(game.run_command("item replace entity @s weapon.mainhand with golden_apple 3"));
@@ -105,7 +87,7 @@ fn another_apple_stack_goes_on_with_the_use() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "requires prepared resources"]
 fn releasing_right_after_a_bow_replaced_the_apple_fires_nothing() {
     let lines = eating(20, |game| {
         *game.held_mut() = Some(ItemStack::new("minecraft:bow", 1));
@@ -118,7 +100,7 @@ fn releasing_right_after_a_bow_replaced_the_apple_fires_nothing() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "requires prepared resources"]
 fn a_command_putting_the_apple_back_keeps_the_use() {
     let lines = eating(5, |game| {
         // A mod's raw write puts a bow in; the command puts an apple back

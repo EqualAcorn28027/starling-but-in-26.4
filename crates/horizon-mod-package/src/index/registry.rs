@@ -51,12 +51,6 @@ pub struct Entry {
     /// by login and always waits for a reviewer.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub owner_ids: Vec<u64>,
-    /// The primary project this package is grouped under as a companion
-    /// ([`Project::companion_of`]), or None for a primary project. The
-    /// primary must be listed by an owner in common, checked when the
-    /// index is built ([`Index::check`]).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub companion_of: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub license: String,
     /// Defaults to the repository's address.
@@ -188,15 +182,6 @@ impl Entry {
         }
         if self.owners.is_empty() {
             errors.push(format!("{id}: needs at least one owner (a GitHub login)"));
-        }
-        if let Some(primary) = &self.companion_of {
-            if !valid_id(primary) {
-                errors.push(format!(
-                    "{id}: companion_of {primary:?} is not [a-z0-9_]{{1,64}}"
-                ));
-            } else if primary == id {
-                errors.push(format!("{id}: companion_of is its own id"));
-            }
         }
         // Once an entry records IDs, only they make an owner: a login added to `owners` alone would
         // silently not be one (and be refused while listed). Both lists name the same accounts.
@@ -415,7 +400,6 @@ pub fn project(entry: &Entry, src: &Sources) -> Result<Project, Vec<String>> {
         tags: entry.tags.clone(),
         screenshots,
         key: entry.key.as_ref().map(|k| k.trim().to_owned()),
-        companion_of: entry.companion_of.clone(),
         versions,
         downloads: 0,
         stars: 0,
@@ -534,10 +518,9 @@ fn version_at(
         changelog: v.changelog.clone(),
         api: facts.api,
         side: facts.side,
-        capabilities: facts.capabilities.into(),
+        capabilities: facts.capabilities,
         game: v.game.clone(),
         requires: facts.requires,
-        dependencies: facts.dependencies,
         file: File {
             url,
             name: v.file.clone(),
@@ -681,7 +664,6 @@ pub fn build(src: &Sources) -> Result<Index, Vec<String>> {
         generated: src.generated.clone(),
         projects,
         revoked,
-        left_out: Vec::new(),
     };
     let local = src.release.starts_with("file:///");
     index.check_with(local).map_err(|e| vec![e])?;
@@ -798,14 +780,6 @@ pub fn review_with_revoked(
                 old.id,
                 ids(&old.owner_ids),
                 ids(&new.owner_ids)
-            ));
-        }
-        if new.companion_of != old.companion_of {
-            r.notes.push(format!(
-                "{}: its companion group {} -> {}: check the entries share an owner",
-                old.id,
-                old.companion_of.as_deref().unwrap_or("(none)"),
-                new.companion_of.as_deref().unwrap_or("(none)")
             ));
         }
         if new.key != old.key {

@@ -36,9 +36,6 @@ use winit::{
     window::{Window, WindowId},
 };
 
-#[path = "../fixtures/celestial_sky.rs"]
-mod celestial_sky;
-
 /// The HUD's scale: the window's own, no forced Unicode font.
 const GUI: client::hud::GuiScale = client::hud::GuiScale {
     requested: 0,
@@ -142,9 +139,6 @@ fn install_mod() {
         hand_drawn: |_| {},
         render_needs: |_| {},
         world_drawn_hooked: || false,
-        hand_drawn_hooked: || false,
-        world_clouds: |_| {},
-        world_clouds_hooked: || false,
     });
 }
 
@@ -256,18 +250,8 @@ fn fixture(window: Arc<Window>) -> Result<(), Box<dyn std::error::Error>> {
     let out = std::env::args().nth(1).ok_or("output directory required")?;
     let out = Path::new(&out);
     std::fs::create_dir_all(out)?;
-    let celestial = std::env::args().any(|a| a == "--celestial");
-    if celestial {
-        celestial_sky::install();
-    } else {
-        install_mod();
-    }
+    install_mod();
     let white = [255; 16 * 16 * 4];
-    let atlas = if celestial {
-        celestial_sky::atlas()
-    } else {
-        white
-    };
     let zero = [0; 4];
     let mut renderer = pollster::block_on(Renderer::new(
         window,
@@ -278,7 +262,7 @@ fn fixture(window: Arc<Window>) -> Result<(), Box<dyn std::error::Error>> {
         1,
         &[],
         &[],
-        (&atlas, 16, 16),
+        (&white, 16, 16),
         (&zero, 1, 1),
         (&zero, 1, 1),
         (&zero, 1),
@@ -287,15 +271,11 @@ fn fixture(window: Arc<Window>) -> Result<(), Box<dyn std::error::Error>> {
         None,
         GraphicsApi::Vulkan,
         false,
-        (true, false),
+        true,
         &client::graphics::Graphics::default(),
         Default::default(),
         Default::default(),
     ))?;
-    if celestial {
-        celestial_sky::check(&mut renderer, out);
-        return Ok(());
-    }
     if std::env::args().any(|a| a == "--bench") {
         return bench(&mut renderer, out);
     }
@@ -928,18 +908,15 @@ fn fixture_frame(hud: &HudBatch) -> Frame<'_> {
         bob: glam::Mat4::IDENTITY,
         spin: glam::Mat4::IDENTITY,
         sky: client::environment::Sky::default(),
-        celestial_visibility: Default::default(),
         shadow_scene_revision: (0, 0),
         shadow_cache: false,
         distance: 128.0,
         detail_distance: 128.0,
-        world_warp: None,
         depth_far: 1000.0,
         underwater: false,
         water_plane: None,
         cave_culling: false,
         title: false,
-        gui_only: false,
         sky_blocked: false,
         skybox: false,
         end_sky: false,
@@ -952,7 +929,7 @@ fn fixture_frame(hud: &HudBatch) -> Frame<'_> {
         outline: Vec::new(),
         outline_after_terrain: false,
         outline_high_contrast: false,
-        look: Default::default(),
+        pvp: Default::default(),
         debug_lines: &[],
         debug_lines_on_top: &[],
         debug_crosshair: &[],
@@ -998,5 +975,6 @@ fn fixture_frame(hud: &HudBatch) -> Frame<'_> {
         chunk_fade: 0.0,
         post_effects: client::post_chain::Request::none(),
         menu_blur: None,
+        menu_blur_cache: false,
     }
 }

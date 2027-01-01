@@ -16,20 +16,6 @@ for spawners). An explicit global override is applied as given. `block_drops` se
 Level and mob breaks use the shared resource-drop path. A canceled player break
 or a break that does not harvest produces no award.
 
-`block_drops(level, event)` hears the drops after that. Besides the breaking
-player's UUID (`breaker`) and the `tool`, it carries `breaker_entity`, the
-entity that broke the block (the player, or the mob whose own break of it is
-running: a ravager's), and `block_entity`, the block's block entity.
-`breaker_entity` is not set when no entity broke the block (a piston, water, a
-neighbour update, `/setblock destroy`) or for explosions. `block_entity` is set
-whenever the block has one at that moment, whoever broke it, and not for
-explosions, whose blocks are gone before the event. A player's break removes the
-block entity from the world first, so its saved data, taken before the removal
-(its `CustomName` too: copy a chest's name onto its drop), is held through the
-event: `level.block_entity_data(entity)` reads it and, as with `exp_drop`, a
-stale handle is refused. The data is released when the event ends, also if a
-listener panics; keep nothing from it but what you copied.
-
 ## Explosions
 
 `on_block_exploded(host, event)` runs before the engine removes each destroyed
@@ -105,25 +91,17 @@ TNT block the blast reaches primes, owned by the causing entity.
 
 `fire` lights about a third of the air above solid blocks in reach, whatever the
 interaction, `None` included. The steps run in vanilla's order:
-`explosion_start` (which may cancel it), `explosion_positions` (which may
-supply the block positions instead of the ray walk), the blocks the rays reach,
+`explosion_start` (which may cancel it), the blocks the rays reach,
 `explosion_detonate`, entity damage and knockback, the blocks, the fire, then
 what players hear and see. A blast set off inside another blast's hook keeps
 its own source and cause and leaves the other blast's as they were.
 
-Vanilla has no radius limit (its biggest blasts are 6 and 7), but a mod's blast takes a radius of at most 64; more is refused with `InvalidBlast`. A blast casts 1352 rays whatever its
+There is no radius limit, as in vanilla. A blast casts 1352 rays whatever its
 radius; their steps grow with the radius and the distinct positions they find
 roughly with its cube, so a big blast costs what it finds (a ray of a radius-48
 blast takes up to about 280 steps). A radius of 0 or below finds no blocks and
 hurts no one, but `explosion_start` still hears it and players still see it;
 `explosion_detonate` only runs from a radius of 0.00001.
-
-A listener at `explosion_positions` receives the same `ExplosionStart` as
-`explosion_start` and may take over the walk: fill the event's
-`blocks` and return `Flow::Cancel`, and the blast uses exactly those positions
-(each once, inside the build height and coordinate range), skipping the rays,
-their resistance reads and their random draws. `Flow::Continue` keeps vanilla's
-positions. This is how a Carpet-style optimized explosion supplies its own.
 
 ### Damage type, calculator and effects
 
@@ -177,7 +155,7 @@ total, past 2,147,483,647 is refused.
 | `ExplodeError` | When |
 | --- | --- |
 | `Unavailable` | A client, a parked level or a stale handle, a `source` that is stale, names no entity or is a player in another level, a centre in a chunk that isn't loaded |
-| `InvalidBlast` | A centre outside the world or not finite, a radius over 64 or one that isn't finite, a knockback multiplier that isn't finite |
+| `InvalidBlast` | A centre outside the world or not finite, a radius or knockback multiplier that isn't finite |
 | `UnknownDamageType` | A damage type that isn't registered |
 | `UnknownBlockTag` | An `immune_blocks` that names no block tag |
 | `InvalidParticle` | A particle that isn't a particle type taking no options, a block particle with a weight of 0 or a scaling or speed that isn't finite, or a weight or total of weights past 2,147,483,647 |

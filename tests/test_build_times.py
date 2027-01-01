@@ -11,7 +11,6 @@ from pathlib import Path
 from unittest import mock
 
 from tools import build_times as bt
-from tests.environment import patched_environment
 
 # The UNIT_DATA cargo 1.99.1 wrote for a workspace of a (lib) <- b (lib) <- c (bin with a build script).
 # `c` bin waited for the build script's run, which waited for the build script: that chain decided the end.
@@ -55,10 +54,6 @@ class TimingsTests(unittest.TestCase):
         self.assertIsNone(bt.parse_timings("<html>no data</html>"))
         self.assertIsNone(bt.parse_timings("const UNIT_DATA = [ {oops"))
         self.assertEqual(bt.parse_timings(page([])), [])
-
-    def test_non_finite_timings_are_rejected_instead_of_written_as_invalid_json(self):
-        self.assertIsNone(bt.parse_timings(page([{"i": 0, "name": "a", "start": 0, "duration": float("nan")}])))
-        self.assertIsNone(bt.parse_timings(page([{"i": 0, "name": "a", "start": float("inf"), "duration": 1.0}])))
 
     def test_critical_path_follows_what_each_unit_waited_for(self):
         path = bt.critical_path(REAL_UNITS)
@@ -233,13 +228,14 @@ class RunTests(unittest.TestCase):
             "edit_units": [unit(0, "horizon-items", 0, 1.5, unblocks=[1]), unit(1, "horizon-client", 1.5, 2.0, target=' x "bin"')],
         }
         self.write_state()
-        patches = [patched_environment({"FAKE_CARGO_STATE": str(self.state_path)}),
+        patches = [mock.patch.dict(os.environ, {"FAKE_CARGO_STATE": str(self.state_path)}),
                    mock.patch.object(bt, "other_build_processes", return_value=[]),
                    mock.patch.object(bt, "cpu_busy_percent", return_value=1.0),
                    mock.patch.object(bt, "machine_info", return_value={"os": "linux", "cpu": "Test CPU", "cpu_threads": 8,
                                                                        "ram_mb": 16384, "os_version": "x", "arch": "x86_64"})]
         for p in patches:
-            self.enterContext(p)
+            p.start()
+            self.addCleanup(p.stop)
         for key in ("CARGO_BUILD_JOBS", "CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "RUSTC_WRAPPER", "CARGO_INCREMENTAL"):
             os.environ.pop(key, None)
 
@@ -298,7 +294,7 @@ class RunTests(unittest.TestCase):
         self.assertTrue(any(c["args"][0] == "fetch" for c in map(json.loads, self.calls.read_text().splitlines())))
 
     def test_jobs_come_from_the_environment_when_not_given(self):
-        with patched_environment({"CARGO_BUILD_JOBS": "4"}):
+        with mock.patch.dict(os.environ, {"CARGO_BUILD_JOBS": "4"}):
             _, report, _, _ = self.report("--profiles", "dev", "--only", "cold")
         self.assertEqual(report["jobs"], {"jobs": "4", "source": "CARGO_BUILD_JOBS"})
         self.assertEqual(report["environment"]["CARGO_BUILD_JOBS"], "4")
@@ -472,7 +468,7 @@ class RunTests(unittest.TestCase):
         mine = Path(self.tmp.name, "my-target")
         mine.mkdir()
         (mine / "keep.txt").write_text("precious")
-        with patched_environment({"CARGO_TARGET_DIR": str(mine)}):
+        with mock.patch.dict(os.environ, {"CARGO_TARGET_DIR": str(mine)}):
             _, report, _, _ = self.report("--profiles", "dev", "--only", "cold")
         self.assertEqual(sorted(p.name for p in mine.iterdir()), ["keep.txt"])
         build = self.builds()[0]

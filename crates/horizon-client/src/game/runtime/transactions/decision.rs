@@ -12,10 +12,7 @@
 use super::After as Effect;
 use horizon_client::items::ItemStack;
 use mod_api::{EntityRef, WorldEpoch};
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex, PoisonError},
-};
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 #[path = "menu_owner.rs"]
 mod menu_owner;
@@ -104,14 +101,14 @@ struct MenuInner {
 #[derive(Clone)]
 pub(in crate::game) struct Menu {
     id: MenuId,
-    inner: Arc<Mutex<MenuInner>>,
+    inner: Rc<RefCell<MenuInner>>,
 }
 
 impl Menu {
     pub(in crate::game) fn new(state: MenuState) -> Self {
         Self {
             id: MenuId::fresh(),
-            inner: Arc::new(Mutex::new(MenuInner {
+            inner: Rc::new(RefCell::new(MenuInner {
                 epoch: Generation::default(),
                 state,
             })),
@@ -119,11 +116,7 @@ impl Menu {
     }
 
     pub(in crate::game) fn read<R>(&self, f: impl FnOnce(&MenuState) -> R) -> R {
-        f(&self
-            .inner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .state)
+        f(&self.inner.borrow().state)
     }
 
     /// Journal before granting write access; even an equal or panicking write
@@ -134,7 +127,7 @@ impl Menu {
         f: impl FnOnce(&mut MenuState) -> R,
     ) -> R {
         host.journal().keep(self);
-        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut inner = self.inner.borrow_mut();
         inner.epoch.advance();
         f(&mut inner.state)
     }
@@ -407,7 +400,7 @@ impl<H: ActionHost> ActionTarget<H> for Menu {
     }
 
     fn capture(&self, _host: &H) -> Result<Reads, Outcome> {
-        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let inner = self.inner.borrow();
         Ok(Reads {
             epoch: inner.epoch,
             menu: inner.state.clone(),
@@ -427,7 +420,7 @@ impl<H: ActionHost> ActionTarget<H> for Menu {
     }
 
     fn validate(&self, _host: &H, reads: &Reads) -> Result<(), Outcome> {
-        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let inner = self.inner.borrow();
         validate_state(&inner.state).map_err(Outcome::InvalidInput)?;
         if inner.state.instance != reads.menu.instance {
             return Err(Outcome::Stale(StaleReason::MenuInstance));

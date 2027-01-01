@@ -1,6 +1,4 @@
 //! Connection epochs and main-executor barriers, independent of gameplay ownership.
-mod payload_queue;
-pub(super) use payload_queue::PayloadTurn;
 #[cfg(test)]
 mod tests;
 use super::{Local, Peer, Side};
@@ -11,15 +9,12 @@ use std::sync::{
     Arc, Condvar, Mutex,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::{Duration, Instant};
 
 /// A frozen phase of one connection. Work carries this identity, not just a reused player id.
 pub struct Epoch {
     pub peer: Arc<Peer>,
     pub phase: Phase,
     active: AtomicBool,
-    /// Whether an engine send to this epoch was already refused and logged.
-    engine_refused: AtomicBool,
     publication: Mutex<()>,
     pending: Mutex<usize>,
     drained: Condvar,
@@ -30,7 +25,6 @@ impl Epoch {
             peer,
             phase,
             active: AtomicBool::new(true),
-            engine_refused: AtomicBool::new(false),
             publication: Mutex::new(()),
             pending: Mutex::new(0),
             drained: Condvar::new(),
@@ -38,19 +32,6 @@ impl Epoch {
     }
     pub fn active(&self) -> bool {
         self.active.load(Ordering::Acquire)
-    }
-    /// Resolve local authority, phase, direction and peer support for this epoch.
-    pub fn can_send(&self, id: &mod_api::PayloadId) -> Result<(), PayloadSendError> {
-        self.peer.can_send(self.phase, id)
-    }
-    /// Whether this epoch's peer negotiated sending on `id` in the current phase and direction.
-    pub fn sends(&self, id: &str) -> bool {
-        self.active() && self.peer.send_refusal(self.phase, id).is_none()
-    }
-    /// True the first time an engine send to this epoch is refused, so its refusal is
-    /// logged once per connection incarnation.
-    pub fn first_engine_refusal(&self) -> bool {
-        !self.engine_refused.swap(true, Ordering::AcqRel)
     }
     /// Atomically publish against invalidation. The closure may only perform nonblocking
     /// queue publication, never user callbacks, waits or connection-state operations.
@@ -102,25 +83,12 @@ struct Current {
     closed: bool,
     epoch: Option<Arc<Epoch>>,
     player: Option<PlayerRef>,
-    /// Preserved across `close()` so disconnect hooks can still read it; cleared on
-    /// `begin_configuration()` for reconfiguration.
-    connection_type: Option<mod_api::ConnectionType>,
 }
 /// Physical-connection retained ingress capacity. Moving this lease between queues
 /// preserves its reservation; dropping it refunds capacity, independent of epochs.
 pub struct IngressLease {
     _permit: byte_channel::Permit<()>,
     pub(super) owned_bytes: usize,
-    received: Instant,
-}
-pub(super) const PAYLOAD_DEADLINE: Duration =
-    Duration::from_millis(2 * horizon_mod_runtime::MAX_GUEST_CALL_BUDGET_MILLIS);
-impl IngressLease {
-    /// A retained payload may wait longer than the VM's largest (30 s) load call,
-    /// but never extend its deadline by moving between receiving queues.
-    pub(super) fn expired(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.received) >= PAYLOAD_DEADLINE
-    }
 }
 // Four slots cover Vec's initial growth and later geometric staging. Provider
 // queue storage is separately charged by the typed ingress channel. This charge
@@ -141,9 +109,6 @@ pub struct Connection {
     current: Mutex<Current>,
     ingress: byte_channel::Sender<()>,
     _ingress_receiver: byte_channel::Receiver<()>,
-    payloads: Mutex<payload_queue::PayloadQueue>,
-    payload_ready: Condvar,
-    payload_pending: AtomicBool,
 }
 impl Connection {
     #[cfg(any(test, feature = "test-payload-probe"))]
@@ -177,16 +142,12 @@ impl Connection {
         Arc::new(Self {
             ingress,
             _ingress_receiver: receiver,
-            payloads: Mutex::default(),
-            payload_ready: Condvar::new(),
-            payload_pending: AtomicBool::new(false),
             local,
             side,
             current: Mutex::new(Current {
                 closed: false,
                 epoch: None,
                 player: None,
-                connection_type: None,
             }),
         })
     }
@@ -206,7 +167,6 @@ impl Connection {
             .map(|permit| IngressLease {
                 _permit: permit,
                 owned_bytes,
-                received: Instant::now(),
             })
             .map_err(|e| match e {
                 byte_channel::ReserveError::Full => PayloadSendError::Backpressure,
@@ -229,46 +189,14 @@ impl Connection {
     pub fn epoch(&self) -> Option<Arc<Epoch>> {
         self.current.lock().unwrap().epoch.clone()
     }
-    pub fn connection_type(&self) -> Option<mod_api::ConnectionType> {
-        self.current.lock().unwrap().connection_type
-    }
     /// The I/O executor starts a fresh configuration before accepting application bytes.
     pub fn begin_configuration(&self) {
-        let mut current = self.current.lock().unwrap();
-        current.connection_type = None;
-        let old = current.epoch.take();
-        drop(current);
-        if let Some(old) = old {
+        if let Some(old) = self.current.lock().unwrap().epoch.take() {
             old.invalidate();
         }
-        self.clear_payloads();
     }
     pub fn accept(&self, entries: &[Entry]) -> Result<(), String> {
-        self.accept_marked(entries, false, true)
-    }
-    pub fn accept_negotiated(
-        &self,
-        entries: &[Entry],
-        peer_negotiated: bool,
-    ) -> Result<(), String> {
-        self.accept_marked(entries, false, peer_negotiated)
-    }
-    /// `silent`: the peer is a Horizon server that never negotiated (`Peer::silent`).
-    /// `peer_negotiated`: true only when `horizon:payloads` negotiation actually matched.
-    pub fn accept_marked(
-        &self,
-        entries: &[Entry],
-        silent: bool,
-        peer_negotiated: bool,
-    ) -> Result<(), String> {
-        let connection_type = if peer_negotiated {
-            mod_api::ConnectionType::Horizon
-        } else {
-            mod_api::ConnectionType::Other
-        };
         let mut peer = self.local.freeze(entries, self.side)?;
-        peer.connection_type = connection_type;
-        peer.silent = silent;
         let bytes = peer.owned_snapshot_bytes();
         let physical = self
             .reserve_ingress(bytes)
@@ -286,7 +214,6 @@ impl Connection {
         if current.closed {
             return Err("payload connection disconnected".into());
         }
-        current.connection_type = Some(connection_type);
         if let Some(old) = current
             .epoch
             .replace(Epoch::new(peer, Phase::Configuration))
@@ -333,8 +260,6 @@ impl Connection {
         if let Some(old) = current.epoch.take() {
             old.invalidate();
         }
-        drop(current);
-        self.clear_payloads();
     }
 }
 impl Drop for Connection {

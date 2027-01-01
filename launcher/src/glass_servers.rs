@@ -31,9 +31,7 @@ impl Launcher {
     pub(super) fn glass_servers_page(&mut self, cx: &mut Context<Self>) -> Div {
         let head = glass_ui::page_head(
             tr("Servers"),
-            tr(
-                "Host a world for your friends with buttons and no commands. The same program runs on a rented server too.",
-            ),
+            tr("Host a world for your friends with buttons and no commands. The same program runs on a VPS."),
         );
         // The mockup always shows a server: the open one, else the first.
         if self.servers.open.is_none() {
@@ -156,7 +154,7 @@ impl Launcher {
             panel.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 match servers::Api::open(&d).map(|a| a.panel_link()) {
                     Some(Ok(url)) => cx.open_url(&url),
-                    Some(Err(e)) => this.servers.set_problem(Problem::plain(e)),
+                    Some(Err(e)) => this.servers.problem = Some(Problem::plain(e)),
                     None => {}
                 }
                 cx.notify();
@@ -167,7 +165,6 @@ impl Launcher {
         let folder = dir.to_path_buf();
         corner = corner.child(
             ui::icon_button("server-folder", "folder-01", 32., 17., 10., false, &t)
-                .tooltip(ui::tip(tr("Open the server's folder")))
                 .on_click(move |_, _, cx| crate::glass_toast::open(cx, &folder)),
         );
         // Start, or Restart and Stop.
@@ -237,7 +234,7 @@ impl Launcher {
                     .gap(px(8.))
                     .child(ui::dot(tone(&status)))
                     .child(
-                        ui::tabular(ui::text(13., FontWeight::NORMAL, ink::SOFT))
+                        ui::text(13., FontWeight::NORMAL, ink::SOFT)
                             .line_height(px(19.5))
                             .child(state),
                     ),
@@ -266,7 +263,7 @@ impl Launcher {
                                     .child(name),
                             )
                             .child(
-                                ui::tabular(ui::text(14., FontWeight::NORMAL, ink::BODY))
+                                ui::text(14., FontWeight::NORMAL, ink::BODY)
                                     .mt(px(12.))
                                     .line_height(px(21.))
                                     .truncate()
@@ -360,7 +357,7 @@ impl Launcher {
                     button("problem-dismiss", "Dismiss", Kind::Ghost, &t)
                         .h(px(32.))
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.servers.clear_problem();
+                            this.servers.problem = None;
                             cx.notify();
                         })),
                 ),
@@ -513,47 +510,30 @@ impl Launcher {
     /// No server yet: the glass says so, with Create (not in the mockup, which always has one).
     fn glass_no_server(&mut self, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
-        // An intentional empty state: a bordered card with an icon, like Home's screenshots.
-        let mut card = div()
-            .relative()
+        let mut d = glass::plate(radius::PANEL)
             .flex()
             .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(14.))
-            .min_h(px(220.))
-            .px(px(24.))
-            .py(px(28.))
-            .rounded(px(radius::ROW))
-            .border_1()
-            .border_color(white(0.08))
-            .bg(white(0.03))
-            .child(ui::icon("computer", 32., white(ink::DIM)))
+            .items_start()
+            .gap(px(16.))
+            .p(px(24.))
             .child(
                 ui::text(14., FontWeight::NORMAL, ink::NOTE)
-                    .max_w(px(460.))
-                    .text_center()
+                    .relative()
                     .line_height(px(21.))
-                    .child(tr("No server yet. Create one: it takes a few seconds, and with the defaults (accept Minecraft's terms, press Create) you get a friends-only survival world.")),
+                    .child(tr("No server yet. Create one: it takes a few seconds, and with the defaults (tick the EULA, press Create) you get a friends-only survival world.")),
             );
         if let Some(p) = self.servers.problem.clone() {
-            card = card.child(glass_home_lists::danger_line(p.message).relative());
+            d = d.child(glass_home_lists::danger_line(p.message).relative());
         }
-        glass::plate(radius::PANEL)
-            .flex()
-            .flex_col()
-            .p(px(16.))
-            .child(
-                card.child(
-                    button("server-create-empty", "Create a server", Kind::Primary, &t)
-                        .h(px(44.))
-                        .px(px(24.))
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.open_create(cx);
-                            cx.notify();
-                        })),
-                ),
-            )
+        d.child(
+            button("server-create-empty", "Create a server", Kind::Primary, &t)
+                .h(px(44.))
+                .px(px(24.))
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.open_create(cx);
+                    cx.notify();
+                })),
+        )
     }
 
     /// The servers, the open one lit, then Create a server and (not in the mockup) adding a
@@ -642,7 +622,11 @@ impl Launcher {
     /// How friends reach the open server: on this network, over the internet (Tailscale), and who
     /// is online now.
     fn glass_addresses(&mut self, status: &Status, cx: &mut Context<Self>) -> Div {
-        let port = self.servers.shown_u64("server", "port").unwrap_or(25565) as u16;
+        let port = self
+            .servers
+            .setting("server", "port")
+            .and_then(Value::as_u64)
+            .unwrap_or(25565) as u16;
         let lan = match servers::lan_address() {
             Some(ip) if port == 25565 => ip.to_string(),
             Some(ip) => format!("{ip}:{port}"),
@@ -754,38 +738,23 @@ impl Launcher {
         if self.servers.tab == Tab::Overview {
             self.servers.tab = Tab::Players;
         }
-        let active = LOWER_TABS
-            .iter()
-            .position(|&(tab, _)| tab == self.servers.tab)
-            .unwrap_or(0);
-        let items: Vec<_> = LOWER_TABS
-            .iter()
-            .map(|&(tab, label)| {
-                ui::pill_tab(
+        let strip = div()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .children(LOWER_TABS.iter().map(|&(tab, label)| {
+                ui::tab(
                     SharedString::from(format!("server-tab-{label}")),
+                    tr(label),
                     self.servers.tab == tab,
-                    36.,
                     &t,
                 )
-                .flex_none()
-                .px(px(14.))
-                .text_size(px(15.))
-                .child(div().relative().child(tr(label)))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.servers.tab = tab;
                     this.servers.confirm_restore = None;
                     cx.notify();
                 }))
-            })
-            .collect();
-        let strip = ui::pill_strip(
-            "server-tabs",
-            active,
-            36.,
-            0.,
-            div().flex().items_center().gap(px(4.)),
-            items,
-        );
+            }));
         let players = !matches!(self.servers.tab, Tab::Settings | Tab::Backups);
         let body = match self.servers.tab {
             Tab::Settings => self.settings_tab(status, cx),
@@ -848,7 +817,10 @@ impl Launcher {
 
 /// The open server's port.
 fn port_of(this: &Launcher) -> u16 {
-    this.servers.shown_u64("server", "port").unwrap_or(25565) as u16
+    this.servers
+        .setting("server", "port")
+        .and_then(Value::as_u64)
+        .unwrap_or(25565) as u16
 }
 
 /// A settings row in the glass look, the mockup's `SettingRow`: the name in 15 px semibold, one
@@ -856,11 +828,11 @@ fn port_of(this: &Launcher) -> u16 {
 pub(super) fn glass_setting_row(
     name: &str,
     about: String,
-    error: Option<String>,
+    error: Option<&'static str>,
     control: AnyElement,
 ) -> Div {
     let note = match error {
-        Some(e) => ui::card_note(e).text_color(gpui::rgb(horizon_theme::glass::DANGER)),
+        Some(e) => ui::card_note(tr(e)).text_color(gpui::rgb(horizon_theme::glass::DANGER)),
         None => ui::card_note(about).text_color(white(0.6)),
     };
     div()

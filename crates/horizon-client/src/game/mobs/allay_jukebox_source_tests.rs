@@ -8,7 +8,7 @@ use horizon_client::chunk::Chunk;
 use horizon_core::position::ChunkPos;
 use std::sync::Arc;
 
-fn game<'a>(resources: &'a mut Option<std::sync::Arc<crate::game::Resources>>) -> Game<'a> {
+fn game() -> Game<'static> {
     let root = std::path::PathBuf::from(
         std::env::var_os("HORIZON_TEST_RESOURCES")
             .expect("set HORIZON_TEST_RESOURCES to prepared resources"),
@@ -31,7 +31,7 @@ fn game<'a>(resources: &'a mut Option<std::sync::Arc<crate::game::Resources>>) -
     options.resources = root.clone();
     options.dedicated = Some(Vec::new());
     options.execution_role = execution_role::ExecutionRole::IntegratedServer;
-    let res = resources.insert(loaded.resources);
+    let res: &'static _ = Box::leak(Box::new(loaded.resources));
     let mut game = Game::new(
         res,
         loaded.pack,
@@ -95,10 +95,9 @@ fn play(game: &mut Game<'_>, x: i32, item: &str) {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn stopping_the_first_jukebox_stops_the_dance_until_the_other_plays_again() {
-    let mut resources = None;
-    let mut game = game(&mut resources);
+    let mut game = game();
     assert!(!dancing(&game));
     play(&mut game, 5, "minecraft:music_disc_cat");
     step(&mut game, 5);
@@ -123,10 +122,9 @@ fn stopping_the_first_jukebox_stops_the_dance_until_the_other_plays_again() {
 const ALLAY: &str = "00000a11-0000-0000-0000-000000000001";
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn control_data_merge_keeps_the_dance_and_its_jukebox() {
-    let mut resources = None;
-    let mut game = game(&mut resources);
+    let mut game = game();
     play(&mut game, 5, "minecraft:music_disc_cat");
     step(&mut game, 5);
     play(&mut game, 12, "minecraft:music_disc_cat");
@@ -144,10 +142,9 @@ fn control_data_merge_keeps_the_dance_and_its_jukebox() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn control_a_no_ai_allay_never_dances() {
-    let mut resources = None;
-    let mut game = game(&mut resources);
+    let mut game = game();
     assert!(game.run_command(&format!("data merge entity {ALLAY} {{NoAI:1b}}")));
     play(&mut game, 5, "minecraft:music_disc_cat");
     step(&mut game, 25);
@@ -155,10 +152,9 @@ fn control_a_no_ai_allay_never_dances() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn control_an_allay_out_of_reach_stops_on_a_twentieth_tick() {
-    let mut resources = None;
-    let mut game = game(&mut resources);
+    let mut game = game();
     play(&mut game, 5, "minecraft:music_disc_cat");
     step(&mut game, 2);
     assert!(dancing(&game));

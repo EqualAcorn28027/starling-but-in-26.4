@@ -6,18 +6,6 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-/// An objective on the board: an award queues its criteria event only while one could read it.
-fn with_objective(game: &mut Game<'_>) {
-    assert!(game.score.board.add_objective(
-        "stats_test",
-        "minecraft.custom:minecraft.jump",
-        serde_json::json!("stats_test"),
-        horizon_client::scoreboard::RenderType::Integer,
-        false,
-        None,
-    ));
-}
-
 struct Rewrite(Arc<AtomicUsize>);
 #[mod_api::__subscriptions]
 impl Hooks for Rewrite {
@@ -26,7 +14,7 @@ impl Hooks for Rewrite {
     }
     fn player_stat_award(
         &self,
-        host: &mut dyn ServerHost,
+        _: &mut dyn ServerHost,
         event: &mut PlayerStatAwardEvent<'_>,
     ) -> Flow {
         match self.0.load(Ordering::Relaxed) {
@@ -57,12 +45,6 @@ impl Hooks for Rewrite {
                 .into();
                 event.value = 99;
             }
-            8 => {
-                // The first objective arrives during the award itself.
-                let _ = host.commands().run_command(
-                    "scoreboard objectives add listener_created minecraft.custom:minecraft.jump",
-                );
-            }
             _ => return Flow::Cancel,
         }
         Flow::Continue
@@ -70,7 +52,7 @@ impl Hooks for Rewrite {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn rewritten_awards_update_counts_criteria_and_dirty_values_atomically() {
     let mode = Arc::new(AtomicUsize::new(0));
     let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
@@ -81,7 +63,6 @@ fn rewritten_awards_update_counts_criteria_and_dirty_values_atomically() {
     mod_platform::testing::with_mods(mods, || {
         crate::game::native_entity_refs::tests::with_game(|game| {
             game.build_registries();
-            with_objective(game);
             assert!(
                 game.ui
                     .registries
@@ -133,101 +114,8 @@ fn rewritten_awards_update_counts_criteria_and_dirty_values_atomically() {
     });
 }
 
-/// With no objective on the board an award still counts (and is dirty for the client's next
-/// request) but queues no criteria event; with one, the event queues as before.
 #[test]
-#[ignore = "daily"]
-fn an_award_without_objectives_counts_without_queueing_a_criteria_event() {
-    crate::game::native_entity_refs::tests::with_game(|game| {
-        game.award_stat("mined", "minecraft:stone", 3);
-        assert_eq!(game.stats.get("mined", "minecraft:stone"), 3);
-        assert!(game.stats.events.is_empty());
-        assert_eq!(
-            game.stats.take_dirty(),
-            [("minecraft:mined".into(), "minecraft:stone".into(), 3)]
-        );
-        with_objective(game);
-        game.award_stat("mined", "minecraft:stone", 2);
-        assert_eq!(game.stats.get("mined", "minecraft:stone"), 5);
-        assert_eq!(
-            game.stats.events.pop(),
-            Some(("minecraft:mined".into(), "minecraft:stone".into(), Some(2)))
-        );
-    });
-}
-
-/// An award whose listener creates the first objective still queues its criteria event:
-/// the board is read after the listener returns, not before it ran.
-#[test]
-#[ignore = "daily"]
-fn a_listener_created_objective_receives_the_awards_criteria_event() {
-    let mode = Arc::new(AtomicUsize::new(8));
-    let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
-        "rewrite",
-        Box::new(Rewrite(mode)),
-    )]
-    .into();
-    mod_platform::testing::with_mods(mods, || {
-        crate::game::native_entity_refs::tests::with_game(|game| {
-            game.build_registries();
-            game.set_allow_commands(true);
-            game.lan_acting_uuid = Some(12);
-            game.lan_acting_name = Some("player".into());
-            assert!(game.score.board.objectives.is_empty());
-            game.award_stat("custom", "minecraft:jump", 1);
-            assert_eq!(game.stats.get("custom", "minecraft:jump"), 1);
-            assert!(game.score.board.objectives.iter().any(|o| o.name == "listener_created"));
-            assert_eq!(
-                game.stats.events.pop(),
-                Some(("minecraft:custom".into(), "minecraft:jump".into(), Some(1)))
-            );
-        });
-    });
-}
-
-/// An award made before the scoreboard's one-time load (a frozen `HORIZON_STILL` start
-/// reaches neither load in `tick_first_level` nor `tick_mobs`) still queues its event for
-/// an objective already saved in `scoreboard.dat`: the award loads the board first.
-#[test]
-#[ignore = "daily"]
-fn an_award_before_scoreboard_load_queues_its_criteria_event() {
-    crate::game::native_entity_refs::tests::with_game(|game| {
-        use horizon_core::nbt::Tag;
-        let scratch = std::env::temp_dir().join(format!(
-            "horizon-stat-award-load-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let dat = scratch.join("data/minecraft/scoreboard.dat");
-        std::fs::create_dir_all(dat.parent().unwrap()).unwrap();
-        game.world_root = scratch.clone();
-        with_objective(game);
-        horizon_client::save::write_dat(
-            &dat,
-            Tag::compound([
-                ("data", game.score.board.pack()),
-                ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
-            ]),
-        )
-        .unwrap();
-        // The board in memory is the unloaded one: no objective until the load.
-        game.score.board = Default::default();
-        game.award_stat("custom", "minecraft:jump", 1);
-        assert_eq!(game.stats.get("custom", "minecraft:jump"), 1);
-        assert!(game.score.board.objectives.iter().any(|o| o.name == "stats_test"));
-        assert_eq!(
-            game.stats.events.pop(),
-            Some(("minecraft:custom".into(), "minecraft:jump".into(), Some(1)))
-        );
-        let _ = std::fs::remove_dir_all(&scratch);
-    });
-}
-
-#[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn lan_guest_awards_and_leave_game_apply_the_edited_amount() {
     let mode = Arc::new(AtomicUsize::new(0));
     let mods: mod_api::Mods =
@@ -262,7 +150,7 @@ fn lan_guest_awards_and_leave_game_apply_the_edited_amount() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn deferred_award_rewrites_only_after_outer_commit_and_abort_emits_nothing() {
     use crate::game::transactions::DeferredEffect;
     let mode = Arc::new(AtomicUsize::new(0));
@@ -368,7 +256,7 @@ fn break_stone(game: &mut Game<'_>) {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn real_integrated_stone_break_updates_counter_score_and_dirty_award() {
     let mode = Arc::new(AtomicUsize::new(0));
     let mods = vec![mod_api::ModEntry::new(
@@ -553,7 +441,7 @@ fn lan_real_break_and_jump(mods: mod_api::Mods, custom: &str, mode: Option<&Atom
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn real_lan_break_and_jump_use_registered_rewrite_targets() {
     let mode = Arc::new(AtomicUsize::new(0));
     let mods = vec![mod_api::ModEntry::new(
@@ -565,7 +453,7 @@ fn real_lan_break_and_jump_use_registered_rewrite_targets() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn lan_noncanonical_rewrite_keeps_the_entire_original_award() {
     let mode = Arc::new(AtomicUsize::new(6));
     let mods = vec![mod_api::ModEntry::new(
@@ -580,7 +468,6 @@ fn lan_noncanonical_rewrite_keeps_the_entire_original_award() {
                 .unwrap()
                 .play
                 .insert(12, Default::default());
-            with_objective(game);
             for case in [6, 7] {
                 mode.store(case, Ordering::Relaxed);
                 game.as_guest(12, |game| {

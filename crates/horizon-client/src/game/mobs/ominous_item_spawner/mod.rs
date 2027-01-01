@@ -57,8 +57,7 @@ fn projectile(item: &str) -> Option<(f32, f32, Option<i32>)> {
         | "minecraft:snowball"
         | "minecraft:egg"
         | "minecraft:blue_egg"
-        | "minecraft:brown_egg"
-        | "minecraft:trident" => (1.1, 6.0, None),
+        | "minecraft:brown_egg" => (1.1, 6.0, None),
         _ => return None,
     })
 }
@@ -90,28 +89,16 @@ impl Game<'_> {
     }
     /// A saved spawner, as `readAdditionalSaveData` leaves it: its tick
     /// count starts again from 0.
-    pub(super) fn load_ominous_item_spawner(&mut self, tag: horizon_core::nbt::Tag) {
-        self.load_ominous_item_spawner_transferred(tag, None);
-    }
-    pub(super) fn load_ominous_item_spawner_transferred(
-        &mut self,
-        mut tag: horizon_core::nbt::Tag,
-        transferred: Option<super::entity_initialization::TransferredEntityState>,
-    ) {
+    pub(super) fn load_ominous_item_spawner(&mut self, mut tag: horizon_core::nbt::Tag) {
         let Some((item, at, spawn_item_after)) =
             horizon_client::entity_nbt::ominous_item_spawner_from_nbt(&tag)
         else {
             return;
         };
-        let mut item = item;
-        self.clean_stack(&mut item);
         self.next_entity += 1;
         let id = self.next_entity;
         let saved = horizon_client::entity_nbt::uuid(&tag);
         // Its saved UUID and the attachments saved under it (#7398).
-        if let Some(state) = transferred {
-            self.adopt_transferred_entity_state(id, state);
-        }
         self.remember_uuid(id, saved, &tag);
         // Entity.load's `setXRot` keeps the pitch in -90..90 and its `setRot`
         // takes both `% 360`; the save writes the rotation back from this tag.
@@ -144,12 +131,7 @@ impl Game<'_> {
         let mut spawners = self.ominous_spawners.lift();
         #[cfg(test)]
         super::entity::taken_pass_tests::after_take(self);
-        // ServerLevel.tick: only entities in entity-ticking chunks tick.
-        let ticking = self.entity_ticking_area();
         spawners.retain_mut(|s| {
-            if !ticking(s.position[0].floor() as i32, s.position[2].floor() as i32) {
-                return true;
-            }
             s.tick_count += 1;
             let at = block(s.position);
             let center = at.map(|v| f64::from(v) + 0.5);
@@ -217,14 +199,7 @@ impl Game<'_> {
                     self.level_event_at(event, at, 0);
                 }
                 let from = Vec3::new(p[0], p[1], p[2]);
-                let down = [0.0, -1.0, 0.0];
-                // `spawnProjectile` then `setOwner(this)`.
-                if &*s.item.item == "minecraft:trident" {
-                    let owner = Some(s.uuid);
-                    self.shoot_trident_item(from, down, &s.item, power, uncertainty, owner);
-                } else {
-                    self.shoot_projectile_item(from, down, &s.item, power, uncertainty);
-                }
+                self.shoot_projectile_item(from, [0.0, -1.0, 0.0], &s.item, power, uncertainty);
             }
             None => {
                 self.spawn_item_own(s.item.clone(), p, 0);
@@ -255,16 +230,16 @@ impl Game<'_> {
         &self,
         camera: glam::DVec3,
         alpha: f64,
-    ) -> impl FnMut(&OminousItemSpawner, &mut Vec<Vertex>) + '_ {
-        move |s, out| {
-            self.mark_entity(out.len(), "minecraft:ominous_item_spawner");
+        out: &mut Vec<Vertex>,
+    ) {
+        for s in &self.ominous_spawners {
             let at = glam::DVec3::from_array(s.position);
             if at.distance_squared(camera) >= 64.0 * 64.0 {
-                return;
+                continue;
             }
             let state = self.resolve_item(&s.item, DisplayContext::Ground, None, 0);
             if state.is_empty() {
-                return;
+                continue;
             }
             let age = s.tick_count as f32 + alpha as f32;
             let scale = if age <= TICKS_SCALING {
@@ -291,34 +266,4 @@ impl Game<'_> {
 }
 
 #[cfg(test)]
-mod projectile_tests;
-#[cfg(test)]
 mod warning_tests;
-
-#[cfg(test)]
-mod saved_item_tests {
-    use crate::game::game_tests::tests::server_game;
-    use horizon_client::items::ItemStack;
-
-    /// A saved spawner's item is taken in against the world's item prototypes, so
-    /// the item it spawns stacks with the player's.
-    #[test]
-    #[ignore = "daily"]
-    fn a_saved_spawners_item_is_the_worlds_stack() {
-        let mut resources = None;
-        let mut game = server_game(&mut resources);
-        game.build_registries();
-        let tag = horizon_core::nbt::parse_snbt(concat!(
-            r#"{id:"minecraft:ominous_item_spawner",Pos:[0.5d,70d,0.5d],spawn_item_after_ticks:60L,"#,
-            r#"item:{id:"minecraft:iron_ore",count:3,components:{"minecraft:max_stack_size":64}}}"#
-        ))
-        .unwrap()
-        .0;
-        game.load_ominous_item_spawner(tag);
-        let item = (&game.ominous_spawners)
-            .into_iter()
-            .last()
-            .map(|s| s.item.clone());
-        assert_eq!(item, Some(ItemStack::new("minecraft:iron_ore", 3)));
-    }
-}

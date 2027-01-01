@@ -13,15 +13,13 @@ from unittest import mock
 import zipfile
 
 from tools import datafix_paths, pr_ready
-from tests.symlinks import symlink_or_skip
-from tests.environment import patched_environment
 
 
 class DatafixPaths(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.base = Path(self.temp.name).resolve()  # writable_root() resolves (macOS: /var is /private/var)
+        self.base = Path(self.temp.name)
         self.checkout = self.base / 'checkout'
         self.checkout.mkdir()
         self.shared = self.base / 'fixtures'
@@ -29,22 +27,24 @@ class DatafixPaths(unittest.TestCase):
         self.stack = mock.patch.multiple(datafix_paths, ROOT=self.checkout, READ_ONLY=self.shared)
         self.stack.start()
         self.addCleanup(self.stack.stop)
-        self.enterContext(patched_environment({}, clear=True))
+        env = mock.patch.dict(os.environ, {}, clear=True)
+        env.start()
+        self.addCleanup(env.stop)
 
     def test_minecraft_input_does_not_select_output(self):
         (self.checkout / '.local').mkdir()
-        symlink_or_skip(self.checkout / '.local/minecraft', self.shared, target_is_directory=True)
+        (self.checkout / '.local/minecraft').symlink_to(self.shared, target_is_directory=True)
         self.assertEqual(datafix_paths.writable_root(), self.checkout / '.local/datafix')
 
     def test_symlinked_ancestor_refused(self):
-        symlink_or_skip(self.checkout / '.local', self.shared, target_is_directory=True)
+        (self.checkout / '.local').symlink_to(self.shared, target_is_directory=True)
         with self.assertRaisesRegex(ValueError, 'HORIZON_DATAFIX_ROOT'):
             datafix_paths.writable_root()
         self.assertEqual(list(self.shared.iterdir()), [])
 
     def test_datafix_symlink_refused(self):
         (self.checkout / '.local').mkdir()
-        symlink_or_skip(self.checkout / '.local/datafix', self.shared, target_is_directory=True)
+        (self.checkout / '.local/datafix').symlink_to(self.shared, target_is_directory=True)
         with self.assertRaises(ValueError):
             datafix_paths.writable_root()
 
@@ -74,20 +74,16 @@ class DatafixPaths(unittest.TestCase):
 
     def test_protected_ancestor_root_refused(self):
         os.environ['HORIZON_DATAFIX_ROOT'] = str(self.base)
-        symlink_or_skip(self.base / 'servers', self.shared / 'servers')
+        (self.base / 'servers').symlink_to(self.shared / 'servers')
         with self.assertRaisesRegex(ValueError, 'HORIZON_DATAFIX_ROOT'):
             datafix_paths.writable_root()
         self.assertEqual(list(self.shared.iterdir()), [])
 
     def test_subprocess_receives_canonical_root(self):
-        # The cwd really changes: Windows Path.resolve() reads the process cwd directly,
-        # so a mocked os.getcwd would resolve against the real cwd there.
         os.environ['HORIZON_DATAFIX_ROOT'] = 'private-datafix'
         step = pr_ready.Step('Parity', 'true')
         step.datafix_selected = True
-        self.addCleanup(os.chdir, os.getcwd())
-        os.chdir(self.checkout)
-        with mock.patch.object(pr_ready.subprocess, 'Popen', side_effect=RuntimeError('intercepted')) as runner:
+        with mock.patch.object(datafix_paths.os, 'getcwd', return_value=str(self.checkout)), mock.patch.object(pr_ready.subprocess, 'Popen', side_effect=RuntimeError('intercepted')) as runner:
             with self.assertRaisesRegex(RuntimeError, 'intercepted'):
                 pr_ready.run_script([step], 'local', False)
         self.assertEqual(runner.call_args.kwargs['env']['HORIZON_DATAFIX_ROOT'], str(self.checkout / 'private-datafix'))
@@ -114,7 +110,7 @@ class DatafixPaths(unittest.TestCase):
         for name in ('servers', 'java', 'worlds', 'worlds-pre-1.17', 'generate.lock'):
             with self.subTest(name=name):
                 link = root / name
-                symlink_or_skip(link, self.shared / name)
+                link.symlink_to(self.shared / name)
                 with self.assertRaisesRegex(ValueError, 'HORIZON_DATAFIX_ROOT.*escapes'):
                     datafix_paths.writable_root()
                 self.assertEqual(list(self.shared.iterdir()), [])

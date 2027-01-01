@@ -21,7 +21,10 @@ fn load(
     registries: &dyn MapRegistries,
     rank: impl Fn(&str) -> u32,
 ) -> Option<Arc<BlockMaps>> {
-    let types = MAPS.map(|id| DataMapType::new(id, "minecraft:block"));
+    let types = MAPS.map(|id| DataMapType {
+        id: id.to_owned(),
+        registry: "minecraft:block".to_owned(),
+    });
     let maps = DataMaps::load(&types, overlay, registries);
     let values = |id| maps.json_values("minecraft:block", id);
     let block_maps =
@@ -37,7 +40,7 @@ impl Game<'_> {
             let overlay = horizon_world::loot::PackOverlay {
                 conditions: &tables.conditions,
                 files: &tables.files,
-                hidden: &tables.filters,
+                hidden: &[],
             };
             let table = &self.res.behaviours().table;
             let rank = |block: &str| {

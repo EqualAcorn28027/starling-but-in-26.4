@@ -1,26 +1,9 @@
 //! Opening and closing a local world from the client: the title screen's actions, entering a
-//! world on the server thread, and saving and leaving it on exit. Also connecting again to a
-//! server when an attempt a hook planned is due (`last_server.rs`).
+//! world on the server thread, and saving and leaving it on exit.
 use super::*;
 use horizon_client::save::level_mods;
 
 impl Game<'_> {
-    /// Connects again once a planned attempt's countdown is over. An online-mode server gets the
-    /// signed-in account again: `connect_server` takes it from `auth::current()`, held in memory
-    /// for the whole run (the launcher's session file is gone after the first read).
-    pub(in crate::game) fn reconnect_when_due(&mut self) -> Result<()> {
-        if let Some(retry) = self.title.as_mut().and_then(|t| t.due_retry()) {
-            self.connect_server_with_options(
-                &retry.address,
-                &retry.name,
-                None,
-                retry.lan,
-                self.last_server.realm,
-                None,
-            )?;
-        }
-        Ok(())
-    }
     /// `onAbort`: the confirm screen's Back or Escape reopens the Data
     /// Packs screen with the selection it had.
     pub(super) fn reopen_data_packs(&mut self, event_loop: &dyn EventLoopCtl) -> Result<()> {
@@ -43,9 +26,11 @@ impl Game<'_> {
         match action {
             // A splitscreen player's title never ends the process (P1's does).
             Action::Quit if self.options.split_guest => {}
-            Action::Quit => {
-                self.begin_closing_save(true)?;
-                event_loop.set_control_flow(ControlFlow::Poll);
+            Action::Quit => event_loop.exit(),
+            Action::Launcher => {
+                #[cfg(target_os = "android")]
+                crate::ha_launcher::back_to_launcher();
+                event_loop.exit();
             }
             Action::Options => self.open_options(true),
             Action::Accessibility => {
@@ -64,7 +49,7 @@ impl Game<'_> {
                 use horizon_client::clipboard::Clipboard;
                 self.clipboard.set(&text);
             }
-            Action::Play { folder } => self.open_existing_world(&folder)?,
+            Action::Play { folder } => self.open_world(&folder, None, None, false, None)?,
             Action::Create {
                 folder,
                 name,
@@ -76,14 +61,12 @@ impl Game<'_> {
                 address,
                 lan,
                 realm,
-                server_name,
             } => self.connect_server_with_options(
                 &address,
                 &self.options.player_name(),
                 None,
                 lan,
                 realm,
-                server_name.as_deref(),
             )?,
             Action::DataPacks { dir, selected } => {
                 self.keys.clear();
@@ -113,32 +96,6 @@ impl Game<'_> {
         creative: bool,
         create: Option<&horizon_client::title::WorldOptions>,
     ) -> Result<()> {
-        self.open_world_as(folder, name, seed, creative, create, false)
-    }
-
-    /// A world the title listed (Play, or a native mod's request answered Yes): it opens only while the
-    /// save still exists, and nothing is created for a folder that is gone.
-    pub(super) fn open_existing_world(&mut self, folder: &str) -> Result<()> {
-        self.open_world_as(folder, None, None, false, None, true)
-    }
-
-    /// `open_world`, with `existing_only` set for a save that must already be there (see
-    /// `open_existing_world`). It is checked here, before anything is read or written, and again when a
-    /// deferred entry resumes, since the save may have gone in between.
-    pub(super) fn open_world_as(
-        &mut self,
-        folder: &str,
-        name: Option<&str>,
-        seed: Option<i64>,
-        creative: bool,
-        create: Option<&horizon_client::title::WorldOptions>,
-        existing_only: bool,
-    ) -> Result<()> {
-        let saves = std::env::current_dir()?.join("saves");
-        if refuses_missing_save(&saves, folder, existing_only) {
-            log::warn!("Horizon: \"{folder}\" is no longer a save; nothing opened");
-            return Ok(());
-        }
         // openWorldLoadLevelData: an existing world whose level data does not read opens
         // RecoverWorldDataScreen instead.
         if create.is_none()
@@ -147,6 +104,99 @@ impl Game<'_> {
         {
             return Ok(());
         }
+        // A world plays with the mods it was made with (world_content.rs): another set starts the
+        // game again with it; a new world takes the set running now.
+        if create.is_none() {
+            match world_content::entry(folder) {
+                // The next start the player makes loads this set: no restart to come back.
+                world_content::Entry::Open => world_content::remember_running(),
+                world_content::Entry::Restart(set) => {
+                    log::info!(
+                        "Horizon: {folder} plays with mods {set:?}, not the {:?} running: starting again",
+                        world_content::running()
+                    );
+                    world_content::request_restart(
+                        folder,
+                        &set,
+                        world_content::Created {
+                            name: name.unwrap_or(folder).to_owned(),
+                            seed,
+                            creative,
+                            options: Default::default(),
+                        },
+                    )?;
+                    world_content::restart();
+                    return Ok(());
+                }
+                world_content::Entry::Missing(missing) => {
+                    // Not opened (a save would turn their blocks into air): the title says why.
+                    let message = format!(
+                        "This world plays with {}, which did not load. Put it back in the mods \
+                         folder or turn it on in Options > Mods, then open the world again.",
+                        world_content::names(&missing)
+                    );
+                    log::warn!("Horizon: {folder}: {message}");
+                    let saves = std::env::current_dir()?.join("saves");
+                    let title = self.title.get_or_insert_with(|| {
+                        Title::new(saves, &self.options.resources, &self.gui.splashes)
+                    });
+                    title.mode = horizon_client::title::Mode::Error {
+                        message,
+                        alert: None,
+                        return_to: Box::new(horizon_client::title::Mode::Main),
+                    };
+                    return Ok(());
+                }
+            }
+        } else {
+            // Made with other mods than the ones running: the game starts again with them and
+            // creates it then (once: a second time they did not load, and the title says so).
+            let running = world_content::running();
+            let chosen = create
+                .and_then(|o| o.mods.as_ref())
+                .filter(|chosen| **chosen != running);
+            let again = world_content::next_start().is_some_and(|n| n.world == folder);
+            let missing: std::collections::BTreeSet<String> = chosen
+                .map(|chosen| chosen.difference(&running).cloned().collect())
+                .unwrap_or_default();
+            if let Some(chosen) = chosen
+                && (!again || !missing.is_empty())
+            {
+                if !again {
+                    log::info!(
+                        "Horizon: {folder} is made with mods {chosen:?}, not the {running:?} \
+                         running: starting again"
+                    );
+                    let created = world_content::Created {
+                        name: name.unwrap_or(folder).to_owned(),
+                        seed,
+                        creative,
+                        options: create.cloned().unwrap_or_default(),
+                    };
+                    world_content::request_create(folder, chosen, &created)?;
+                    world_content::restart();
+                    return Ok(());
+                }
+                let message = format!(
+                    "This world was to be made with {}, which did not load. Look at it in \
+                     Options > Mods, then create the world again.",
+                    world_content::names(&missing)
+                );
+                log::warn!("Horizon: {folder}: {message}");
+                let saves = std::env::current_dir()?.join("saves");
+                let title = self.title.get_or_insert_with(|| {
+                    Title::new(saves, &self.options.resources, &self.gui.splashes)
+                });
+                title.mode = horizon_client::title::Mode::Error {
+                    message,
+                    alert: None,
+                    return_to: Box::new(horizon_client::title::Mode::Main),
+                };
+                return Ok(());
+            }
+            self.content_record = Some(folder.to_owned());
+            world_content::remember_running();
+        }
         world_loading::world_data_used();
         if self.defer_world_entry(PendingWorldEntry::Local {
             folder: folder.to_owned(),
@@ -154,23 +204,21 @@ impl Game<'_> {
             seed,
             creative,
             create: create.cloned().map(Box::new),
-            existing_only,
         })? {
             return Ok(());
         }
-        // A world saved with mods that are not loaded now, or at other versions, asks first
-        // (arismoko/horizon#3856), unless the player already chose to open it anyway; the
-        // question reads the world and writes nothing.
+        // A world saved with mods that are not loaded now asks first (#3856), unless the player
+        // already chose to open it anyway; the question reads the world and writes nothing.
         if create.is_none() {
             let dir = std::env::current_dir()?.join("saves").join(folder);
             if !level_mods::is_confirmed(&dir) {
-                let problems = self.ask_missing_mods(&dir);
-                if !problems.is_empty() {
+                let missing = self.ask_missing_mods(&dir);
+                if !missing.is_empty() {
                     if let Some(title) = self.title.as_mut() {
-                        title.ask_missing_mods(folder, problems);
+                        title.ask_missing_mods(folder, missing);
                         return Ok(());
                     }
-                    for m in &problems {
+                    for m in &missing {
                         log::warn!("Horizon: {}", level_mods::describe(m));
                     }
                 }
@@ -180,11 +228,33 @@ impl Game<'_> {
         // Create World's data packs, in the world before it opens.
         if let Some(dir) = create.and_then(|o| o.pack_dir.as_deref()) {
             let world = std::env::current_dir()?.join("saves").join(folder);
-            // The selection is the new level's `DataPacks` (`prepare_world`).
-            if let Err(e) = horizon_client::datapack::install(dir, &world) {
+            let packs = create.map_or(&[][..], |o| &o.data_packs[..]);
+            if let Err(e) = horizon_client::datapack::install(dir, &world, packs) {
                 log::warn!("Horizon: data packs for {folder}: {e}");
             }
             let _ = std::fs::remove_dir_all(dir);
+        }
+        // The world's pack selection (`DataPackConfig`), for the pack stack
+        // to read: the picked packs on, the feature packs left out off.
+        // Only when `install` did not run (no Data Packs screen opened): it
+        // writes the file itself, and its `disabled` must not be lost.
+        if let Some(o) = create.filter(|o| o.pack_dir.is_none()) {
+            let world = std::env::current_dir()?.join("saves").join(folder);
+            if let Err(e) = std::fs::create_dir_all(&world) {
+                log::warn!("Horizon: data packs for {folder}: {}: {e}", world.display());
+            } else {
+                let disabled: Vec<String> =
+                    horizon_client::datapack::feature_packs(&self.vanilla_root())
+                        .into_iter()
+                        .map(|p| p.id)
+                        .filter(|id| !o.data_packs.contains(id))
+                        .collect();
+                let json = serde_json::json!({"enabled": o.data_packs, "disabled": disabled});
+                let file = world.join("datapacks.json");
+                if let Err(e) = std::fs::write(&file, json.to_string()) {
+                    log::warn!("Horizon: data packs for {folder}: {}: {e}", file.display());
+                }
+            }
         }
         // A new world opened without the Create screen still gets the game folder's packs.
         if create.is_none() {
@@ -248,18 +318,9 @@ impl Game<'_> {
     }
 
     pub(super) fn save_for_exit(&mut self) -> Result<()> {
-        self.land_residents();
         // Native application termination can bypass CloseRequested. Finish any
         // save screen synchronously here, before the process can go away.
         while self.pending_save.is_some() {
-            if self.pending_mod_export() {
-                self.poll_export();
-            }
-            // A finished readback or PNG write completes without a drawn
-            // frame; take it here too, or a quit held for it in
-            // `poll_closing_save` would wait out its bound for work that
-            // is already done (the event loop may already have ended).
-            self.complete_screenshot_result();
             self.poll_closing_save()?;
             if self.pending_save.is_some() {
                 std::thread::sleep(Duration::from_millis(1));
@@ -294,14 +355,12 @@ impl Game<'_> {
         }
         self.lan_close(false);
         self.free_player_beds()?;
-        self.save_game_for_shutdown_if_storage_healthy()?;
+        self.save_game()?;
         self.saved_for_exit = true;
         Ok(())
     }
 
     pub(super) fn close_world(&mut self) -> Result<()> {
-        self.land_residents();
-        self.interrupt_export_for_world_exit("export interrupted because the world closed");
         self.destroying.clear();
         // Pause-menu and death-screen exits use the normal world-close action.
         // A standalone replay owns a synthetic remote session, so it must go
@@ -316,71 +375,9 @@ impl Game<'_> {
         self.clear_waypoints();
         self.post_effects.clear();
         self.spectated_post_effect = None;
-        self.spectated_effect_active = false;
-        self.spectated_camera_last.set(None);
-        // Mod screens' living scenes go with the world their entities were copied from.
-        self.live_scenes.get_mut().clear();
         if self.external_server() {
             return self.leave_server(None);
         }
         self.begin_closing_save(false)
-    }
-}
-
-/// Whether an open must refuse `saves/<folder>` because it must be an existing save and is not one: nothing
-/// is read or written for it. A save is one the title's list recognizes (`is_save_folder`), so an empty
-/// folder is not one either; a link out of `saves/` is left to Play's symlink alert, and a mod's request
-/// checks containment itself (`world_request_entry`).
-fn refuses_missing_save(saves: &std::path::Path, folder: &str, existing_only: bool) -> bool {
-    existing_only && !horizon_client::title::is_save_folder(saves, folder)
-}
-
-#[cfg(test)]
-mod existing_save_tests {
-    use super::refuses_missing_save;
-    use std::path::{Path, PathBuf};
-
-    /// Every entry under `root`, with its bytes, so a change to any file or folder shows.
-    fn tree(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
-        let mut out = Vec::new();
-        let mut stack = vec![root.to_path_buf()];
-        while let Some(dir) = stack.pop() {
-            let mut entries: Vec<_> = std::fs::read_dir(&dir)
-                .unwrap()
-                .map(|e| e.unwrap().path())
-                .collect();
-            entries.sort();
-            for path in entries {
-                let bytes = if path.is_dir() {
-                    None
-                } else {
-                    Some(std::fs::read(&path).unwrap())
-                };
-                if path.is_dir() {
-                    stack.push(path.clone());
-                }
-                out.push((path, bytes));
-            }
-        }
-        out
-    }
-
-    #[test]
-    fn a_save_that_is_gone_is_refused_and_the_saves_folder_is_left_as_it_was() {
-        let root = std::env::temp_dir().join(format!("existing-save-gate-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let saves = root.join("saves");
-        std::fs::create_dir_all(saves.join("empty")).unwrap();
-        std::fs::create_dir_all(saves.join("other")).unwrap();
-        std::fs::write(saves.join("other").join("notes.txt"), b"keep").unwrap();
-        let before = tree(&saves);
-        // Missing, and present but without level.dat (an empty folder): both refused, and nothing created.
-        assert!(refuses_missing_save(&saves, "gone", true));
-        assert!(refuses_missing_save(&saves, "empty", true));
-        assert_eq!(tree(&saves), before);
-        assert!(!saves.join("gone").exists());
-        // The flag off keeps an open's behaviour for a folder that is not a save: nothing refused here.
-        assert!(!refuses_missing_save(&saves, "gone", false));
-        std::fs::remove_dir_all(&root).unwrap();
     }
 }

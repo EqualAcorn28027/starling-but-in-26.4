@@ -44,7 +44,6 @@ struct Scenario {
     level_seed: i64,
     difficulty: String,
     wardens: bool,
-    border: Option<[f64; 3]>,
     blocks: Vec<Vec<String>>,
     player: Option<[f64; 3]>,
     mode: String,
@@ -79,14 +78,6 @@ fn parse(text: &str) -> Vec<Scenario> {
                         "levelseed" => s.level_seed = v.parse().unwrap_or(0),
                         "difficulty" => s.difficulty = v.to_owned(),
                         "nowardens" => s.wardens = false,
-                        "border" => {
-                            let mut p = v.split(',').map(|x| x.parse::<f64>().unwrap_or(0.0));
-                            s.border = Some([
-                                p.next().unwrap_or(0.0),
-                                p.next().unwrap_or(0.0),
-                                p.next().unwrap_or(0.0),
-                            ]);
-                        }
                         _ => {}
                     }
                 }
@@ -173,12 +164,6 @@ impl Game<'_> {
         let (input, output) = spec
             .split_once(',')
             .ok_or("HORIZON_SCULK_FIXTURE=SCENARIOS,OUTPUT")?;
-        // The synthetic world skips normal world adoption, which loads the
-        // loot snapshot required by the mob death path, including XP drops.
-        self.load_server_loot();
-        if self.server_loot.get().is_none() {
-            return Err("sculk fixture requires server loot data".into());
-        }
         let text = std::fs::read_to_string(input)?;
         let mut out = std::io::BufWriter::new(std::fs::File::create(output)?);
         for s in parse(&text) {
@@ -331,14 +316,6 @@ impl Game<'_> {
 
     fn sculk_fixture_reset(&mut self, s: &Scenario) -> Result<()> {
         self.world = Game::world_for_mods(self.res.facts().air, 0);
-        // Every scenario starts from the default border, then this
-        // scenario's if it has one, so a border case cannot leak into
-        // the next scenario.
-        self.border = horizon_client::worldborder::WorldBorder::default();
-        if let Some([cx, cz, size]) = s.border {
-            self.border.set_center([cx, cz]);
-            self.border.set_size(size);
-        }
         let plains = u32::from(world_biomes!(self).id("minecraft:plains"));
         let layers = [
             self.fixture_state("minecraft:bedrock")?,
@@ -694,14 +671,9 @@ impl Game<'_> {
         seeded: &mut HashSet<u32>,
     ) -> Result<()> {
         self.world.game_time += 1;
-        // Scheduled block and fluid ticks, then block events, inside the
-        // level tick's `handlingTick` (ServerLevel.java:360-412), as
-        // `tick_blocks` runs them.
-        self.block_ticks.begin_handling_tick();
-        let stepped = self.tick_scheduled();
+        // Scheduled block and fluid ticks, then block events.
+        self.tick_scheduled()?;
         self.with_level(|b, level, ticks| b.run_block_events(level, ticks));
-        self.block_ticks.end_handling_tick();
-        stepped?;
         self.process_level_events()?;
         // The scenario's actions happen among the entities.
         for (tick, words) in &s.actions {

@@ -5,7 +5,7 @@
 //! and wasm32-unknown-unknown installed:
 //! ```sh
 //! cargo build -p cargo-horizon-mod
-//! (cd crates/horizon-mod-wasm/tests/fixture && "$OLDPWD/target/debug/cargo-horizon-mod" horizon-mod build --wasm && "$OLDPWD/target/debug/cargo-horizon-mod" horizon-mod wasm-std "$OLDPWD/target/horizon-wasm-std.wasm")
+//! (cd crates/horizon-mod-wasm/tests/fixture && "$OLDPWD/target/debug/cargo-horizon-mod" horizon-mod build --wasm --catalog points.json && "$OLDPWD/target/debug/cargo-horizon-mod" horizon-mod wasm-std "$OLDPWD/target/horizon-wasm-std.wasm" --catalog points.json)
 //! HORIZON_WASM_STD="$PWD/target/horizon-wasm-std.wasm" HORIZON_WASM_FIXTURE="$PWD/crates/horizon-mod-wasm/tests/fixture/target/horizon-mod/wasm_fixture.hmod" cargo test --release -p horizon-mod-wasm --features listener-fixture --test bench empty_subscribed_listener -- --ignored --exact --nocapture
 //! ```
 //! Building the fixture rewrites its `horizon-mod.toml` with the generated wasm
@@ -16,8 +16,10 @@
 //! times 100,000 real dispatches; 20 warm-up samples precede 100 reported samples.
 //! Loading, initialization, subscription installation and the host are outside timing.
 //! These are in-memory dispatches, not server teardown or world ticks.
-// Generated fixtures exercise every shape; TODO(arismoko/horizon#2273): make the generator emit clippy-clean code.
+// Generated fixtures exercise every shape; TODO(#2273): make the generator emit clippy-clean code.
 #![allow(clippy::all, unused_comparisons, unreachable_patterns, dead_code)]
+#[path = "support/no_hooks.rs"]
+mod no_hooks;
 use horizon_mod_package::manifest::Package;
 use horizon_mod_wasm::{WasmPackage, load};
 use mod_api::{Host, ModBlockEntity, ModEntry, ServerHost};
@@ -134,7 +136,9 @@ fn block_entity_ticks() {
         let path = std::env::var("HORIZON_WASM_FIXTURE").unwrap();
         let path = std::path::Path::new(&path);
         let std = std::fs::read(std::env::var("HORIZON_WASM_STD").unwrap()).unwrap();
-        let manifest = Package::read(path).unwrap().manifest;
+        let mut manifest = Package::read(path).unwrap().manifest;
+        // This fixture variant exercises ordinary hooks and Parts, not game points.
+        manifest.inject.clear();
         let info = mod_api::PackageInfo::new(
             manifest.id.clone(),
             manifest.version.clone(),
@@ -207,7 +211,9 @@ fn empty_subscribed_listener() {
         let path = std::env::var("HORIZON_WASM_FIXTURE").unwrap();
         let path = std::path::Path::new(&path);
         let std = std::fs::read(std::env::var("HORIZON_WASM_STD").unwrap()).unwrap();
-        let manifest = Package::read(path).unwrap().manifest;
+        let mut manifest = Package::read(path).unwrap().manifest;
+        // This fixture variant exercises ordinary hooks and Parts, not game points.
+        manifest.inject.clear();
         let info = mod_api::PackageInfo::new(
             manifest.id.clone(),
             manifest.version.clone(),

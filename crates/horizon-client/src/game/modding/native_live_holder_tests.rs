@@ -157,7 +157,7 @@ pub(super) fn mod_holder(game: &mut super::Game<'_>) -> mod_api::BlockEntityRef 
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES; runs in an isolated scratch process"]
 fn data_slot_sizing_after_creation_and_load_joins_the_existing_journal() {
     use mod_api::BlockEntityDataError;
     const NAME: &str = "game::native_live_holder_tests::data_slot_sizing_after_creation_and_load_joins_the_existing_journal";
@@ -250,7 +250,7 @@ fn data_slot_sizing_after_creation_and_load_joins_the_existing_journal() {
     });
 }
 
-/// The two block entity types of arismoko/horizon#2051's fixture: `tick_paths:both` is
+/// The two block entity types of #2051's fixture: `tick_paths:both` is
 /// named by both paths (a `block_entity_type` declaration and a Registrar
 /// part carrying the ticker), `tick_paths:bare` is a declaration alone.
 const BOTH_BLOCK: &str = "tick_paths:press";
@@ -288,13 +288,13 @@ impl BlockEntityPart for BothPaths {
     }
 }
 
-/// arismoko/horizon#2051: the one decision whether a mod block entity ticks is its type's
+/// #2051: the one decision whether a mod block entity ticks is its type's
 /// own ticker, whichever path named the type — a type both a declaration
 /// and a Registrar part carry ticks exactly once per tick, and a bare
 /// declaration, whose type declares no ticker, never reaches the level's
 /// ticking list.
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES; runs in an isolated scratch process"]
 fn a_declared_type_ticks_once_whichever_path_named_it() {
     // The overlay's `.horizon-cache` lives under the working directory and
     // `native_declared()` caches the first fire per process, so tests sharing

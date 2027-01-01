@@ -2,15 +2,22 @@
 """Decides when Horizon releases, names the release and writes its notes (.github/workflows/release.yml).
 
     python3 tools/release_train.py decide --kind game [--head SHA] [--force]
+    python3 tools/release_train.py decide --kind game --channel nightly|snapshot [--head SHA] [--force] [--daily]
     python3 tools/release_train.py decide --kind launcher
     python3 tools/release_train.py notes --kind game --tag v2026.10.15 --out dist/notes
     python3 tools/release_train.py gate --kind game --smoke dist/smoke-test.json [--blockers]   # before publishing
 
 The game ships only the Nightly since 2026-10-28 (Ludovic): when `decide --kind game` says so, release.yml starts
 `nightly build` on the commit it decided (tools/ci/nightly.py), and "the last release" is the published Nightly.
+On the fork (CI tiers, owner 2026-11-13) `--channel` names the kind of build: `nightly` takes `daily-green` and
+refuses any other --head (an older commit had no daily run of its own, and no SDK); `snapshot` takes main's head (or
+a --head on main) and refuses a commit whose gate jobs (dyna-checks' main-push lint, verify, verify-static, launcher)
+did not all pass (pending is not passed); otherwise it always builds, as snapshot-<date>-<short> (no batch rules,
+cap, pause or release-blocker: a snapshot is for testing main, never for players).
+
 A kind releases when a pull request merged into main since its last published release changed one of its
-player-facing paths (GAME_PATHS, LAUNCHER_RELEASE_PATHS), once BATCH of them are waiting and the newest merged at least
-DEBOUNCE ago (a burst of merges becomes one release), or once the oldest has waited MAX_WAIT (LAUNCHER_MAX_WAIT for the launcher: a lone fix still ships),
+player-facing paths (GAME_PATHS, LAUNCHER_PATHS), once BATCH of them are waiting and the newest merged at least
+DEBOUNCE ago (a burst of merges becomes one release), or once the oldest has waited MAX_WAIT (a lone fix still ships),
 or at once when one of those pull requests is labelled release-now. Pull requests labelled skip-release (work players don't see) don't count
 towards a release and aren't listed in the notes. RELEASES_PAUSED=1 (a repository variable) stops automatic releases,
 and an open issue labelled release-blocker stops game releases, even forced ones, until it is closed.
@@ -49,10 +56,6 @@ MAINTAINER = "ludovic111"
 BATCH = 5
 DEBOUNCE = dt.timedelta(minutes=5)
 MAX_WAIT = dt.timedelta(hours=6)
-# The launcher waits an hour at most: a fix to installs or updates is what players are waiting for, and a launcher
-# release updates itself without touching worlds (2026-11-17: the Voltz install fix sat merged, "3 of 5 pull
-# requests: waiting for more, or 234 more minutes", while players couldn't install the mod).
-LAUNCHER_MAX_WAIT = dt.timedelta(hours=1)
 # Kept as typed in release titles, where the clauses after the first are lowercased.
 PROPER = {"Horizon", "Horizon's", "Minecraft", "Mojang", "Microsoft", "Java", "Xbox", "PlayStation", "Steam", "Windows",
           "Linux", "LAN", "Kira", "Discord", "Wayland", "Hyprland", "F3", "GUI", "UI"}
@@ -68,60 +71,9 @@ OLD_LAUNCHER_PREFIX = "launcher-v"
 
 # What players run. Documentation (*.md), tests, benchmarks and harness probes (examples/) never count.
 GAME_PATHS = ["crates/", "xtask/", "packaging/", "Cargo.toml", "Cargo.lock", "research-lock.json"]
-# Every crate the launcher builds in: the path packages its manifest reaches, through dependencies of any kind of the
-# launcher and normal and build dependencies of each crate after it (tests/test_release_train.py fails when they differ).
-# It decides only whether the launcher's checks and build run (tools/ci/rust_changes.py, tools/pr_ready.py, launcher.yml);
-# LAUNCHER_RELEASE_PATHS below decides releases.
+# Every crate the launcher builds in (cargo metadata --manifest-path launcher/Cargo.toml: the path packages).
 LAUNCHER_PATHS = [
     "launcher/",
-    "crates/horizon-addresses/",
-    "crates/horizon-anticheat/",
-    "crates/horizon-antidupe/",
-    "crates/horizon-assets/",
-    "crates/horizon-bench/",
-    "crates/horizon-core/",
-    "crates/horizon-cosmetics/",
-    "crates/horizon-friends/",
-    "crates/horizon-game-discovery/",
-    "crates/horizon-guest-stack/",
-    "crates/horizon-hooks/",
-    "crates/horizon-java-properties/",
-    "crates/horizon-mcp/",
-    "crates/horizon-mod-api-gen/",
-    "crates/horizon-mod-api-macros/",
-    "crates/horizon-mod-package/",
-    "crates/horizon-mod-runtime/",
-    "crates/horizon-mod-source/",
-    "crates/horizon-mod-surface/",
-    "crates/horizon-mod-vocab/",
-    "crates/horizon-perf-format/",
-    "crates/horizon-platform/",
-    "crates/horizon-port-pack/",
-    "crates/horizon-prepare/",
-    "crates/horizon-protocol/",
-    "crates/horizon-release-sign/",
-    "crates/horizon-server-files/",
-    "crates/horizon-server-launch/",
-    "crates/horizon-shader-api/",
-    "crates/horizon-simd/",
-    "crates/horizon-system/",
-    "crates/horizon-telemetry/",
-    "crates/horizon-theme/",
-    "crates/horizon-threads/",
-    "crates/horizon-world/",
-    # Its icon, its menu entries and its AppImage are compiled or packaged into a release
-    # (launcher/build.rs, src/desktop.rs, packaging/linux/appimage.sh).
-    "packaging/icons/",
-    "packaging/linux/",
-    # launcher.yml's macOS build packages Horizon.app and the .dmg with packaging/macos/package.sh.
-    "packaging/macos/",
-]
-# What counts toward a launcher release (player_facing). Deliberately narrower than LAUNCHER_PATHS: the checks must see
-# every crate the launcher compiles, but a release for each change to the other 26 (horizon-world, horizon-core...)
-# would mean about 60% more launcher releases, more auto-updates for players and more release jobs on the Mac that
-# parity and Nightlies need; at about 47 releases a week such changes ship within hours anyway. Don't widen it to match.
-LAUNCHER_RELEASE_PATHS = [
-    "launcher/",
     "crates/horizon-bench/",
     "crates/horizon-friends/",
     "crates/horizon-mcp/",
@@ -136,8 +88,6 @@ LAUNCHER_RELEASE_PATHS = [
     # (launcher/build.rs, src/desktop.rs, packaging/linux/appimage.sh).
     "packaging/icons/",
     "packaging/linux/",
-    # launcher.yml's macOS build packages Horizon.app and the .dmg with packaging/macos/package.sh.
-    "packaging/macos/",
 ]
 LAUNCHER_IGNORED = ["launcher/links.json", "launcher/docs/", "launcher/tests/"]
 
@@ -160,13 +110,10 @@ DISCLAIMER = "Not an official Minecraft product. Not approved by or associated w
 BLOCKER = "release-blocker"
 
 
-def run(*command, check=True, text=True):
-    result = subprocess.run(command, cwd=ROOT, capture_output=True, text=text)
+def run(*command, check=True):
+    result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
     if check and result.returncode:
-        stderr = result.stderr.strip()
-        if isinstance(stderr, bytes):
-            stderr = os.fsdecode(stderr)
-        raise SystemExit(f"{' '.join(command)}: {stderr}")
+        raise SystemExit(f"{' '.join(command)}: {result.stderr.strip()}")
     return result.stdout
 
 
@@ -184,10 +131,10 @@ def exporters():
 
 def player_facing(path, kind, exporter_paths=frozenset()):
     """Whether a change to path ships to players in a release of this kind."""
-    if path.endswith(".md") or re.match(r"(crates|launcher)/([\w-]+/)?(examples|tests|[\w-]+-tests|benches)/", path):
+    if path.endswith(".md") or re.match(r"(crates|launcher)/([\w-]+/)?(examples|tests|benches)/", path):
         return False
     if kind == "launcher":
-        return any(path.startswith(p) for p in LAUNCHER_RELEASE_PATHS) and not any(path.startswith(p) for p in LAUNCHER_IGNORED)
+        return any(path.startswith(p) for p in LAUNCHER_PATHS) and not any(path.startswith(p) for p in LAUNCHER_IGNORED)
     return any(path == p or path.startswith(p) for p in GAME_PATHS) or path in exporter_paths
 
 
@@ -290,14 +237,8 @@ def merged_pull_requests(base, head):
 
 
 def changed_paths(commit):
-    """The files a pull request changed: its merge commit against main before it (first parent).
-
-    -z asks Git for NUL-delimited, verbatim paths: core.quotePath and whitespace in a name
-    cannot hide a player-facing change. Each raw path is decoded with os.fsdecode, the same
-    filesystem-safe decoding Python uses for on-disk names, so any byte round-trips.
-    """
-    raw = run("git", "diff", "--name-only", "-z", f"{commit}^1", commit, text=False)
-    return [os.fsdecode(path) for path in raw.split(b"\0") if path]
+    """The files a pull request changed: its merge commit against main before it (first parent)."""
+    return run("git", "diff", "--name-only", f"{commit}^1", commit).split()
 
 
 def merged_pull_request_metadata():
@@ -377,16 +318,15 @@ def last_release(releases, kind):
     return max(ours, key=lambda release: tag_key(release["tag_name"]), default=None)
 
 
-def decision(kind, prs, now, paused=False, force=False, new_line=None, blockers=()):
+def decision(kind, prs, now, paused=False, force=False, new_line=None, blockers=(), daily=False):
     """Whether to release now, and why. prs: the merged pull requests since the last release, each with the
     files it changed under "paths" (player-facing ones only) and when it merged ("merged_at"). new_line: the
     release line ("0.2") when it has no release of this kind yet; its first goes out at once. blockers: the open
-    release-blocker issues; they hold every release, forced ones too."""
+    release-blocker issues; they hold every release, forced ones too. daily: the daily run's call for its
+    daily-green commit, published without the batch-size and age rules (it comes once a day, with no retry)."""
     counted = [pr for pr in prs if pr["paths"] and "skip-release" not in pr["labels"]]
     urgent = [pr for pr in counted if "release-now" in pr["labels"]]
     merged = [pr["merged_at"] for pr in counted if pr.get("merged_at")]
-    max_wait = LAUNCHER_MAX_WAIT if kind == "launcher" else MAX_WAIT
-    hours = max_wait.seconds // 3600
     if blockers:
         return False, "held by " + ", ".join(f"release-blocker #{number}" for number in blockers)
     if force:
@@ -399,11 +339,12 @@ def decision(kind, prs, now, paused=False, force=False, new_line=None, blockers=
         return False, "no merged pull request changed what players run"
     if urgent:
         return True, "release-now: " + ", ".join(f"#{pr['number']}" for pr in urgent)
-    if merged and now - min(merged) >= max_wait:
-        return True, (f"{len(counted)} pull requests changed what players run; the oldest has waited {hours} "
-                      f"hour{'s' if hours != 1 else ''}")
+    if daily:
+        return True, f"{len(counted)} pull requests changed what players run; the daily run passed this commit whole"
+    if merged and now - min(merged) >= MAX_WAIT:
+        return True, f"{len(counted)} pull requests changed what players run; the oldest has waited {MAX_WAIT.seconds // 3600} hours"
     if len(counted) < BATCH:
-        wait = max_wait - (now - min(merged)) if merged else max_wait
+        wait = MAX_WAIT - (now - min(merged)) if merged else MAX_WAIT
         return False, (f"{len(counted)} of {BATCH} pull requests: waiting for more, or {wait.seconds // 60 + 1} more "
                        "minutes for the oldest")
     if merged and now - max(merged) < DEBOUNCE:
@@ -495,7 +436,7 @@ def line_intro(kind, version, previous):
             f"`horizon-server update --version {version}`.")
 
 
-def notes(kind, version, prs, issues, previous=None):
+def notes(kind, version, prs, issues, previous=None, repository="horizon-rust/horizon"):
     """(title, body) of a release. previous: the release before it, for a line's first release."""
     shown = [pr for pr in prs if pr["paths"] and "skip-release" not in pr["labels"]]
     new = [pr for pr in shown if "feature" in pr["labels"]]
@@ -504,8 +445,12 @@ def notes(kind, version, prs, issues, previous=None):
         title = f"Horizon {version.removeprefix(GAME_PREFIX)}" + (f": {summary(new, fixed)}" if shown else "")
     else:
         title = f"Horizon launcher {version.removeprefix(OLD_LAUNCHER_PREFIX).removeprefix(LAUNCHER_PREFIX)}"
-    intro = line_intro(kind, version, previous)
+    fork_launcher = kind == "launcher" and repository == "arismoko/horizon"
+    intro = None if fork_launcher else line_intro(kind, version, previous)
     parts = [PLAYERS] if kind == "game" else []
+    if fork_launcher:
+        title = f"Horizon Fork Launcher (arismoko) {version}"
+        parts.append((ROOT / "packaging/fork-launcher-release-notes.md").read_text().replace("{tag}", version).strip())
     if intro:
         parts.append(intro)
     if not shown:
@@ -519,7 +464,7 @@ def notes(kind, version, prs, issues, previous=None):
     contributors = sorted({pr["author"] for pr in shown if pr["author"] and pr["author"] != MAINTAINER})
     if contributors:
         parts.append("### Contributors\nThanks to " + ", ".join(f"@{name}" for name in contributors) + ".")
-    if kind == "launcher":
+    if kind == "launcher" and not fork_launcher:
         parts.append(LAUNCHER_FOOTER)
     if kind == "game":
         parts.append(PLAYERS_FOOTER)
@@ -539,31 +484,18 @@ def published_nightly():
     return json.loads(out) if out.strip() else None
 
 
-# How far back `nightly_building` looks, and the most runs it lists. GitHub allows a run to be rerun for 30 days and
-# the rerun keeps the run's creation date (a real cut's `sdk-publish` rerun after parity-main passes), so any run
-# created in the last 35 days may be active again. GitHub returns at most 1000 runs for a filtered listing; a full
-# one counts as building.
-NIGHTLY_ACTIVE = ("queued", "in_progress", "waiting", "pending", "requested")
-NIGHTLY_LOOKBACK_DAYS = 35
-NIGHTLY_LISTING = 1000
+SNAPSHOT_RUN = "snapshot build"
 
 
-def nightly_building(now):
-    """The run of `nightly build` under way or waiting, if any: the train starts no second one. One listing of every
-    run created in the lookback, so a run moving between states is seen in exactly one of them, and newer finished
-    runs (dry runs no longer wait in line) can't hide an active one. A full listing may be cut off: it counts as
-    building. A dry run counts too: its own concurrency group, but its macOS jobs share the Mac's one nightly
-    runner."""
-    since = (now - dt.timedelta(days=NIGHTLY_LOOKBACK_DAYS)).date().isoformat()
-    runs = gh_json("run", "list", "--repo", REPO, "--workflow", NIGHTLY_WORKFLOW, "--created", f">={since}",
-                   "--limit", str(NIGHTLY_LISTING), "--json", "databaseId,status")
-    if not isinstance(runs, list):
-        # gh prints `[]` for no runs; blank or anything else is a listing that failed, never "nothing is building".
-        raise SystemExit(f"gh run list {NIGHTLY_WORKFLOW}: no run listing ({runs!r})")
-    active = next((entry["databaseId"] for entry in runs if entry["status"] in NIGHTLY_ACTIVE), None)
-    if active is None and len(runs) >= NIGHTLY_LISTING:
-        return f"unknown: {len(runs)} runs since {since} fill the listing, so one may be hidden"
-    return active
+def nightly_building():
+    """The Nightly's run of `nightly build` under way or waiting, if any: the train starts no second one. A
+    snapshot's run (named `snapshot build <commit>` by nightly-build.yml's run-name) has its own concurrency group
+    and never holds a Nightly back; every other run of the workflow is a Nightly's."""
+    runs = gh_json("run", "list", "--repo", REPO, "--workflow", NIGHTLY_WORKFLOW, "--limit", "20",
+                   "--json", "databaseId,status,displayTitle")
+    return next((entry["databaseId"] for entry in runs
+                 if entry["status"] in ("queued", "in_progress", "waiting", "pending", "requested")
+                 and entry["displayTitle"].split(" ", 2)[:2] != SNAPSHOT_RUN.split()), None)
 
 
 def nightly_builds_today(today):
@@ -621,11 +553,88 @@ def passed_on(workflow, sha):
     return bool(done) and done[0]["conclusion"] == "success"
 
 
-def green_main_head(parity=False):
+def gate_jobs_passed(run_id, required):
+    """Require every named gate on the latest attempt, regardless of non-gate failures."""
+    pages = gh_json("api", "--paginate", "--slurp",
+                    f"repos/{REPO}/actions/runs/{run_id}/jobs?filter=latest&per_page=100")
+    jobs = [job for page in pages for job in page["jobs"] if job["name"] in required]
+    return (required == {job["name"] for job in jobs}
+            and all(job["status"] == "completed" and job["conclusion"] == "success" for job in jobs))
+
+
+DAILY_GREEN = "daily-green"
+FORK_GATE = {"lint", "verify", "verify-static", "launcher", "pool-watch"}
+SNAPSHOT_GATE = {"lint", "verify", "verify-static", "launcher"}
+
+
+def daily_green_commit():
+    """The commit the tag `daily-green` points to (the newest fully green daily run), freshly fetched, or ""."""
+    run("git", "fetch", "--quiet", "--force", "origin", f"+refs/tags/{DAILY_GREEN}:refs/tags/{DAILY_GREEN}", check=False)
+    return run("git", "rev-parse", "--verify", "--quiet", f"refs/tags/{DAILY_GREEN}^{{commit}}", check=False).strip()
+
+
+def fork_gate_passed(sha):
+    """Whether the newest dyna-checks main-push run on sha passed every gate job (the snapshot's check)."""
+    pages = gh_json("api", "--paginate", "--slurp",
+                    f"repos/{REPO}/actions/workflows/dyna-ci.yml/runs?branch=main&event=push&head_sha={sha}&per_page=100")
+    runs = [entry for page in pages for entry in page["workflow_runs"]
+            if entry["head_sha"] == sha and entry["head_branch"] == "main" and entry["event"] == "push"]
+    return bool(runs) and gate_jobs_passed(runs[0]["id"], SNAPSHOT_GATE)
+
+
+def channel_head(channel, head):
+    """The commit a fork channel builds, or exits naming the check it failed."""
+    if channel == "nightly":
+        green = daily_green_commit()
+        if not green:
+            raise SystemExit(f"::error::refused: no `{DAILY_GREEN}` tag yet; a nightly ships only a commit whose "
+                             "daily run was fully green")
+        sha = run("git", "rev-parse", "--verify", "--quiet", f"{head}^{{commit}}", check=False).strip() if head else green
+        if sha != green:
+            raise SystemExit(f"::error::refused: {head} is not the commit `{DAILY_GREEN}` points to ({green}); "
+                             "a nightly ships only the commit of the newest fully green daily run, with its SDK")
+        return sha
+    sha = run("git", "rev-parse", "--verify", "--quiet", f"{head or 'refs/remotes/origin/main'}^{{commit}}",
+              check=False).strip()
+    if not sha:
+        raise SystemExit(f"::error::refused: {head} is not a commit of this repository")
+    if subprocess.run(["git", "merge-base", "--is-ancestor", sha, "refs/remotes/origin/main"], cwd=ROOT).returncode:
+        raise SystemExit(f"::error::refused: {sha} is not on main; a snapshot builds only a commit of main")
+    if not fork_gate_passed(sha):
+        raise SystemExit(f"::error::refused: dyna-checks' gate jobs ({', '.join(sorted(SNAPSHOT_GATE))}) "
+                         f"did not all pass on a main push of {sha}; a snapshot needs the gate green on its commit")
+    return sha
+
+
+def build_tag(channel, date, sha):
+    """A build's tag and the version it installs as: `nightly-<date>-<short>` or `snapshot-<date>-<short>`
+    (horizon_release_sign::Channel parses it; the launcher installs under it)."""
+    return f"{channel}-{date}-{sha[:7]}"
+
+
+def green_main_head(parity=False, eligible=None):
     """The newest commit on main whose checks passed: what an automatic release builds. With parity (game
     releases), the newest commit parity-main passed on whose checks passed too: parity-main runs on batches of
     merges, so the commits a run skipped are covered by the next one, and a superseded run counts for nothing. A
     later batch that failed holds only the merges after that commit, which the green one doesn't contain."""
+    if REPO == "arismoko/horizon":
+        # Runs are ordered by creation, not completion: a late old run must not
+        # displace a newer push. Paginate beyond bursts of cancelled main runs.
+        pages = gh_json("api", "--paginate", "--slurp",
+                        f"repos/{REPO}/actions/workflows/dyna-ci.yml/runs?branch=main&event=push&per_page=100")
+        seen = set()
+        for page in pages:
+            for entry in page["workflow_runs"]:
+                sha = entry["head_sha"]
+                if entry["head_branch"] != "main" or entry["event"] != "push" or sha in seen:
+                    continue
+                seen.add(sha)
+                if eligible is not None and not eligible(sha):
+                    continue
+                # The wasm fixture left main pushes for the daily run (daily-green), so the gate alone counts here.
+                if gate_jobs_passed(entry["id"], FORK_GATE):
+                    return sha
+        return None
     if parity:
         # Only the successful runs: while merges land, one run at a time finishes (the pending one is replaced at
         # every push), and a later failed or timed-out batch must not starve the Nightly of the commit an earlier
@@ -657,6 +666,10 @@ def main():
     parser.add_argument("command", choices=["decide", "notes", "gate"])
     parser.add_argument("--kind", choices=["game", "launcher"], required=True)
     parser.add_argument("--head", help="the commit to release (default: the newest commit on main whose checks passed)")
+    parser.add_argument("--daily", action="store_true",
+                        help="decide: the daily run's nightly, without the batch-size and age rules")
+    parser.add_argument("--channel", choices=["nightly", "snapshot"],
+                        help="decide: the fork's kind of build, which picks and checks the commit (see above)")
     parser.add_argument("--tag", help="notes: the release's tag")
     parser.add_argument("--force", action="store_true", help="release even without player-facing changes, before merges settle, while paused or before parity-main passed")
     parser.add_argument("--out", type=Path, help="notes: write title.txt and body.md here")
@@ -679,7 +692,7 @@ def main():
 
     # Game releases ship only a commit the vanilla harnesses passed on (parity-main, docs/release-flow.md).
     parity = args.kind == "game" and args.command == "decide" and not args.force
-    head = args.head or green_main_head(parity)
+    head = channel_head(args.channel, args.head) if args.channel else args.head or green_main_head(parity)
     if not head:
         result = {"release": False, "reason": "main's latest checks did not pass" + (
             " or parity-main did not pass on them" if parity else "")}
@@ -687,6 +700,15 @@ def main():
         write_outputs({"release": "false", "reason": result["reason"]})
         return 0
     head = run("git", "rev-parse", head).strip()
+    if args.channel == "snapshot" and args.command == "decide":
+        # A snapshot is for testing a commit of main, never for players: the gate on its commit is its only rule (no
+        # batch, cap, pause or release-blocker), and its tag is its own (never `nightly`).
+        tag = build_tag("snapshot", now.date().isoformat(), head)
+        result = {"release": True, "reason": f"the gate passed on {head[:9]}: snapshot {tag}", "tag": tag,
+                  "head": head, "urgent": False}
+        print(json.dumps(result, indent=1))
+        write_outputs({"release": "true", "reason": result["reason"], "tag": tag, "head": head, "urgent": "false"})
+        return 0
     nightly = published_nightly() if args.kind == "game" else None
     if nightly:
         run("git", "fetch", "--quiet", "--force", "origin", "refs/tags/nightly:refs/tags/nightly")
@@ -696,7 +718,7 @@ def main():
     if args.command == "notes":
         version = args.tag or "unreleased"
         previous = last["tag_name"] if last and last["tag_name"] != version else None
-        title, body = notes(args.kind, version, prs, known_issues(), previous=previous)
+        title, body = notes(args.kind, version, prs, known_issues(), previous=previous, repository=REPO)
         if args.out:
             args.out.mkdir(parents=True, exist_ok=True)
             (args.out / "title.txt").write_text(title + "\n")
@@ -710,12 +732,12 @@ def main():
     new_line = f"{line[0]}.{line[1]}" if line and first_on_line(tags, prefix, line) and not nightly else None
     blockers = open_blockers() if args.kind == "game" else []
     release, reason = decision(args.kind, prs, now, os.environ.get("RELEASES_PAUSED") == "1", args.force, new_line,
-                               blockers)
-    if release and args.head and parity and not (passed_on("parity-main", head) and passed_on("checks", head)):
+                               blockers, daily=args.daily)
+    if release and args.head and parity and not args.channel and not (passed_on("parity-main", head) and passed_on("checks", head)):
         release, reason = False, f"waiting for checks and parity-main to pass on {head[:9]}"
     urgent = False
     if args.kind == "game":
-        release, reason, urgent = nightly_decision(release, reason, prs, nightly_building(now),
+        release, reason, urgent = nightly_decision(release, reason, prs, nightly_building(),
                                                    len(nightly_builds_today(now.date().isoformat())), args.force)
     minor = any("feature" in pr["labels"] for pr in prs if pr["paths"])
     tag = "nightly" if args.kind == "game" else next_launcher_tag(tags, minor, line)

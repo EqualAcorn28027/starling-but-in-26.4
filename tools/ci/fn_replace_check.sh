@@ -2,16 +2,16 @@
 # Function replacement end to end (fn-replace): native mods' `[[native.mixin]]` rows (and API-only mods) built by the
 # launcher's normal native build against a PREBUILT game, with no game rebuild, then run on a
 # dedicated server.
-#   [FNR_MODS="alpha beta"] [FNR_MOD_ROOT=DIR] [FNR_ROUTE=prebuilt|prebuilt-api] [FNR_TARGET=HOST] tools/ci/fn_replace_check.sh LAUNCHER SDK_BASE SCRATCH [RESOURCES]
-# SDK_BASE is a folder holding one `sdk-<commit>/` release folder (the SDK's archives, `sdk.json`, `SHA256SUMS` and its
-# signature) of this checkout's HEAD: the launcher reads its SDK from there (HORIZON_SDK_BASE), checking the signature
-# as it does a release's. A CI dry run signs its candidate SDK with a throwaway key and passes the public key in
-# HORIZON_SDK_TRUSTED_KEY, which only a launcher built with debug_assertions trusts (horizon_release_sign::sdk_keys_for);
-# a published release needs no key. With RESOURCES (a prepared `horizon-client/26.3` folder), the server starts, takes `/tick` commands
+#   [FNR_MODS="alpha beta"] [FNR_MOD_ROOT=DIR] [FNR_ROUTE=prebuilt|prebuilt-api] tools/ci/fn_replace_check.sh LAUNCHER SDK SCRATCH [RESOURCES]
+# FNR_WASM_LAYOUT_PACKAGE=valid.hmod FNR_WASM_STD=std.wasm adds a wasm point-layout refusal check
+# to the with-RESOURCES server run (not the build/link-only CI mode):
+# its exported layout fingerprint is changed to zero, and its integrity hash is updated.
+# SDK is a folder from `tools/prebuilt_game.py build --server` at this checkout's HEAD. With
+# RESOURCES (a prepared `horizon-client/26.3` folder), the server starts, takes `/tick` commands
 # and stops; every mixin helper prints a line starting `fnr:`.
 set -euo pipefail
 launcher=$(realpath "$1")
-sdk_base=$(realpath "$2")
+sdk=$(realpath "$2")
 scratch=$3
 resources=${4:-}
 if [ -n "$resources" ]; then resources=$(realpath "$resources"); fi
@@ -19,10 +19,12 @@ side=${FNR_SIDE:-server}
 case "$side" in server|client) ;; *) echo "FNR_SIDE must be server or client" >&2; exit 2;; esac
 root=$(git rev-parse --show-toplevel)
 # The game revision is the SDK's: its source is what a patched function is copied out of.
-release=$(find "$sdk_base" -mindepth 1 -maxdepth 1 -type d -name 'sdk-*')
-test "$(echo "$release" | wc -l)" = 1 && test -n "$release" || { echo "$sdk_base must hold exactly one sdk-<commit> folder" >&2; exit 2; }
-revision=${release##*/sdk-}
+revision=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['commit'])" "$2/horizon-prebuilt.json")
 mixins=$(sed -n 's/^pub const REV: &str = "\(.*\)";$/\1/p' "$root/crates/horizon-mod-package/src/mixins_tool.rs")
+# The launcher's cache folder name: the package layout is numbered in one place.
+format=$(tr -d '[:space:]' < "$root/crates/horizon-mod-package/src/sdk/package-format")
+case $format in ''|*[!0-9]*) echo "crates/horizon-mod-package/src/sdk/package-format must hold one number, not '$format'" >&2; exit 2;; esac
+archive=horizon-prebuilt-v$format-
 
 # FNR_KEEP=1 keeps the launcher's folder (toolchain, horizon-mixins, source): a warm build.
 # FNR_MIXINS_FROM_SOURCE=1 builds horizon-mixins from its pinned source, dropping a kept tool: the
@@ -34,18 +36,40 @@ data=$scratch/launcher
 
 # The pinned source a patched function is copied out of, from this checkout.
 source=$data/native/source/$revision
-rm -rf "$source"
+rm -rf "$source" "$data/native/prebuilt"
 mkdir -p "$source"
 git -C "$root" archive "$revision" | tar -x -C "$source"
 find "$source" -type l -delete
 printf '%s' "$revision" > "$source/.horizon-revision"
 
+# The prebuilt game, where the launcher keeps a downloaded one.
+host=$(rustc -vV | sed -n 's/^host: //p')
+mkdir -p "$data/native/prebuilt"
+sdk_suffix=
+if [ "$side" = server ]; then sdk_suffix=-server; fi
+# Laid out as the launcher unpacks one: the identity's `runtime` and `api` slices in folders of
+# their own, every other file in `engine`, hard-linked where it can.
+python3 - "$sdk" "$data/native/prebuilt/$revision-$archive$host$sdk_suffix" <<'LAYOUT'
+import json, os, shutil, sys
+from pathlib import Path
+sdk, build = Path(sys.argv[1]), Path(sys.argv[2])
+slices = json.loads((sdk / "horizon-prebuilt.json").read_text())["slices"]
+placed = {name: kind for kind in ("runtime", "api") for name in slices[kind]}
+for path in sdk.rglob("*"):
+    if path.is_file():
+        name = path.relative_to(sdk).as_posix()
+        to = build / placed.get(name, "engine") / name
+        to.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.link(path, to)
+        except OSError:
+            shutil.copy2(path, to)
+LAYOUT
+
 base=$data/versions/ci
-game=$(cd "$root/tools" && python3 -c 'import lab; print(lab.VERSION)')
-base_resources=$base/.local/horizon-client/$game
-mkdir -p "$base_resources"
+mkdir -p "$base/.local/horizon-client/26.3"
 touch "$base/.installed"
-echo '{}' > "$base_resources/horizon-resources.json"
+echo '{}' > "$base/.local/horizon-client/26.3/horizon-resources.json"
 version=$data/versions/native-ci
 mkdir -p "$version"
 touch "$version/.installed"
@@ -58,32 +82,16 @@ mods=$scratch/mods/fnr
 mkdir -p "$mods"
 for mod in ${FNR_MODS:-alpha beta}; do
   cp -r "${FNR_MOD_ROOT:-$root/tools/ci/fn-replace-check}/$mod" "$mods/fnr_$mod"
-  sed -i "s/^game = \"GAME\"$/game = \"$game\"/; s/^horizon = \"HEAD\"$/horizon = \"$revision\"/; s/^mixins = \"MIXINS\"$/mixins = \"$mixins\"/" "$mods/fnr_$mod/horizon-mod.toml"
+  sed -i "s/^horizon = \"HEAD\"$/horizon = \"$revision\"/; s/^mixins = \"MIXINS\"$/mixins = \"$mixins\"/" "$mods/fnr_$mod/horizon-mod.toml"
 done
-# The game library (libhorizon_mod_host.so / .dylib, or horizon_mod_host.dll on Windows): its SHA-256 in the SDK's
-# runtime archive for this side, which the unpacked copy must still match once the mods are built.
-game_hash=$(python3 - "$release" "$side" <<'PYGAME'
-import hashlib, os, sys, tarfile
-from pathlib import Path
-release, side = Path(sys.argv[1]), sys.argv[2]
-archives = [a for a in release.glob("runtime-*.tar.xz") if a.name.endswith("-server.tar.xz") == (side == "server")]
-target = os.environ.get("FNR_TARGET", "")
-if target:
-    suffix = "-server" if side == "server" else ""
-    archives = [a for a in archives if a.name == f"runtime-{target}{suffix}.tar.xz"]
-assert len(archives) == 1, f"one runtime archive for {target or 'the host'}/{side}, found {[a.name for a in archives]}; set FNR_TARGET when using a complete SDK"
-with tarfile.open(archives[0], "r:xz") as tar:
-    names = [m for m in tar.getmembers() if m.isfile() and Path(m.name).name.endswith(("horizon_mod_host.so", "horizon_mod_host.dylib", "horizon_mod_host.dll"))]
-    assert len(names) == 1, f"one game library, found {[m.name for m in names]}"
-    print(hashlib.sha256(tar.extractfile(names[0]).read()).hexdigest())
-PYGAME
-)
-game_library() { find "$data/native/prebuilt/$revision"-* -type f \( -name '*horizon_mod_host.so' -o -name '*horizon_mod_host.dylib' -o -name '*horizon_mod_host.dll' \) | head -1; }
+# The game library: libhorizon_mod_host.so / .dylib, or horizon_mod_host.dll on Windows.
+game_library() { ls "$sdk"/deps/*horizon_mod_host.so "$sdk"/deps/*horizon_mod_host.dylib "$sdk"/deps/*horizon_mod_host.dll 2>/dev/null | head -1; }
+game_hash=$(sha256sum "$(game_library)" | cut -d' ' -f1)
 
 env_vars=(HORIZON_HOME="$scratch/home" HORIZON_LAUNCHER_HOME="$data" XDG_DATA_HOME="$scratch/data"
   XDG_CONFIG_HOME="$scratch/config" HORIZON_LAUNCHER_NO_SELF_UPDATE=1 HORIZON_NO_AUDIO=1
   HORIZON_LAUNCHER_TRASH="$scratch/trash" HORIZON_LAUNCHER_CLIPBOARD="$scratch/clipboard"
-  HORIZON_LAUNCHER_DESKTOP="$scratch/desktop" HORIZON_NATIVE_CARGO_TIMINGS=1 HORIZON_SDK_BASE="$sdk_base")
+  HORIZON_LAUNCHER_DESKTOP="$scratch/desktop" HORIZON_NATIVE_CARGO_TIMINGS=1)
 started=$(date +%s.%N)
 output_args=()
 if [ -n "${FNR_MIXINS_FROM_SOURCE:-}" ]; then
@@ -99,13 +107,10 @@ test -z "${built:-}" || exit "$built"
 # The launcher's plan for this build, an instance's or a server folder's export alike: the prebuilt game.
 grep -F 'Prebuilt game: only the mods compile' "$scratch/native-build.err"
 if [ "$side" = client ]; then
-  binary=$(find "$data/versions" -type f \( -name horizon-client -o -name horizon-client.exe \) ! -path "$version/*" | head -1)
+  binary=$(find "$data/versions" -type f -name horizon-client | head -1)
   test -n "$binary"
   cp -a "$(dirname "$binary")" "$scratch/engine"
-  case "$binary" in
-    *.exe) cp "$scratch/engine/horizon-client.exe" "$scratch/engine/horizon-engine.exe" ;;
-    *) cp "$scratch/engine/horizon-client" "$scratch/engine/horizon-engine" ;;
-  esac
+  cp "$scratch/engine/horizon-client" "$scratch/engine/horizon-engine"
 fi
 echo "native build: $(python3 -c "print(round($(date +%s.%N) - $started, 1))") s"
 test -x "$scratch/engine/horizon-engine" || test -x "$scratch/engine/horizon-engine.exe"
@@ -155,10 +160,7 @@ if [ -n "${FNR_ROUTE:-}" ]; then grep -F "Native mods route: $FNR_ROUTE." "$log"
 if [ "${FNR_ROUTE:-}" = prebuilt-api ]; then
   marker=$(sed -n 's/^pub static CAPABILITY: \[u8; [0-9]*\] = \*b"\([^"]*\)";$/\1/p' "$root/crates/horizon-mod-package/src/holder.rs")
   test -n "$marker"
-  # Whichever of the two exists: `ls` of the missing one exits 2, which pipefail would make the step's exit.
-  for played in "$scratch/engine/horizon-engine" "$scratch/engine/horizon-engine.exe"; do
-    [ -f "$played" ] && break
-  done
+  played=$(ls "$scratch/engine/horizon-engine" "$scratch/engine/horizon-engine.exe" 2>/dev/null | head -1)
   grep -qaF "$marker" "$played" || { echo "$played does not carry the holder marker $marker"; exit 1; }
   echo "holder marker $marker found in $played"
 fi
@@ -169,6 +171,12 @@ if [ -n "$resources" ]; then
   run=$scratch/run
   mkdir -p "$run"
   echo eula=true > "$run/eula.txt"
+  layout_mod=
+  if [ -n "${FNR_WASM_LAYOUT_PACKAGE:-}" ]; then
+    cp "${FNR_WASM_STD:?set FNR_WASM_STD to the matching horizon-wasm-std.wasm}" "$scratch/engine/horizon-wasm-std.wasm"
+    layout_mod=$(python3 "$root/tools/ci/mismatch_wasm_layout.py" "$FNR_WASM_LAYOUT_PACKAGE" "$run/horizon-mods/layout-refused.hmod")
+    printf 'mod.%s:true\n' "$layout_mod" > "$run/horizon-mods.txt"
+  fi
   # Compile a changed copy of one mod, then swap only its library into the first build.
   # Its public probe adds compiled code without changing the hooks the check asserts below.
   executable_hash=$(sha256sum "$scratch/engine/horizon-engine" | cut -d' ' -f1)
@@ -240,6 +248,9 @@ fill 0 100 0 9 100 9 minecraft:hopper[facing=east]{Items:[{Slot:0b,id:"minecraft
     (cd "$run" && env "${env_vars[@]}" timeout 180 "$scratch/engine/horizon-engine" --resources "$(realpath "$resources")" \
       --dedicated --nogui) > "$scratch/server.log" 2>&1 || true
   grep -F 'fnr:' "$scratch/server.log"
+  if [ -n "$layout_mod" ]; then
+    grep -F "wasm mod $layout_mod refused: built for another version of the mod points API (mod layout 0, game layout " "$scratch/server.log"
+  fi
   if [[ " ${FNR_MODS:-alpha beta} " == *" alpha "* ]]; then
     grep -F 'OVERWRITE by fnr_alpha' "$scratch/server.log"
   fi
@@ -261,8 +272,10 @@ fill 0 100 0 9 100 9 minecraft:hopper[facing=east]{Items:[{Slot:0b,id:"minecraft
     grep -F 'fnr: loop count own #1: fnr_loop:counter' "$scratch/server.log"
     grep -F 'fnr: loop throttle skips #1:' "$scratch/server.log"
     grep -F 'fnr: loop HEAD tick_block_entities' "$scratch/server.log"
-    # A call-site row inside the loop body ran in the loop's copy.
+    # A call-site row inside the loop body ran in the loop's copy, and an API listener at the entry
+    # fired through the same cell as the loop.
     grep -F 'fnr: loop MODIFY_EXPRESSION_VALUE chunk check inside the loop' "$scratch/server.log"
+    grep -F 'fnr: loop api head listener at tick_block_entities' "$scratch/server.log"
     grep -F "Published loops: 1 filled by $slots mod slots" "$log"
     # The slot ran the loop again from inside it: the nested run was the game's own, logged once.
     grep -F 'fnr: loop count ran the loop again inside it: true' "$scratch/server.log"
@@ -275,6 +288,7 @@ fill 0 100 0 9 100 9 minecraft:hopper[facing=east]{Items:[{Slot:0b,id:"minecraft
   fi
   if [[ " ${FNR_MODS:-alpha beta} " == *" api_only "* ]]; then
     grep -F 'fnr: api_only server_started, sin 0.479' "$scratch/server.log"
+    grep -F 'fnr: api_only listener at tick_block_entities' "$scratch/server.log"
   fi
   if [[ " ${FNR_MODS:-alpha beta} " == *" fdshape "* ]]; then
     grep -F 'fnr: native_server_started dedicated=true' "$scratch/server.log"

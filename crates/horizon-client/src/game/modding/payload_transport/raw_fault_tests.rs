@@ -1,4 +1,4 @@
-//! Main-thread fault isolation on one raw channel (arismoko/horizon#3209), through a published server and a
+//! Main-thread fault isolation on one raw channel (#3209), through a published server and a
 //! vanilla-shaped TCP peer that never answers the Horizon payload query: the first declaring
 //! mod stages a write and fails, the second commits its own; the first's write is rolled back
 //! before the second runs, each runs once per message in load order, and the connection stays.
@@ -34,20 +34,18 @@ impl IPayloadHandler for Step {
         bytes: PayloadBytes,
         context: &mut dyn IPayloadContext,
     ) -> Result<(), mod_api::PayloadHandleError> {
+        self.step(bytes, context)
+            .map_err(mod_api::PayloadHandleError::Failed)
+    }
+}
+impl Step {
+    fn step(&self, bytes: PayloadBytes, context: &mut dyn IPayloadContext) -> Result<(), String> {
         assert_eq!(std::thread::current().name(), Some("Server thread"));
         let round = bytes.0[0];
-        let player = context
-            .player()
-            .map_err(|e| mod_api::PayloadHandleError::Failed(format!("{e:?}")))?;
-        let host = context
-            .server_host()
-            .map_err(|e| mod_api::PayloadHandleError::Failed(format!("{e:?}")))?;
-        let living = host
-            .living(player.entity())
-            .ok_or_else(|| mod_api::PayloadHandleError::Failed("no living player".into()))?;
-        let seen = living
-            .health(host)
-            .ok_or_else(|| mod_api::PayloadHandleError::Failed("no health".into()))?;
+        let player = context.player().map_err(|e| format!("{e:?}"))?;
+        let host = context.server_host().map_err(|e| format!("{e:?}"))?;
+        let living = host.living(player.entity()).ok_or("no living player")?;
+        let seen = living.health(host).ok_or("no health")?;
         self.log.lock().unwrap().push((self.name, round, seen));
         if self.fails {
             assert!(living.set_health(host, STAGED));
@@ -56,15 +54,13 @@ impl IPayloadHandler for Step {
                 Some(STAGED),
                 "the write is staged in place"
             );
-            return Err(mod_api::PayloadHandleError::Failed(
-                "refused after staging a write".into(),
-            ));
+            return Err("refused after staging a write".into());
         }
         assert!(living.set_health(host, COMMITTED));
         context
             .reply(&PayloadId(CHANNEL.into()), bytes)
             .map(drop)
-            .map_err(|e| mod_api::PayloadHandleError::Failed(format!("reply: {e:?}")))
+            .map_err(|e| format!("reply: {e:?}"))
     }
 }
 struct Declares(Arc<Step>);
@@ -79,7 +75,7 @@ impl Hooks for Declares {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs HORIZON_TEST_RESOURCES; starts an integrated server and a physical TCP client"]
 fn a_failing_raw_handler_rolls_back_alone_and_the_next_one_commits() {
     super::tests::require_resources();
     if super::super::native_entity_refs::tests::run_fresh_cases(
@@ -170,102 +166,6 @@ fn a_failing_raw_handler_rolls_back_alone_and_the_next_one_commits() {
             assert_ne!(full, COMMITTED);
             drop(peer);
             game.leave_server(None).unwrap();
-        });
-    });
-}
-
-const RESUME_NAME: &str = "game::payload_transport::raw_fault_tests::a_crash_resuming_the_inbox_after_a_raw_message_still_saves_the_players";
-
-/// The integrated server panics as it resumes the packets after a raw message (`resume_raw_inbox`,
-/// with the hub out of the game): the hub is put back, so the crash's stop saves the guest.
-#[test]
-#[ignore = "daily"]
-fn a_crash_resuming_the_inbox_after_a_raw_message_still_saves_the_players() {
-    super::tests::require_resources();
-    if super::super::native_entity_refs::tests::run_fresh_cases(
-        RESUME_NAME,
-        "HORIZON_RAW_RESUME_CHILD",
-        &["resume"],
-    ) {
-        return;
-    }
-    // A fresh process for this case alone: no other test sees the fixture.
-    *crate::game::dedicated::TEST_CRASH_FIXTURE_ANY_THREAD
-        .lock()
-        .unwrap() = Some(("resume", 1));
-    let log = Log::default();
-    let step = Box::new(Declares(Arc::new(Step {
-        name: "resumeprobe",
-        fails: false,
-        log: log.clone(),
-    })));
-    let mods = vec![ModEntry::new("resumeprobe", step)].into();
-    mod_platform::testing::with_mods(mods, || {
-        super::super::native_entity_refs::tests::with_client_game(|game| {
-            game.settings.render_distance = 2;
-            game.settings.simulation_distance = 2;
-            let options = horizon_client::title::WorldOptions {
-                world_type: horizon_client::save::WorldPreset::Flat,
-                ..Default::default()
-            };
-            game.open_integrated(
-                "raw_resume",
-                Some("Raw resume"),
-                Some(1),
-                true,
-                Some(&options),
-            )
-            .unwrap();
-            let deadline = Instant::now() + Duration::from_secs(60);
-            while !game
-                .remote
-                .as_ref()
-                .is_some_and(|r| r.logged_in && r.joined)
-            {
-                game.poll_remote().unwrap();
-                assert!(Instant::now() < deadline);
-                std::thread::yield_now();
-            }
-            let server = game.integrated.as_ref().unwrap();
-            let port = server
-                .call(|server| {
-                    server.publish(super::super::lan::LanSettings {
-                        port: 0,
-                        guest_commands: false,
-                        force_game_mode: false,
-                    })
-                })
-                .expect("integrated server answered publication request")
-                .unwrap();
-            let mut peer = connect_vanilla_peer(port);
-            let uuid = horizon_protocol::crypto::offline_uuid(PLAYER);
-            let file = server
-                .call(move |server| horizon_client::lan::playerdata::path(&server.world_root, uuid))
-                .unwrap();
-            let _ = std::fs::remove_file(&file);
-            peer.send(
-                &play::Serverbound::CustomPayload(cfg::CustomPayload {
-                    channel: CHANNEL.into(),
-                    data: vec![1],
-                })
-                .encode(),
-            )
-            .unwrap();
-            let deadline = Instant::now() + Duration::from_secs(60);
-            while !game.integrated.as_ref().unwrap().stopped() {
-                let _ = game.poll_remote();
-                assert!(Instant::now() < deadline, "the server crashed and stopped");
-                std::thread::yield_now();
-            }
-            let failure = game.integrated.take().unwrap().stop().unwrap_err();
-            assert!(
-                failure.to_string().contains("crash fixture at resume"),
-                "{failure}"
-            );
-            assert_eq!(log.lock().unwrap().len(), 1, "the raw message was handled");
-            assert!(file.exists(), "the crash's stop saved the guest");
-            drop(peer);
-            let _ = game.leave_server(None);
         });
     });
 }

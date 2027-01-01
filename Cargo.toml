@@ -1,6 +1,7 @@
 [workspace]
-exclude = ["crates/horizon-telemetry-server", "launcher", "crates/horizon-mod-registry", "third_party/wgpu-hal", "third_party/naga", "third_party/libmimalloc-sys", "tools/fixtures/paper-trace-mod"]
+exclude = ["crates/horizon-telemetry-server", "launcher", "crates/horizon-mod-registry", "third_party/wgpu-hal", "third_party/naga", "third_party/libmimalloc-sys", "third_party/winit", "third_party/android-activity", "tools/fixtures/paper-trace-mod"]
 members = [
+    "crates/starling-catalog",
     "crates/horizon-guest-stack",
     "crates/horizon-mod-vocab",
     "crates/horizon-game-discovery",
@@ -10,14 +11,8 @@ members = [
     "crates/horizon-mod-host",
     "crates/horizon-game",
     "crates/horizon-official",
-    "extras/mods/inventory",
     "crates/horizon-heartbeat",
-    "crates/horizon-name-tag",
-    "crates/horizon-pregen",
-    "crates/horizon-pvp-hud",
-
     "crates/horizon-core",
-    "crates/horizon-simd",
     "crates/horizon-platform",
     "crates/horizon-addresses",
     "crates/horizon-mod-runtime",
@@ -27,32 +22,23 @@ members = [
     "crates/horizon-narrator",
     "crates/horizon-threads",
     "crates/horizon-hdr",
-    "crates/horizon-gamecontroller",
     "crates/horizon-world",
-    "crates/horizon-chunk-store",
     "crates/horizon-client",
+    # Starling: the game as a NativeActivity library; empty on other targets.
+    "crates/horizon-android",
     "crates/horizon-engine-slots",
     "crates/horizon-mod-points",
     "crates/horizon-internals",
     "crates/horizon-client-lib",
-    # horizon-ctl, the control socket CLI and its MCP server (platform).
-    "crates/horizon-ctl",
-    "crates/horizon-gameplay",
-    "crates/horizon-client-gameplay",
     "crates/horizon-client-core",
     "crates/horizon-client-input",
     "crates/horizon-client-render",
-    "crates/horizon-splitscreen",
-    "crates/horizon-pack-formats",
     "crates/horizon-command",
     "crates/horizon-items",
     "crates/horizon-server-files",
     "crates/horizon-java-properties",
     "crates/horizon-anticheat",
-    "crates/horizon-antidupe",
     "crates/horizon-chat-filter",
-    "crates/horizon-chunk-codec",
-    "crates/horizon-chunk-native",
     # The Model Context Protocol, shared by horizon-ctl, horizon-server and the launcher.
     "crates/horizon-mcp",
     "crates/horizon-server",
@@ -70,25 +56,27 @@ members = [
     "crates/horizon-friends",
     "crates/horizon-relay",
     "crates/horizon-mod-package",
+    "crates/horizon-mod-bridge",
     "crates/horizon-mod-wasm",
     "crates/horizon-mod-api-gen",
-    "crates/horizon-stage",
     "crates/horizon-mod-api",
     "crates/horizon-mod-dimension-game",
     "crates/horizon-hot-paths-game",
     "crates/horizon-mod-api-macros",
+    "crates/horizon-mod-point-shape",
     "crates/horizon-mod-source",
     "crates/horizon-mod-surface",
+    "crates/horizon-mod-point-emit",
     "crates/horizon-mod-api-gen/dispatch-tests",
     "crates/horizon-mod-wasm/wire-loopback",
     "crates/cargo-horizon-mod",
     "crates/horizon-port-pack",
-    "crates/horizon-port-pack-cli",
     "crates/horizon-shaders",
     "crates/horizon-optifine",
     "crates/horizon-polytone",
     "crates/horizon-shader-api",
     "crates/horizon-release-sign",
+    "crates/starling-account",
     "crates/horizon-mod-deps",
     "xtask",
 ]
@@ -96,7 +84,7 @@ resolver = "2"
 
 [workspace.package]
 edition = "2024"
-license = "LGPL-3.0-or-later"
+license = "PolyForm-Shield-1.0.0"
 rust-version = "1.95"
 
 # Ports mirror vanilla's Java signatures, index loops and nested generic types
@@ -107,18 +95,31 @@ type_complexity = "allow"
 needless_range_loop = "allow"
 large_enum_variant = "allow"
 
-# wgpu-hal 31.0.1 with Horizon's patches: on NVIDIA with a Wayland surface it waits
-# for swapchain images on the CPU (swapchain/native.rs, `acquire_on_cpu`): a frame
-# that waited for one on the GPU while the compositor held it (screen capture running,
-# KDE Wayland) hung the GPU until the kernel's Xid 109 timeout lost the device. Not in
-# Immediate, where the wait cost frames and stuttered with VSync off (#20616). It also
-# skips DXGI adapters without IDXGIAdapter4/IDXGIAdapter3, reports desktop GL's
-# max_texture_units, blits depth/stencil copies on GLES, skips legacy Intel checks on
-# Metal, and guards Metal hosting_window off the main thread.
+# wgpu-hal 30.0.1 with gfx-rs/wgpu#10124: wgpu 30 creates a Vulkan descriptor
+# pool with no pool sizes while it creates the device, which Vulkan allows only
+# since 1.3.215, and Intel's Windows driver for 6th-10th gen iGPUs (HD 520/530,
+# UHD 620/630) crashes on it with an access violation (#746). It also fixes the
+# Metal backend's lookup of the CoreGraphics HDR colour space names, which handed
+# CoreGraphics a symbol's address as the string and crashed HDR output on macOS.
+# And gfx-rs/wgpu#10714: on Windows, Vulkan waits for the acquire fence only in
+# FIFO (VSync), where it was meant to pace frames; with VSync off it made every
+# frame wait for the GPU to finish the one before (#4604).
 # Drop this and the folder once a wgpu release has these fixes.
+#
+# winit 0.30.13 with an input hook on Android (`winit::platform::android::set_input_hook`): its
+# Android backend makes touches of a controller's sticks and a mouse's buttons and drops the
+# rest (hover, the wheel, the buttons' own events), and the app never sees the raw events.
+# Starling takes those there (crates/horizon-client/src/android_lib.rs). A few lines in the
+# backend, marked "Horizon's patch"; nothing changes on the other platforms.
 [patch.crates-io]
 wgpu-hal = { path = "third_party/wgpu-hal" }
-# naga 30.0.1, with fixes to its GLSL frontend and override branch pruning in its backend pass (THIRD_PARTY_NOTICES.md).
+winit = { path = "third_party/winit" }
+# android-activity 0.6.1 whose NativeActivity thread, the game's, has the wasm guest stack on 64-bit
+# Android (horizon-guest-stack): std's 2 MiB was too little for a wasm mod to run on it. One spawn,
+# marked "Horizon's patch" (src/native_activity/glue.rs); the folder drops android-games-sdk, which
+# only GameActivity builds. Drop this once android-activity takes a stack size.
+android-activity = { path = "third_party/android-activity" }
+# naga 30.0.1, with the fixes to its GLSL frontend that shader packs need (THIRD_PARTY_NOTICES.md).
 naga = { path = "third_party/naga" }
 # libmimalloc-sys 0.1.49 whose mimalloc v3 counts bits without POPCNT when MSVC builds it: the
 # game died before main on CPUs without it (Core 2, #7264; THIRD_PARTY_NOTICES.md). Drop this and
@@ -128,21 +129,6 @@ libmimalloc-sys = { path = "third_party/libmimalloc-sys" }
 # Line tables keep file:line in backtraces; full debug info made every
 # example and test binary hundreds of megabytes and slow to link.
 [profile.dev]
-debug = "line-tables-only"
-
-# Test builds compile every unit with this profile (dependencies included),
-# and CI rebuilds workspace test binaries on every run, so debuginfo costs
-# codegen and link time there on every job. Panic locations in test failure
-# output are not debuginfo and stay intact; backtraces still name every
-# frame, just without file:line. Dev builds keep line tables above.
-[profile.test]
-debug = 0
-
-# horizon-client-render builds crash-report stacks from std backtraces,
-# whose frames carry file:line only with debuginfo; the crash tests pin
-# that report format (first stack frame in crash.rs). Keep line tables
-# for this crate in test builds; every other unit stays debuginfo-free.
-[profile.test.package.horizon-client-render]
 debug = "line-tables-only"
 
 # The 512 MiB jar-boundary test still hashes every byte; run the hash kernel optimized.
@@ -191,3 +177,23 @@ inherits = "release"
 lto = false
 codegen-units = 16
 incremental = true
+
+# The Android APK's iteration builds (packaging/android/build_apk.py): fast's optimization, with
+# incremental compilation's own split, so an edit re-optimizes only the parts it touched
+# (codegen-units 16 re-optimized a sixteenth of the game for any change). Measure with fast.
+[profile.quick]
+inherits = "fast"
+codegen-units = 256
+# Each codegen unit optimized on its own: with the default thin local LTO a one-line edit in
+# game/ re-optimized much of the crate (6 minutes for the APK; checking it takes 17 s).
+lto = "off"
+
+# The crates edits land in, lightly optimized; the dependencies stay fully optimized.
+[profile.quick.package.horizon-client]
+opt-level = 1
+
+[profile.quick.package.horizon-android]
+opt-level = 1
+
+[profile.quick.package.horizon-client-lib]
+opt-level = 1

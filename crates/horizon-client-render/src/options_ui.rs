@@ -5,8 +5,6 @@
 mod draw;
 mod pack_drop;
 
-use horizon_core::java_number::{float_to_string, format_fixed2};
-use horizon_optifine::better_grass::Mode as BetterGrassMode;
 use std::time::Instant;
 
 pub use crate::settings::Opt;
@@ -17,8 +15,9 @@ use crate::{
     gamepad::{self, GlyphStyle},
     hdr_calibration::Picture,
     hud::{HudAtlas, HudBatch, rgba},
-    keybinds::{self, CATEGORIES, KeyBinds},
+    keybinds::{self, CATEGORIES, KeyBinds, MAPPINGS},
     lang::{self, LanguageInfo},
+    own_buttons,
     settings::{SOUND_SOURCES, Settings},
     settings_shell as shell,
     text::{self, Style, Text},
@@ -41,6 +40,31 @@ pub(crate) use wheel::slider_unsnapped;
 fn tr(key: &str) -> Text {
     Text::translate(key, &[])
 }
+/// `text` cut to `chars` characters, `...` marking the cut.
+fn clipped(text: &str, chars: usize) -> String {
+    if text.chars().count() <= chars {
+        return text.to_owned();
+    }
+    let cut: String = text.chars().take(chars - 3).collect();
+    format!("{}...", cut.trim_end())
+}
+/// Where the Shader Packs page's folder is, as a player finds it: on a phone, from the storage's
+/// root (`Starling/shaderpacks`), or in the app's own files, which Open Pack Folder sets up a
+/// reachable folder for.
+pub(crate) fn shader_folder_note() -> String {
+    let dir = std::env::current_dir()
+        .unwrap_or_default()
+        .join("shaderpacks");
+    if cfg!(target_os = "android") {
+        if crate::logging::game_home() == crate::logging::private_home() {
+            return "In the app's own files: Open Pack Folder to reach them".into();
+        }
+        if let Ok(shared) = dir.strip_prefix("/storage/emulated/0") {
+            return format!("Folder: {}", shared.display());
+        }
+    }
+    clipped(&format!("Folder: {}", dir.display()), 52)
+}
 
 /// False only in a game built without the `horizon-extras` feature (docs/forking.md), which says
 /// so once at startup: the Options screen then has vanilla's Telemetry Data slot instead of
@@ -50,7 +74,7 @@ fn horizon_extras() -> bool {
     HORIZON_EXTRAS.load(std::sync::atomic::Ordering::Relaxed)
 }
 /// `text` cut into lines of at most `width` characters, at spaces where it has them.
-pub(crate) fn wrap(text: &str, width: usize) -> Vec<String> {
+fn wrap(text: &str, width: usize) -> Vec<String> {
     let mut lines = Vec::new();
     let mut line = String::new();
     for word in text.split_whitespace() {
@@ -92,7 +116,7 @@ fn mod_setting_label(setting: &crate::mod_list::NativeSetting) -> Text {
             .get(*index)
             .map_or_else(|| Text::literal(""), |o| tr(o)),
         V::Range { value, .. } => {
-            let shown = format_fixed2(*value);
+            let shown = format!("{value:.2}");
             Text::literal(shown.trim_end_matches('0').trim_end_matches('.'))
         }
         V::Color(rgb) => Text::literal(format!("#{rgb:06X}")).with_color(*rgb),
@@ -143,7 +167,6 @@ pub(crate) const ACCESSIBILITY_OPTIONS: &[Opt] = &[
     Opt::MonochromeLogo,
     Opt::PanoramaSpeed,
     Opt::HideSplashTexts,
-    Opt::AllowModScreenReplacement,
     Opt::NarratorHotkey,
     Opt::RotateWithMinecarts,
     Opt::HighContrastBlockOutlines,
@@ -185,13 +208,15 @@ impl Opt {
     pub(crate) fn available(self) -> bool {
         !matches!(
             self,
-            // Stored, but signed chat is not enforced yet.
-            Opt::OnlySecureChat
+            // Stored, but there are no blocked players or signed chat yet.
+            Opt::HideMatchedNames
+                | Opt::OnlySecureChat
                 // Saved, but no Horizon system reads them yet: no Realms, no
-                // friends list.
+                // friends list, no directional audio.
                 | Opt::RealmsNotifications
                 | Opt::InGameNotification
                 | Opt::SharePresence
+                | Opt::DirectionalAudio
                 // Saved, but nothing in rendering reads it yet.
                 | Opt::ChunkBuilder
         )
@@ -214,7 +239,6 @@ impl Opt {
             Opt::MonochromeLogo => "darkMojangStudiosBackground",
             Opt::PanoramaSpeed => "panoramaScrollSpeed",
             Opt::HideSplashTexts => "hideSplashTexts",
-            Opt::AllowModScreenReplacement => "horizonAllowModScreenReplacement",
             Opt::NarratorHotkey => "narratorHotkey",
             Opt::RotateWithMinecarts => "rotateWithMinecart",
             Opt::HighContrastBlockOutlines => "highContrastBlockOutline",
@@ -234,17 +258,43 @@ impl Opt {
         })
     }
 
-    /// Documented agent handles used even when the option caption is translated.
-    pub(crate) fn agent_id(self) -> Option<&'static str> {
-        match self {
-            Opt::Fov => Some("fov"),
-            Opt::RenderDistance => Some("render-distance"),
-            _ => None,
-        }
-    }
-
     pub(crate) fn caption(self) -> &'static str {
         match self {
+            Opt::AndroidInputSelection => "Input device",
+            Opt::TouchMode => "Control scheme",
+            Opt::TouchCrosshairGestures => "Touch gestures",
+            Opt::TouchControlHub => "Control hub button",
+            Opt::TouchUiVibration => "UI vibration",
+            Opt::TouchGameVibration => "Gameplay vibration",
+            Opt::TouchAttackButtonLook => "Look while interacting",
+            Opt::TouchMouseSensitivity => "Virtual mouse sensitivity",
+            Opt::TouchAnalog => "360-degree movement",
+            Opt::TouchCircleSize => "Touch circle size",
+            Opt::TouchAttackSide => "Attack indicator side",
+            Opt::TouchHorizontalMargin => "HUD margins: left / right",
+            Opt::TouchVerticalMargin => "HUD margins: top / bottom",
+            Opt::TouchSensitivity => "Touch sensitivity",
+            Opt::TouchSensitivityHorizontal => "Horizontal sensitivity",
+            Opt::TouchSensitivityVertical => "Vertical sensitivity",
+            Opt::TouchMouseButton => "Virtual Mouse Button",
+            Opt::TouchKeyboardButton => "Keyboard Button",
+            Opt::TouchOffhand => "Swap hands button",
+            Opt::TouchShield => "Raise shield with",
+            Opt::TouchButtonScale => "Control button size",
+            Opt::TouchInteract => "Interact button",
+            Opt::TouchLeftHand => "Left handed",
+            Opt::TouchSprintButton => "Sprint button",
+            Opt::TouchSprintToggle => "Toggle sprint button",
+            Opt::TouchInventoryControls => "Controls in inventory",
+            Opt::TouchDynamicJoystick => "Dynamic joystick",
+            Opt::TouchDynamicAreaX => "Dynamic joystick width",
+            Opt::TouchDynamicAreaY => "Dynamic joystick height",
+            Opt::AndroidGyroscope => "Gyroscope aiming",
+            Opt::AndroidGyroSensitivity => "Gyroscope sensitivity",
+            Opt::TouchSwapJumpSneak => "Swap jump / sneak",
+            Opt::TouchAutoSprint => "Auto Sprint",
+            Opt::TouchAvoidCutout => "Avoid camera cutout",
+
             Opt::Fov => "options.fov",
             Opt::RenderDistance => "options.renderDistance",
             Opt::SimulationDistance => "options.simulationDistance",
@@ -274,7 +324,6 @@ impl Opt {
             Opt::Particles => "options.particles",
             Opt::EntityDistance => "options.entityDistanceScaling",
             Opt::EntityShadows => "options.entityShadows",
-            Opt::BetterGrass => "horizon.options.better_grass",
             Opt::BiomeBlend => "options.biomeBlendRadius",
             Opt::Preset => "options.graphics.preset",
             Opt::Mipmaps => "options.mipmapLevels",
@@ -330,7 +379,6 @@ impl Opt {
             Opt::MonochromeLogo => "options.darkMojangStudiosBackgroundColor",
             Opt::PanoramaSpeed => "options.accessibility.panorama_speed",
             Opt::HideSplashTexts => "options.hideSplashTexts",
-            Opt::AllowModScreenReplacement => "options.allowModScreenReplacement",
             Opt::NarratorHotkey => "options.accessibility.narrator_hotkey",
             Opt::RotateWithMinecarts => "options.rotateWithMinecart",
             Opt::HighContrastBlockOutlines => "options.accessibility.high_contrast_block_outline",
@@ -340,14 +388,10 @@ impl Opt {
             // the namespace the client bundles (assets/horizon/lang).
             Opt::PadEnabled => "horizon.options.controller",
             Opt::PadVibration => "horizon.options.vibration",
-            Opt::PadVibrationStrength => "horizon.options.vibration_strength",
-            Opt::PadImpulseStrength => "horizon.options.impulse_strength",
             Opt::PadPlayInBackground => "horizon.options.play_in_background",
             Opt::PadAdaptiveTriggers => "horizon.options.adaptive_triggers",
             Opt::PadLightbar => "horizon.options.lightbar",
             Opt::PadLookSensitivity => "horizon.options.look_sensitivity",
-            Opt::PadFlickStick => "horizon.options.flick_stick",
-            Opt::PadFlickStickSensitivity => "horizon.options.flick_stick_sensitivity",
             Opt::PadPointerSpeed => "horizon.options.pointer_speed",
             Opt::PadScrollSpeed => "horizon.options.scroll_speed",
             Opt::PadRepeatDelay => "horizon.options.repeat_delay",
@@ -356,6 +400,8 @@ impl Opt {
             Opt::PadInvertY => "horizon.options.invert_y",
             Opt::PadCraftOnServers => "horizon.options.craft_on_servers",
             Opt::PadToggleSneak => "horizon.options.sneak_button",
+            Opt::PadServerStick => "horizon.options.server_stick",
+            Opt::PadStickPrompt => "horizon.options.stick_prompt",
             Opt::PadMoveDeadzone => "horizon.options.move_deadzone",
             Opt::PadLookDeadzone => "horizon.options.look_deadzone",
             Opt::PadTriggerThreshold => "horizon.options.trigger_threshold",
@@ -375,7 +421,6 @@ impl Opt {
                 "options.modelPart.hat",
             ][i],
             Opt::SkinLayers3d => "horizon.options.three_d_skin_layers",
-            Opt::MacosShiftHotbarScrollFix => "horizon.options.macos_shift_hotbar_scroll_fix",
             Opt::MainHand => "options.mainHand",
             Opt::AllowServerListing => "options.allowServerListing",
             Opt::RealmsNotifications => "options.realmsNotifications.button",
@@ -389,6 +434,18 @@ impl Opt {
     pub(crate) fn kind(self, s: &Settings) -> Kind {
         let unit = |v: f32, lo: f32, hi: f32| Kind::Slider(((v - lo) / (hi - lo)).clamp(0.0, 1.0));
         match self {
+            Opt::TouchCircleSize => unit(s.touch.circle_size, 16.0, 64.0),
+            Opt::TouchDynamicAreaX => unit(s.touch.dynamic_area_x, 0.0, 1.0),
+            Opt::TouchDynamicAreaY => unit(s.touch.dynamic_area_y, 0.0, 1.0),
+            Opt::TouchHorizontalMargin => unit(s.touch.horizontal_margin, 0.0, 0.12),
+            Opt::TouchVerticalMargin => unit(s.touch.vertical_margin, 0.0, 0.12),
+            Opt::AndroidGyroSensitivity => unit(s.touch.gyro_sensitivity, 0.1, 3.0),
+            Opt::TouchSensitivity => unit(s.touch.sensitivity, 0.1, 3.0),
+            Opt::TouchSensitivityHorizontal => unit(s.touch.sensitivity_horizontal, 0.1, 3.0),
+            Opt::TouchSensitivityVertical => unit(s.touch.sensitivity_vertical, 0.1, 3.0),
+            Opt::TouchMouseSensitivity => unit(s.touch.virtual_mouse_sensitivity, 0.25, 3.0),
+            Opt::TouchButtonScale => unit(s.touch.button_scale, 0.5, 2.0),
+
             Opt::ModSetting(i, j) => {
                 Kind::Slider(mod_setting(s, i, j).map_or(0.0, |m| m.value.fraction()))
             }
@@ -443,16 +500,12 @@ impl Opt {
             Opt::ChatHeightUnfocused => Kind::Slider(s.chat_height_unfocused),
             Opt::ChatLineSpacing => Kind::Slider(s.chat_line_spacing),
             Opt::PadLookSensitivity => Kind::Slider(s.controller.look_sensitivity),
-            Opt::PadFlickStickSensitivity => Kind::Slider(s.controller.flick_stick_sensitivity),
-            // A strength is already 0..1: the slider's position is the value.
-            Opt::PadVibrationStrength => Kind::Slider(s.controller.vibration_strength),
-            Opt::PadImpulseStrength => Kind::Slider(s.controller.impulse_strength),
             Opt::PadPointerSpeed => unit(s.controller.pointer_speed, 0.25, 3.0),
             Opt::PadScrollSpeed => unit(s.controller.scroll_speed, 1.0, 36.0),
             Opt::PadRepeatDelay => unit(s.controller.repeat_delay, 0.1, 1.0),
             Opt::PadRepeatInterval => unit(s.controller.repeat_interval, 0.03, 0.3),
-            Opt::PadMoveDeadzone => unit(s.controller.move_deadzone, 0.0, gamepad::DEADZONE_MAX),
-            Opt::PadLookDeadzone => unit(s.controller.look_deadzone, 0.0, gamepad::DEADZONE_MAX),
+            Opt::PadMoveDeadzone => unit(s.controller.move_deadzone, 0.0, 0.5),
+            Opt::PadLookDeadzone => unit(s.controller.look_deadzone, 0.0, 0.5),
             Opt::PadTriggerThreshold => unit(s.controller.trigger_threshold, 0.1, 0.9),
             Opt::SprintWindow => unit(s.sprint_window as f32, 0.0, 10.0),
             Opt::Page(page, row) => pages::slider_kind(page, row),
@@ -492,25 +545,6 @@ impl Opt {
                 "options.textureFiltering.rgss",
                 "options.textureFiltering.anisotropic",
             ][s.file.int("textureFiltering").clamp(0, 2) as usize],
-            // `MusicToastDisplayState`: a tooltip per value.
-            Opt::MusicToast => [
-                "options.musicToast.never",
-                "options.musicToast.pauseMenu",
-                "options.musicToast.pauseMenuAndToast",
-            ][s.file.int("musicToast").clamp(0, 2) as usize],
-            // Options.sharePresence: a tooltip per value.
-            Opt::SharePresence => [
-                "options.sharePresence.none",
-                "options.sharePresence.limited",
-                "options.sharePresence.all",
-            ][s.file.int("sharePresence").clamp(0, 2) as usize],
-            Opt::DirectionalAudio => {
-                return directional_audio_tooltip(s.directional_audio()).into();
-            }
-            // Options.improvedTransparency's tooltip is the OIT one.
-            Opt::ImprovedTransparency => "options.improvedTransparency.oit",
-            // Options.realmsNotifications: the caption's `.button` is not in its tooltip key.
-            Opt::RealmsNotifications => "options.realmsNotifications",
             // InputQuirks.REPLACE_CTRL_KEY_WITH_CMD_KEY: Cmd+B on macOS.
             Opt::NarratorHotkey if cfg!(target_os = "macos") => {
                 "options.accessibility.narrator_hotkey.mac"
@@ -543,10 +577,8 @@ impl Opt {
             Opt::ChunkFade => Some(40),
             Opt::MenuBlur => Some(10),
             Opt::NotificationDisplayTime => Some(95),
-            Opt::PadMoveDeadzone | Opt::PadLookDeadzone => Some(90),
+            Opt::PadMoveDeadzone | Opt::PadLookDeadzone => Some(50),
             Opt::PadTriggerThreshold => Some(80),
-            // 5% a step, so "100%" is one of them.
-            Opt::PadVibrationStrength | Opt::PadImpulseStrength => Some(20),
             Opt::SprintWindow => Some(10),
             _ => None,
         }
@@ -594,6 +626,144 @@ impl Opt {
             return mod_setting(s, i, j).map_or_else(|| Text::literal(""), mod_setting_label);
         }
         let c = self.caption();
+        let touch_value = match self {
+            Opt::TouchMode => Some(
+                crate::android_controls::Mode::SCHEMES
+                    .iter()
+                    .find(|(mode, split, _)| {
+                        *mode == s.touch.mode
+                            && (!matches!(
+                                mode,
+                                crate::android_controls::Mode::Dpad
+                                    | crate::android_controls::Mode::Tap
+                            ) || *split == s.touch.split_controls)
+                    })
+                    .map_or("Joystick & aim crosshair", |(_, _, label)| *label)
+                    .to_owned(),
+            ),
+            Opt::TouchCircleSize => Some(format!("{} px", s.touch.circle_size.round())),
+            Opt::TouchAttackSide => Some(
+                if s.touch.attack_indicator_left {
+                    "Left"
+                } else {
+                    "Right"
+                }
+                .into(),
+            ),
+            Opt::TouchHorizontalMargin => {
+                Some(format!("{:.1}%", s.touch.horizontal_margin * 100.0))
+            }
+            Opt::TouchVerticalMargin => Some(format!("{:.1}%", s.touch.vertical_margin * 100.0)),
+            Opt::AndroidGyroscope => Some(if s.touch.gyroscope { "ON" } else { "OFF" }.into()),
+            Opt::AndroidGyroSensitivity => {
+                Some(format!("{:.0}%", s.touch.gyro_sensitivity * 100.0))
+            }
+            Opt::TouchSensitivity => Some(format!("{:.0}%", s.touch.sensitivity * 100.0)),
+            Opt::TouchSensitivityHorizontal => {
+                Some(format!("{:.0}%", s.touch.sensitivity_horizontal * 100.0))
+            }
+            Opt::TouchSensitivityVertical => {
+                Some(format!("{:.0}%", s.touch.sensitivity_vertical * 100.0))
+            }
+            Opt::TouchMouseButton => Some(
+                if s.touch.virtual_mouse_enabled {
+                    "On"
+                } else {
+                    "Off"
+                }
+                .into(),
+            ),
+            Opt::TouchKeyboardButton => {
+                Some(if s.touch.keyboard_button { "On" } else { "Off" }.into())
+            }
+            Opt::TouchOffhand => Some(if s.touch.offhand_button { "On" } else { "Off" }.into()),
+            Opt::TouchShield => Some(
+                if s.touch.shield_button {
+                    "Button"
+                } else {
+                    "Sneak"
+                }
+                .into(),
+            ),
+            Opt::TouchMouseSensitivity => {
+                Some(format!("{:.0}%", s.touch.virtual_mouse_sensitivity * 100.0))
+            }
+            Opt::TouchAttackButtonLook => Some(
+                if s.touch.attack_button_look {
+                    "ON"
+                } else {
+                    "OFF"
+                }
+                .into(),
+            ),
+            Opt::TouchControlHub => Some(
+                if s.touch.show_control_hub {
+                    "ON"
+                } else {
+                    "OFF"
+                }
+                .into(),
+            ),
+            Opt::TouchUiVibration => Some(if s.touch.ui_vibrate { "ON" } else { "OFF" }.into()),
+            Opt::TouchGameVibration => Some(if s.touch.vibrate { "ON" } else { "OFF" }.into()),
+            Opt::TouchCrosshairGestures => Some(
+                if s.touch.crosshair_gestures {
+                    "ON"
+                } else {
+                    "OFF"
+                }
+                .into(),
+            ),
+            Opt::TouchButtonScale => Some(format!("{:.0}%", s.touch.button_scale * 100.0)),
+            Opt::TouchAnalog => Some(if s.touch.analog_movement { "ON" } else { "OFF" }.into()),
+            Opt::TouchInteract => Some(
+                if s.touch.contextual_interact {
+                    "ON"
+                } else {
+                    "OFF"
+                }
+                .into(),
+            ),
+            Opt::TouchLeftHand => Some(if s.touch.left_handed { "ON" } else { "OFF" }.into()),
+            Opt::TouchSprintButton => Some(if s.touch.sprint_button { "ON" } else { "OFF" }.into()),
+            Opt::TouchSprintToggle => Some(if s.touch.sprint_toggle { "ON" } else { "OFF" }.into()),
+            Opt::TouchInventoryControls => Some(
+                if s.touch.inventory_controls {
+                    "ON"
+                } else {
+                    "OFF"
+                }
+                .into(),
+            ),
+            Opt::TouchDynamicJoystick => Some(
+                if s.touch.dynamic_joystick {
+                    "ON"
+                } else {
+                    "OFF"
+                }
+                .into(),
+            ),
+            Opt::TouchDynamicAreaX => Some(format!("{:.0}%", s.touch.dynamic_area_x * 100.0)),
+            Opt::TouchDynamicAreaY => Some(format!("{:.0}%", s.touch.dynamic_area_y * 100.0)),
+            Opt::TouchSwapJumpSneak => {
+                Some(if s.touch.swap_jump_sneak { "ON" } else { "OFF" }.into())
+            }
+            Opt::AndroidInputSelection => Some(s.touch.input_selection.label().into()),
+            Opt::TouchAutoSprint => Some(
+                if s.touch.sprint_with_joystick {
+                    "ON"
+                } else {
+                    "OFF"
+                }
+                .into(),
+            ),
+            Opt::TouchAvoidCutout => Some(if s.touch.avoid_cutout { "ON" } else { "OFF" }.into()),
+            _ => None,
+        };
+        if let Some(value) = touch_value {
+            return Text::literal(format!("{c}: {value}"));
+        }
+
         match self {
             Opt::ChatDelay => chat_delay_label(s),
             Opt::FovEffects
@@ -602,14 +772,14 @@ impl Opt {
             | Opt::DamageTilt
             | Opt::GlintSpeed
             | Opt::GlintStrength => {
-                let value = s.file.double(self.file_key().unwrap());
+                let value = s.file.double(self.file_key().unwrap()) as f32;
                 if value == 0.0 {
                     generic(c, tr("options.off"))
                 } else {
                     percent(c, value)
                 }
             }
-            Opt::PanoramaSpeed => percent(c, s.file.double("panoramaScrollSpeed")),
+            Opt::PanoramaSpeed => percent(c, s.file.double("panoramaScrollSpeed") as f32),
             Opt::SprintWindow => {
                 let value = if s.sprint_window == 0 {
                     tr("options.off")
@@ -633,12 +803,12 @@ impl Opt {
                 } else if s.sensitivity == 1.0 {
                     generic(c, tr("options.sensitivity.max"))
                 } else {
-                    percent(c, f64::from(2.0 * s.sensitivity))
+                    percent(c, 2.0 * s.sensitivity)
                 }
             }
             Opt::WheelSensitivity => generic(
                 c,
-                Text::literal(format_fixed2(f64::from(s.mouse_wheel_sensitivity))),
+                Text::literal(format!("{:.2}", s.mouse_wheel_sensitivity)),
             ),
             Opt::Volume(i) => {
                 let v = if i == 0 {
@@ -650,7 +820,7 @@ impl Opt {
                 if v == 0.0 {
                     generic(&caption, tr("options.off"))
                 } else {
-                    percent(&caption, f64::from(v))
+                    percent(&caption, v)
                 }
             }
             Opt::GuiScale => {
@@ -675,7 +845,7 @@ impl Opt {
                 }
             }
             Opt::CloudRange => generic(c, Text::tr("options.chunks", &[&s.cloud_range])),
-            Opt::EntityDistance => percent(c, f64::from(s.entity_distance)),
+            Opt::EntityDistance => percent(c, s.entity_distance),
             Opt::BiomeBlend => generic(
                 c,
                 tr(&format!(
@@ -718,7 +888,7 @@ impl Opt {
                 } else {
                     Text::tr(
                         "options.chunkFade.seconds",
-                        &[&format_fixed2(f64::from(s.chunk_fade))],
+                        &[&format!("{:.2}", s.chunk_fade)],
                     )
                 }
             }
@@ -729,13 +899,13 @@ impl Opt {
                     generic(c, Text::literal(s.menu_blur.to_string()))
                 }
             }
-            Opt::ChatOpacity => percent(c, f64::from(s.chat_opacity * 0.9 + 0.1)),
-            Opt::TextBackgroundOpacity => percent(c, f64::from(s.text_background_opacity)),
+            Opt::ChatOpacity => percent(c, s.chat_opacity * 0.9 + 0.1),
+            Opt::TextBackgroundOpacity => percent(c, s.text_background_opacity),
             Opt::ChatScale => {
                 if s.chat_scale == 0.0 {
                     generic(c, tr("options.off"))
                 } else {
-                    percent(c, f64::from(s.chat_scale))
+                    percent(c, s.chat_scale)
                 }
             }
             Opt::ChatWidth => chat_px(c, (s.chat_width * 280.0 + 40.0).floor()),
@@ -743,23 +913,17 @@ impl Opt {
             Opt::ChatHeightUnfocused => {
                 chat_px(c, (s.chat_height_unfocused * 160.0 + 20.0).floor())
             }
-            Opt::ChatLineSpacing => percent(c, f64::from(s.chat_line_spacing)),
-            // Options.notificationDisplayTime passes the number itself, not a
-            // fixed-precision string. Keep the stored tenth's shortest spelling.
+            Opt::ChatLineSpacing => percent(c, s.chat_line_spacing),
             Opt::NotificationDisplayTime => generic(
                 c,
                 Text::tr(
                     "options.multiplier",
-                    &[&float_to_string(s.notification_display_time)],
+                    &[&format!("{:.1}", s.notification_display_time)],
                 ),
             ),
-            Opt::PadLookSensitivity => percent(c, f64::from(2.0 * s.controller.look_sensitivity)),
-            Opt::PadFlickStick => generic(c, on_off(s.controller.flick_stick)),
-            Opt::PadFlickStickSensitivity => {
-                percent(c, f64::from(2.0 * s.controller.flick_stick_sensitivity))
-            }
-            Opt::PadPointerSpeed => percent(c, f64::from(s.controller.pointer_speed)),
-            Opt::PadScrollSpeed => percent(c, f64::from(s.controller.scroll_speed / 12.0)),
+            Opt::PadLookSensitivity => percent(c, 2.0 * s.controller.look_sensitivity),
+            Opt::PadPointerSpeed => percent(c, s.controller.pointer_speed),
+            Opt::PadScrollSpeed => percent(c, s.controller.scroll_speed / 12.0),
             Opt::PadRepeatDelay | Opt::PadRepeatInterval => generic(
                 c,
                 Text::tr(
@@ -775,16 +939,10 @@ impl Opt {
                     )],
                 ),
             ),
-            Opt::PadMoveDeadzone
-            | Opt::PadLookDeadzone
-            | Opt::PadTriggerThreshold
-            | Opt::PadVibrationStrength
-            | Opt::PadImpulseStrength => {
+            Opt::PadMoveDeadzone | Opt::PadLookDeadzone | Opt::PadTriggerThreshold => {
                 let v = match self {
                     Opt::PadMoveDeadzone => s.controller.move_deadzone,
                     Opt::PadLookDeadzone => s.controller.look_deadzone,
-                    Opt::PadVibrationStrength => s.controller.vibration_strength,
-                    Opt::PadImpulseStrength => s.controller.impulse_strength,
                     _ => s.controller.trigger_threshold,
                 };
                 Text::translate(
@@ -816,9 +974,6 @@ impl Opt {
             Opt::HideLightningFlashes => on_off(s.file.bool("hideLightningFlashes")),
             Opt::MonochromeLogo => on_off(s.file.bool("darkMojangStudiosBackground")),
             Opt::HideSplashTexts => on_off(s.file.bool("hideSplashTexts")),
-            Opt::AllowModScreenReplacement => {
-                on_off(s.file.bool("horizonAllowModScreenReplacement"))
-            }
             Opt::HideMatchedNames
             | Opt::OnlySecureChat
             | Opt::SaveChatDrafts
@@ -875,12 +1030,6 @@ impl Opt {
                 "options.particles.minimal",
             ][usize::from(s.particles.min(2))]),
             Opt::EntityShadows => on_off(s.entity_shadows),
-            Opt::BetterGrass => tr(match s.better_grass_mode() {
-                BetterGrassMode::Auto => "horizon.options.better_grass.auto",
-                BetterGrassMode::Off => "options.off",
-                BetterGrassMode::Fast => "options.clouds.fast",
-                BetterGrassMode::Fancy => "options.clouds.fancy",
-            }),
             Opt::Vignette => on_off(s.vignette),
             Opt::Autosave => on_off(s.autosave_indicator),
             Opt::CutoutLeaves => on_off(s.cutout_leaves),
@@ -915,7 +1064,6 @@ impl Opt {
             } else {
                 "options.off"
             }),
-            Opt::MacosShiftHotbarScrollFix => on_off(s.extras.macos_shift_hotbar_scroll_fix),
             Opt::ToggleAttack => tr(if s.toggle_attack {
                 "options.key.toggle"
             } else {
@@ -967,6 +1115,8 @@ impl Opt {
             }),
             Opt::PadInvertX => on_off(s.controller.invert_x),
             Opt::PadInvertY => on_off(s.controller.invert_y),
+            Opt::PadServerStick => tr(&s.controller.server_stick.lang_key()),
+            Opt::PadStickPrompt => on_off(s.controller.stick_prompt),
             Opt::PadCraftOnServers => on_off(s.controller.craft_on_servers),
             Opt::PadToggleSneak => tr(if s.controller.toggle_sneak {
                 "options.key.toggle"
@@ -1019,6 +1169,18 @@ impl Opt {
         let v = v.clamp(0.0, 1.0);
         let step = |lo: f32, hi: f32| (lo + v * (hi - lo)).round();
         match self {
+            Opt::TouchCircleSize => s.touch.circle_size = step(16.0, 64.0),
+            Opt::TouchDynamicAreaX => s.touch.dynamic_area_x = (v * 100.0).round() / 100.0,
+            Opt::TouchDynamicAreaY => s.touch.dynamic_area_y = (v * 100.0).round() / 100.0,
+            Opt::TouchHorizontalMargin => s.touch.horizontal_margin = (v * 120.0).round() / 1000.0,
+            Opt::TouchVerticalMargin => s.touch.vertical_margin = (v * 120.0).round() / 1000.0,
+            Opt::AndroidGyroSensitivity => s.touch.gyro_sensitivity = 0.1 + v * 2.9,
+            Opt::TouchSensitivity => s.touch.sensitivity = 0.1 + v * 2.9,
+            Opt::TouchSensitivityHorizontal => s.touch.sensitivity_horizontal = 0.1 + v * 2.9,
+            Opt::TouchSensitivityVertical => s.touch.sensitivity_vertical = 0.1 + v * 2.9,
+            Opt::TouchMouseSensitivity => s.touch.virtual_mouse_sensitivity = 0.25 + v * 2.75,
+            Opt::TouchButtonScale => s.touch.button_scale = 0.5 + v * 1.5,
+
             Opt::ChatDelay => values::set(s, v),
             Opt::FovEffects | Opt::DarknessPulsing => s.file.set(
                 self.file_key().unwrap(),
@@ -1075,16 +1237,13 @@ impl Opt {
             Opt::ChatHeightUnfocused => s.chat_height_unfocused = v,
             Opt::ChatLineSpacing => s.chat_line_spacing = v,
             Opt::PadLookSensitivity => s.controller.look_sensitivity = v,
-            Opt::PadFlickStickSensitivity => s.controller.flick_stick_sensitivity = v,
             Opt::PadPointerSpeed => s.controller.pointer_speed = step(25.0, 300.0) / 100.0,
             Opt::PadScrollSpeed => s.controller.scroll_speed = step(1.0, 36.0),
             Opt::PadRepeatDelay => s.controller.repeat_delay = step(100.0, 1000.0) / 1000.0,
             Opt::PadRepeatInterval => s.controller.repeat_interval = step(30.0, 300.0) / 1000.0,
-            Opt::PadMoveDeadzone => s.controller.move_deadzone = step(0.0, 90.0) / 100.0,
-            Opt::PadLookDeadzone => s.controller.look_deadzone = step(0.0, 90.0) / 100.0,
+            Opt::PadMoveDeadzone => s.controller.move_deadzone = step(0.0, 50.0) / 100.0,
+            Opt::PadLookDeadzone => s.controller.look_deadzone = step(0.0, 50.0) / 100.0,
             Opt::PadTriggerThreshold => s.controller.trigger_threshold = step(10.0, 90.0) / 100.0,
-            Opt::PadVibrationStrength => s.controller.vibration_strength = step(0.0, 20.0) / 20.0,
-            Opt::PadImpulseStrength => s.controller.impulse_strength = step(0.0, 20.0) / 20.0,
             Opt::SprintWindow => s.sprint_window = step(0.0, 10.0) as i32,
             Opt::Page(page, row) => pages::slide(page, row, v),
             _ => {}
@@ -1128,6 +1287,48 @@ impl Opt {
             }
         };
         match self {
+            Opt::TouchMode => {
+                let i = crate::android_controls::Mode::SCHEMES
+                    .iter()
+                    .position(|(mode, split, _)| {
+                        *mode == s.touch.mode
+                            && (!matches!(
+                                mode,
+                                crate::android_controls::Mode::Dpad
+                                    | crate::android_controls::Mode::Tap
+                            ) || *split == s.touch.split_controls)
+                    })
+                    .unwrap_or(0);
+                let (mode, split, _) = crate::android_controls::Mode::SCHEMES[usize::from(next(
+                    i as u8,
+                    crate::android_controls::Mode::SCHEMES.len() as u8,
+                ))];
+                s.touch.mode = mode;
+                s.touch.split_controls = split;
+            }
+            Opt::AndroidGyroscope => s.touch.gyroscope ^= true,
+            Opt::TouchAnalog => s.touch.analog_movement ^= true,
+            Opt::TouchInteract => s.touch.contextual_interact ^= true,
+            Opt::TouchMouseButton => s.touch.virtual_mouse_enabled ^= true,
+            Opt::TouchKeyboardButton => s.touch.keyboard_button ^= true,
+            Opt::TouchOffhand => s.touch.offhand_button ^= true,
+            Opt::TouchShield => s.touch.shield_button ^= true,
+            Opt::TouchLeftHand => s.touch.left_handed ^= true,
+            Opt::TouchSprintButton => s.touch.sprint_button ^= true,
+            Opt::TouchSprintToggle => s.touch.sprint_toggle ^= true,
+            Opt::TouchInventoryControls => s.touch.inventory_controls ^= true,
+            Opt::TouchDynamicJoystick => s.touch.dynamic_joystick ^= true,
+            Opt::TouchCrosshairGestures => s.touch.crosshair_gestures ^= true,
+            Opt::TouchControlHub => s.touch.show_control_hub ^= true,
+            Opt::TouchUiVibration => s.touch.ui_vibrate ^= true,
+            Opt::TouchGameVibration => s.touch.vibrate ^= true,
+            Opt::TouchAttackButtonLook => s.touch.attack_button_look ^= true,
+            Opt::TouchAttackSide => s.touch.attack_indicator_left ^= true,
+            Opt::TouchSwapJumpSneak => s.touch.swap_jump_sneak ^= true,
+            Opt::TouchAutoSprint => s.touch.sprint_with_joystick ^= true,
+            Opt::TouchAvoidCutout => s.touch.avoid_cutout ^= true,
+            Opt::AndroidInputSelection => s.touch.input_selection.cycle(back),
+
             Opt::GuiScale => {
                 let max = crate::window::calculate_scale(framebuffer, 0, s.force_unicode) as u32;
                 let value = s.gui_scale.min(max);
@@ -1142,7 +1343,6 @@ impl Opt {
             Opt::TextBackground
             | Opt::HideLightningFlashes
             | Opt::HideSplashTexts
-            | Opt::AllowModScreenReplacement
             | Opt::HighContrastBlockOutlines
             | Opt::MonochromeLogo
             | Opt::HideMatchedNames
@@ -1201,8 +1401,6 @@ impl Opt {
                     (at + 1) % count
                 }];
                 s.horizon.api = api;
-                s.horizon.watchdog_api = None;
-                s.horizon.watchdog_driver = None;
                 s.file.set_name(
                     "preferredGraphicsBackend",
                     match api {
@@ -1220,19 +1418,6 @@ impl Opt {
             }
             Opt::Particles => s.particles = next(s.particles, 3),
             Opt::EntityShadows => s.entity_shadows = !s.entity_shadows,
-            Opt::BetterGrass => {
-                let order = [
-                    BetterGrassMode::Auto,
-                    BetterGrassMode::Off,
-                    BetterGrassMode::Fast,
-                    BetterGrassMode::Fancy,
-                ];
-                let i = order
-                    .iter()
-                    .position(|&mode| mode == s.better_grass_mode())
-                    .unwrap();
-                s.better_grass = order[usize::from(next(i as u8, order.len() as u8))];
-            }
             Opt::Vignette => s.vignette = !s.vignette,
             Opt::Autosave => s.autosave_indicator = !s.autosave_indicator,
             Opt::CutoutLeaves => s.cutout_leaves = !s.cutout_leaves,
@@ -1249,9 +1434,6 @@ impl Opt {
             Opt::ToggleCrouch => s.toggle_crouch = !s.toggle_crouch,
             Opt::ToggleSprint => s.toggle_sprint = !s.toggle_sprint,
             Opt::SkinLayers3d => s.extras.three_d_skin_layers = !s.extras.three_d_skin_layers,
-            Opt::MacosShiftHotbarScrollFix => {
-                s.extras.macos_shift_hotbar_scroll_fix = !s.extras.macos_shift_hotbar_scroll_fix
-            }
             Opt::ToggleAttack => s.toggle_attack = !s.toggle_attack,
             Opt::ToggleUse => s.toggle_use = !s.toggle_use,
             Opt::AutoJump => s.auto_jump = !s.auto_jump,
@@ -1311,13 +1493,14 @@ impl Opt {
             Opt::PadAdaptiveTriggers => {
                 s.controller.adaptive_triggers = !s.controller.adaptive_triggers
             }
-            Opt::PadFlickStick => s.controller.flick_stick = !s.controller.flick_stick,
             Opt::PadInvertX => s.controller.invert_x = !s.controller.invert_x,
             Opt::PadInvertY => s.controller.invert_y = !s.controller.invert_y,
             Opt::PadCraftOnServers => {
                 s.controller.craft_on_servers = !s.controller.craft_on_servers
             }
             Opt::PadToggleSneak => s.controller.toggle_sneak = !s.controller.toggle_sneak,
+            Opt::PadServerStick => s.controller.server_stick = s.controller.server_stick.next(),
+            Opt::PadStickPrompt => s.controller.stick_prompt = !s.controller.stick_prompt,
             Opt::PadNintendoButtons => {
                 s.controller.nintendo_letters = !s.controller.nintendo_letters
             }
@@ -1452,6 +1635,32 @@ fn set_filtering(s: &mut Settings, anisotropy_bit: i32, filtering: i32) {
 
 /// `Options.preferredGraphicsBackend`'s tooltip: the restart note once the choice differs from
 /// the startup one, the description, and Vulkan's warning.
+/// Android's own rows. A constant: horizon-mixins only reads `format!`, `matches!` and `vec!` in
+/// a function it hooks.
+const ON_A_PHONE: bool = cfg!(target_os = "android");
+
+/// The Options page's entries, with Diagnostics on a phone. Apart from `OptionsUi::layout`:
+/// horizon-mixins refuses to hook a function with a `#[cfg]` in it (E_UNSUPPORTED_CFG).
+fn with_diagnostics(
+    entries: impl Into<Vec<(&'static str, Option<Page>)>>,
+) -> Vec<(&'static str, Option<Page>)> {
+    let mut all = entries.into();
+    if ON_A_PHONE {
+        all.push(("starling.diagnostics.title", Some(Page::Diagnostics)));
+    }
+    all
+}
+
+/// The catalog's shelf for a page with a footer that has a Catalog button. The Resource Packs page
+/// draws its own (`pack_screen`).
+fn catalog_shelf(page: Page) -> Option<CatalogShelf> {
+    match page {
+        Page::Mods | Page::NativeGame => Some(CatalogShelf::Mods),
+        Page::ShaderPacks => Some(CatalogShelf::ShaderPacks),
+        _ => None,
+    }
+}
+
 fn graphics_api_tooltip(s: &Settings) -> Text {
     let line = |key: &str| lang::get_or(key, key);
     let mut lines = Vec::new();
@@ -1489,7 +1698,7 @@ fn key_conflicts(
     use crate::mod_list::{KeyConflictContext, bindings_conflict};
     let binding = (key, modifiers, context, at_default);
     let mut conflicts = Vec::new();
-    for &(name, _, _) in keybinds::all_mappings() {
+    for &(name, _, _) in keybinds::MAPPINGS {
         if !(owner.is_empty() && name == id)
             && bindings_conflict(
                 binding,
@@ -1552,7 +1761,7 @@ fn section_title(text: Text, y: f32, w: f32) -> Widget {
 }
 
 /// A registered key's binding as Controls shows it: its modifiers' key names, then its key's.
-pub fn binding_text(key: &str, modifiers: u32) -> Text {
+fn binding_text(key: &str, modifiers: u32) -> Text {
     let mut text = Text::empty();
     for (bit, name) in [
         (crate::mod_list::SHIFT, "key.keyboard.left.shift"),
@@ -1566,12 +1775,221 @@ pub fn binding_text(key: &str, modifiers: u32) -> Text {
     text.append(keybinds::display_name(key))
 }
 
+/// Which long list a custom button's page opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CustomPick {
+    Control,
+    Keyboard,
+    Icon,
+}
+
+/// What a finger paints with, on a custom button's canvas; the last clears.
+const PALETTE: [[u8; 4]; 16] = [
+    [255, 255, 255, 255],
+    [190, 190, 190, 255],
+    [120, 120, 120, 255],
+    [38, 38, 38, 255],
+    [214, 60, 60, 255],
+    [240, 140, 40, 255],
+    [245, 215, 70, 255],
+    [90, 190, 70, 255],
+    [40, 120, 60, 255],
+    [70, 200, 210, 255],
+    [60, 110, 220, 255],
+    [130, 70, 200, 255],
+    [230, 110, 190, 255],
+    [130, 85, 50, 255],
+    [245, 210, 170, 255],
+    [0, 0, 0, 0],
+];
+
+/// The canvas of a custom button's own image.
+#[derive(Default)]
+struct Painter {
+    pixels: Vec<u8>,
+    /// Its place on the page: x, y and how many GUI pixels a pixel is.
+    at: [f32; 3],
+    color: usize,
+    /// The pixel the finger was last on, to fill in between when it moves fast.
+    last: Option<(i32, i32)>,
+    /// It changed since it opened: Done keeps it.
+    dirty: bool,
+    /// A kept image the atlas's slot has yet to get.
+    upload: Option<(u32, Vec<u8>)>,
+}
+
+impl Painter {
+    /// A touch sprite as the atlas has it (Bedrock's look where the phone fetched it), a button's
+    /// size; else the game's own.
+    fn sprite(atlas: &HudAtlas, name: &str) -> Option<Vec<u8>> {
+        let rect = atlas
+            .sprites
+            .get(&format!("starling:gui/sprites/touch/{name}"));
+        let cut = rect.and_then(|r| {
+            let (x0, y0) = (
+                (r.u0 * atlas.width as f32).round() as u32,
+                (r.v0 * atlas.height as f32).round() as u32,
+            );
+            let mut pixels = Vec::with_capacity((r.w * r.h * 4) as usize);
+            let all = atlas.pixels();
+            for y in y0..y0 + r.h {
+                let at = ((y * atlas.width + x0) * 4) as usize;
+                pixels.extend_from_slice(all.get(at..at + (r.w * 4) as usize)?);
+            }
+            Some(own_buttons::fit(r.w, r.h, &pixels))
+        });
+        cut.or_else(|| crate::hud::touch_sprite(name))
+    }
+
+    /// A button's own image, or the icon it wears, else a blank button, to draw on.
+    fn open(&mut self, atlas: &HudAtlas, button: Option<&crate::settings::CustomButton>) {
+        self.dirty = false;
+        self.last = None;
+        let side = own_buttons::SIZE as usize;
+        let own = button
+            .filter(|b| b.image)
+            .and_then(|b| own_buttons::load(b.id));
+        let icon = button
+            .and_then(|b| b.icon.as_deref())
+            .and_then(|icon| Self::sprite(atlas, &format!("custom_{icon}")));
+        self.pixels = own
+            .or(icon)
+            .or_else(|| Self::sprite(atlas, "custom_blank"))
+            .filter(|p| p.len() == side * side * 4)
+            .unwrap_or_else(|| vec![0; side * side * 4]);
+    }
+
+    /// The image a button wears while pressed, else a pressed blank button, to draw on.
+    fn open_pressed(&mut self, atlas: &HudAtlas, slot: u32) {
+        self.dirty = false;
+        self.last = None;
+        let side = own_buttons::SIZE as usize;
+        self.pixels = own_buttons::load(slot)
+            .or_else(|| Self::sprite(atlas, "custom_blank_pressed"))
+            .or_else(|| Self::sprite(atlas, "custom_blank"))
+            .filter(|p| p.len() == side * side * 4)
+            .unwrap_or_else(|| vec![0; side * side * 4]);
+    }
+
+    fn clear(&mut self) {
+        self.pixels.fill(0);
+        self.dirty = true;
+    }
+
+    /// Back to the plate of the game's own buttons.
+    fn plate(&mut self, atlas: &HudAtlas) {
+        if let Some(plate) = Self::sprite(atlas, "custom_blank") {
+            self.pixels = plate;
+            self.dirty = true;
+        }
+    }
+
+    /// A picture the system handed over.
+    fn import(&mut self, width: u32, height: u32, rgba: &[u8]) {
+        self.pixels = own_buttons::fit(width, height, rgba);
+        self.dirty = true;
+    }
+
+    /// The swatch at `i`: x and y on the page, beside the canvas.
+    fn swatch(&self, i: usize) -> (f32, f32) {
+        let [x, y, cell] = self.at;
+        let right = x + own_buttons::SIZE as f32 * cell + 8.0;
+        (right + (i % 2) as f32 * 16.0, y + (i / 2) as f32 * 16.0)
+    }
+
+    fn paint(&mut self, x: i32, y: i32) {
+        let side = own_buttons::SIZE as i32;
+        if (0..side).contains(&x) && (0..side).contains(&y) {
+            let at = ((y * side + x) * 4) as usize;
+            if let Some(pixel) = self.pixels.get_mut(at..at + 4) {
+                pixel.copy_from_slice(&PALETTE[self.color]);
+                self.dirty = true;
+            }
+        }
+    }
+
+    /// A press or a drag on the page; true when it landed on the canvas or a swatch.
+    fn press(&mut self, x: f32, y: f32, drag: bool) -> bool {
+        let [left, top, cell] = self.at;
+        let side = own_buttons::SIZE as f32;
+        if !drag {
+            self.last = None;
+            for i in 0..PALETTE.len() {
+                let (sx, sy) = self.swatch(i);
+                if ui::hovered((x, y), sx, sy, 14.0, 14.0) {
+                    self.color = i;
+                    return true;
+                }
+            }
+        }
+        if !ui::hovered((x, y), left, top, side * cell, side * cell) {
+            // A finger sliding off lifts the stroke, and comes back without a line across.
+            self.last = None;
+            return drag;
+        }
+        let now = (((x - left) / cell) as i32, ((y - top) / cell) as i32);
+        // Every pixel between the finger's last place and this.
+        let (x0, y0) = self.last.unwrap_or(now);
+        let steps = (now.0 - x0).abs().max((now.1 - y0).abs()).max(1);
+        for t in 0..=steps {
+            self.paint(x0 + (now.0 - x0) * t / steps, y0 + (now.1 - y0) * t / steps);
+        }
+        self.last = Some(now);
+        true
+    }
+
+    fn draw(&self, batch: &mut HudBatch, atlas: &HudAtlas) {
+        let [left, top, cell] = self.at;
+        let side = own_buttons::SIZE as usize;
+        let span = side as f32 * cell;
+        batch.fill(
+            atlas,
+            left - 1.0,
+            top - 1.0,
+            span + 2.0,
+            span + 2.0,
+            rgba(16, 16, 16, 255),
+        );
+        for y in 0..side {
+            for x in 0..side {
+                let (px, py) = (left + x as f32 * cell, top + y as f32 * cell);
+                // Squares under what is clear, so it shows as clear.
+                let g = if (x + y) % 2 == 0 { 96 } else { 72 };
+                batch.fill(atlas, px, py, cell, cell, rgba(g, g, g, 255));
+                let p = self.pixels.get((y * side + x) * 4..(y * side + x) * 4 + 4);
+                if let Some(&[r, g, b, a]) = p
+                    && a > 0
+                {
+                    batch.fill(atlas, px, py, cell, cell, rgba(r, g, b, a));
+                }
+            }
+        }
+        for (i, [r, g, b, a]) in PALETTE.iter().copied().enumerate() {
+            let (x, y) = self.swatch(i);
+            let edge = if i == self.color {
+                u32::MAX
+            } else {
+                rgba(16, 16, 16, 255)
+            };
+            batch.fill(atlas, x - 1.0, y - 1.0, 16.0, 16.0, edge);
+            let face = if a == 0 {
+                rgba(84, 84, 84, 255)
+            } else {
+                rgba(r, g, b, a)
+            };
+            batch.fill(atlas, x, y, 14.0, 14.0, face);
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
+    Diagnostics,
     Main,
     Video,
     Sound,
     Controls,
+    Touch,
     KeyBinds,
     Mouse,
     Chat,
@@ -1586,12 +2004,21 @@ pub enum Page {
     ModProject,
     /// A native mod's settings page: its index in `mods.installed`.
     NativeMod(usize),
+    /// Android: the game with native mods and the mods chosen for its next build.
+    NativeGame,
     /// A page a crate registered (`horizon_hooks::pages`): its index in `OptionsUi::pages`.
     Added(usize),
-    /// Horizon's shader packs, either kind (`shader_pack_list`).
+    /// Horizon's shader packs, either kind (`shader_pack_list`): one on or none, and a
+    /// `shaders/` pack's profile.
     ShaderPacks,
     /// The picked pack's options: the shader screen (`shader_ui`) at the pack's main screen.
     ShaderOptions,
+    /// The player's own touch buttons (`Settings::custom_buttons`), and what one of them does.
+    CustomButtons,
+    CustomButton(u32),
+    CustomPick(u32, CustomPick),
+    /// Drawing a custom button's own image.
+    CustomDraw(u32),
     /// The selected resource packs' Polytone options (`pack_options_ui`), from the pack screen.
     PackOptions,
     /// Horizon's graphics settings (`graphics_ui`).
@@ -1600,6 +2027,12 @@ pub enum Page {
     GraphicsHdr,
     /// HDR calibration, full screen (`calibration`).
     HdrCalibration,
+    /// Starling's performance calibration, from the graphics screen's Calibrate...: what it
+    /// found, and its buttons (`calibrate`, set by game/starling/perf_lab.rs).
+    PerfCalibration,
+    /// Custom GPU drivers (Android arm64, `gpu_drivers`, #470): the system's or one installed,
+    /// from the graphics screen's GPU Drivers...; the pick loads at the next start.
+    GpuDrivers,
     /// Horizon's controller settings and button binds.
     Controller,
     PadBinds,
@@ -1620,7 +2053,8 @@ pub enum Page {
     Studio,
     /// AI Agent: agent control on or off, whether an agent is connected, the connection details.
     Agent,
-    /// SkinCustomizationScreen: the skin layers and Main Hand.
+    /// SkinCustomizationScreen: the skin layers and Main Hand, and in the game's own options
+    /// (`skin_page`) the player's name and own skin (`own_skin`) before them.
     Skin,
     /// OnlineOptionsScreen: server listing, Realms and friends notifications.
     Online,
@@ -1634,6 +2068,12 @@ pub enum Page {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Act {
+    DiagnosticsExport,
+    DiagnosticsOpen,
+    DiagnosticsRecord,
+    DiagnosticsGpu,
+    PerfLab(u8),
+    Calibrate(u8),
     None,
     Push(Page),
     Done,
@@ -1642,16 +2082,52 @@ pub(crate) enum Act {
     Key(&'static str),
     ResetKey(&'static str),
     ResetKeys,
+    KeyboardProfile,
+    /// A mod turned on or off on Starling's Mods page; a native mod chosen (or not) for the next
+    /// build there (Android).
+    ToggleMod(usize),
+    /// Starling's Mods page: a mod's Settings beside its switch, its page (`Page::NativeMod`)
+    /// with its labels asked of the game again.
+    ModSettings(usize),
+    /// Starling's Mods page: Open Mod Folder.
+    OpenModFolder,
+    /// The Custom Buttons page, a new button there, one to change or take away, a control or a
+    /// keyboard key for it, and its icon.
+    CustomButtons,
+    CustomAdd,
+    CustomEdit(u32),
+    CustomDelete(u32),
+    /// Toggled or held.
+    CustomToggle(u32),
+    CustomKey(u32, &'static str),
+    CustomInput(u32, &'static str),
+    /// A native mod's key (the mod's index in the installed list, the key's in its page) as the
+    /// button's keyboard key: the key the player has set for it now.
+    CustomModKey(u32, usize, usize),
+    CustomIcon(u32, Option<&'static str>),
+    /// Its own image, and what the drawing page does to the canvas.
+    CustomDraw(u32),
+    CanvasClear,
+    CanvasPlate,
+    CanvasImport(u32),
     /// PvP & HUD's PvP preset (`pvp::apply_preset`).
     PvpPreset,
     /// PvP & HUD's Edit HUD button.
     HudEditor,
     /// A native mod's key (mod, key) waits for a key; a button of its page.
+    /// A button of the Mods page's game with native mods.
+    NativeGame(crate::mod_list::NativeGameAct),
+    OpenCatalog(CatalogShelf),
+    /// The creative screen with the inventory beside it, or as the game draws it.
+    BedrockInventory,
+    /// The touch layout editor (phones).
+    TouchLayout,
     /// A key a native mod registered (mod, mapping) waits for a key, or is reset.
     ModKey(usize, usize),
     ResetModKey(usize, usize),
     /// Setting `.1` of native mod `.0`'s page clicked: a toggle, choice or colour steps on.
     NativeSetting(usize, usize),
+    PageRow(usize, usize),
     /// Browse mods: the page of listing `.0` of `mod_browser`.
     ModProject(usize),
     /// The open project page's Install or Update.
@@ -1664,6 +2140,24 @@ pub(crate) enum Act {
     /// Credits & Attribution's Credits button (WinScreen without the poem).
     Credits,
     CopyAgentDetails,
+    /// Skin Customization: the next skin of `skins/`, the other model, the system's file picker
+    /// (phones), the folder, Ely.by's skins.
+    SelectSkin(Option<String>),
+    WardrobeTab(bool),
+    AutoRotateWardrobe,
+    SelectCape(crate::own_skin::CapeChoice),
+    ImportCape,
+    FetchCapes,
+    ActivateCape(Option<String>),
+    SkinModel,
+    PickSkin,
+    OpenSkinFolder,
+    OpenWardrobeFolder,
+    RetryWardrobeSync,
+    ElyBySkins,
+    /// The chosen skin to the Microsoft account's profile; an Ely.by account's skin page.
+    UploadSkin,
+    ElySkinSite,
     /// AI Agent: start or stop the repro recording.
     ToggleRecording,
     /// AI Agent: write the repro bundle now.
@@ -1672,6 +2166,13 @@ pub(crate) enum Act {
     PlayMusicTrack(String, String),
     /// The Music page: turn this track off, or back on.
     MusicTrackOn(String, bool),
+    /// The GPU Drivers page: pick the driver with this folder id for the next start (or the
+    /// system driver when it is picked again), delete it, ask the system for a package (it
+    /// arrives through the import inbox), or restart now to play the pick.
+    PickGpuDriver(String),
+    DeleteGpuDriver(String),
+    ImportGpuDriver,
+    RestartGame,
 }
 #[derive(Clone, Debug, PartialEq)]
 enum WKind {
@@ -1679,6 +2180,8 @@ enum WKind {
         label: Text,
         active: bool,
         act: Act,
+        /// A sprite drawn over it, filling it (an icon to pick).
+        icon: Option<String>,
     },
     Slider {
         label: Text,
@@ -1689,13 +2192,6 @@ enum WKind {
         text: Text,
         color: u32,
         centered: bool,
-    },
-    /// `OptionsList.HeaderEntry`'s `FocusableTextWidget` (also
-    /// `KeyBindsList.CategoryEntry`): centred bold-underlined text in a
-    /// focusable widget — Tab lands on it, and focused it fills black with
-    /// a white border (`BackgroundFill.ON_FOCUS`, no border unfocused).
-    Header {
-        text: Text,
     },
     LanguageRow {
         label: Text,
@@ -1756,11 +2252,68 @@ fn matches_focus(id: &FocusId, i: usize, wd: &Widget) -> bool {
         _ => false,
     }
 }
+/// The catalog's shelf a page's Catalog button opens. This crate can't depend on
+/// `starling-catalog`, so the game maps it to the catalog's own (game/options.rs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CatalogShelf {
+    Mods,
+    ResourcePacks,
+    ShaderPacks,
+}
+
+#[derive(Clone, Debug)]
+pub struct AccountCape {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub active: bool,
+}
+
+/// What Skin Customization asks of the game (`OptionsUi::take_skin_actions`), apart from
+/// [`Event`]: the menus before the game, which don't show the page, need not know them.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SkinAction {
+    /// The name, checked (`offline_name::is_valid_choice`): keep it.
+    Name(String),
+    /// The skin or model changed: keep it and put it on.
+    Choice(crate::own_skin::SkinChoice),
+    Cape(crate::own_skin::CapeChoice),
+    PickCape,
+    LoadAccountCapes,
+    SaveWardrobe {
+        cape: Option<Option<String>>,
+        skin: Option<crate::own_skin::SkinChoice>,
+    },
+    /// The skins folder (on a phone without the Starling folder, its offer).
+    OpenFolder,
+    OpenWardrobeFolder,
+    /// Ask the system for a skin file; it arrives through the import inbox.
+    PickFile,
+    /// Ely.by Skins turned on or off (`elyby`): keep it.
+    ElyBy(bool),
+    /// This skin to the playing Microsoft account's profile, for every server to show.
+    Upload(crate::own_skin::SkinChoice),
+    /// Ely.by's page where the playing Ely.by account changes its skin.
+    ElySite,
+}
 /// What the game must do after an interaction.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
+    DiagnosticsExport,
+    DiagnosticsOpen,
+    DiagnosticsRecord,
+    DiagnosticsGpu,
     /// Dropped resource packs accepted on the confirmation screen.
     ImportPacks(Vec<std::path::PathBuf>),
+    /// One of the performance test's switches (`perf_lab`), by index: the next choice.
+    PerfLab(u8),
+    /// One of the calibration page's buttons (`calibrate`), by index.
+    Calibrate(u8),
+    /// The GPU Drivers page's Import...: a driver package (.adpkg, .zip) through the system's
+    /// picker, which arrives through the import inbox (#470).
+    ImportGpuDriver,
+    /// The GPU driver pick changed: start again to play it (Android, #470).
+    RestartGame,
     /// The Pack Options page closed with changes: the player's choices of its entries, the
     /// ones that differ from their defaults (the others went back to theirs).
     PackOptions {
@@ -1776,8 +2329,6 @@ pub enum Event {
     Close,
     /// Settings changed: apply and save them.
     Changed,
-    /// A player explicitly requested a local graphics benchmark action.
-    GraphicsBenchmark(crate::graphics_ui::BenchmarkAction),
     /// The reduced-debug-info option rebuilt the debug entry list.
     DebugEntriesChanged,
     /// A slider is being dragged: apply settings live but defer saving.
@@ -1808,10 +2359,19 @@ pub enum Event {
     /// Accessibility's Help link: confirm and open
     /// `CommonLinks.ACCESSIBILITY_HELP` over the options screen.
     AccessibilityHelp,
+    /// Android: a page's Catalog button (game/mod_catalog.rs).
+    OpenCatalog(CatalogShelf),
     /// The Shader Packs page opened: list `shaderpacks/` into `shader_packs`.
     ListShaderPacks,
-    /// A shader pack was picked or turned off: save and apply it.
+    /// The Mods page opened: the native mods folder read again, for a mod copied in meanwhile.
+    ListMods,
+    /// Installed mod `.0` was turned on or off (after `Changed`, which saved it).
+    ModToggled(usize),
+    /// Android: a button of the Mods page's game with native mods (`ModList::native_game`).
+    NativeGame(crate::mod_list::NativeGameAct),
+    /// A shader pack or its profile was picked, or the pack turned off: save and apply it.
     ShaderPack,
+    /// The Shader Packs page's folder (on a phone without the Starling folder, its offer).
     OpenShaderPackFolder,
     /// The Shader Options page opened: read the picked pack's options into `shader_options`.
     OpenShaderOptions,
@@ -1822,6 +2382,16 @@ pub enum Event {
     NativePackOptions(usize),
     /// Native mod `.0`'s page opened: the game reads its settings' kept values again.
     NativeSettings(usize),
+    /// Close the options and edit the touch controls' layout over the world.
+    TouchLayout,
+    /// The Custom Buttons page opened: `Settings::custom_buttons` takes what the layout has.
+    OpenCustomButtons,
+    /// The player's own touch buttons changed: the layout takes them.
+    CustomButtons,
+    /// A custom button's image was drawn: its file takes it.
+    CustomImage(u32, Vec<u8>),
+    /// Ask the system for a picture for a custom button.
+    ImportButtonImage(u32),
     /// Setting `.1` of native mod `.0`'s page changed (`settings.mods`): the game keeps it and
     /// tells the mod (`setting_changed`).
     NativeSetting(usize, usize),
@@ -1897,6 +2467,12 @@ pub struct OptionsUi {
     language_choice: Option<String>,
     language_search: ui::EditBox,
     pub(crate) settings_search: ui::EditBox,
+    /// What the custom button on its page sends.
+    custom_send: ui::EditBox,
+    /// The custom button on its page came from the touch editor's Add, and goes back there.
+    back_to_editor: bool,
+    /// The canvas of a custom button's image.
+    painter: Painter,
     /// Browse mods: the registry's projects, filled by the game.
     pub mod_browser: crate::mod_browser::ModBrowser,
     /// The project whose page is open (`Page::ModProject`).
@@ -1923,9 +2499,6 @@ pub struct OptionsUi {
     data_pack_stamp: (Vec<(String, Option<std::time::SystemTime>)>, Instant),
     /// A reload failure, dismissed before returning to the current page.
     pub resource_error: Option<String>,
-    /// The title over `resource_error`, when it is not `resourcePack.load_fail`
-    /// (a pack drop's alert, `pack_drop::show_drop_outcome`).
-    resource_error_title: Option<Text>,
     /// When the pack screen's search box took the focus (its cursor blink).
     pack_focus: Instant,
     /// The selection carried over from a pack screen made again over a changed pack list
@@ -1943,9 +2516,7 @@ pub struct OptionsUi {
     /// Controller Settings, on the settings shell.
     controller: shell::Shell<crate::controller_ui::ControllerScreen>,
     /// Horizon Extras, on the settings shell.
-    pub(crate) extras: shell::Shell<crate::extras_ui::ExtrasScreen>,
-    /// A registered page of its own, on the settings shell.
-    pub(crate) added: shell::Shell<crate::extras_ui::AddedScreen>,
+    extras: shell::Shell<crate::extras_ui::ExtrasScreen>,
     /// The radial menu's pages, on the settings shell.
     radial: shell::Shell<crate::radial_editor::RadialScreen>,
     /// The list of actions for one of the radial menu's slots.
@@ -1965,6 +2536,16 @@ pub struct OptionsUi {
     pub studio: crate::studio_ui::StudioUi,
     /// The AI Agent page's status lines (set by the game while it shows).
     pub agent_status: Vec<String>,
+    pub diagnostics_status: Vec<String>,
+    /// Starling's performance test on the Diagnostics page (game/starling/perf_lab.rs): its
+    /// switches' labels, each a button (`Event::PerfLab` with its index), and the lines after
+    /// them. Empty: no test section.
+    pub perf_lab: Vec<String>,
+    pub perf_lab_notes: Vec<String>,
+    /// The calibration page's lines (what the last run found, why it can't run now) and its
+    /// buttons' labels (`Event::Calibrate` with its index), set by the game while it shows.
+    pub calibrate_notes: Vec<String>,
+    pub calibrate: Vec<String>,
     /// A repro recording is running: the AI Agent page's button says stop.
     pub agent_recording: bool,
     /// The Music page's groups (set by the game when it opens the page).
@@ -1984,15 +2565,37 @@ pub struct OptionsUi {
     /// Splitscreen: another player's options. Language and resource packs are the whole
     /// process's (every player's text and textures), so they're P1's to change.
     pub split_guest: bool,
-    /// Splitscreen: the first player's sound device, the one a guest's row shows.
-    split_output: String,
-    split_directional: bool,
     /// The list's rows as last laid out: each row's top and bottom (GUI
     /// pixels), for the narration's row under the mouse.
     row_bands: Vec<[f32; 2]>,
+    /// The Shader Packs page's chosen pack's profiles ("" first: its defaults).
     /// The PvP & HUD items that take a whole row (`wide_extras`), measured
     /// when the page is drawn.
     wide_extras: Vec<crate::extras::Item>,
+    /// Whether Options opens Skin Customization: the game's options do; the menus before the
+    /// game, which can't put a skin on, keep vanilla's greyed button.
+    pub skin_page: bool,
+    pub wardrobe_enabled: bool,
+    /// A profile selected by the host: names are managed in Accounts, not the legacy alias box.
+    pub profile_name: Option<String>,
+    /// That profile's key (`accounts::player_key`), under which its own skin is kept
+    /// (`own_skin::SkinChoice::for_profile`).
+    pub profile_key: Option<String>,
+    /// Where that profile's skin can go besides this game, set by the game every frame.
+    pub skin_cloud: crate::own_skin::Cloud,
+    pub wardrobe_capes: Vec<(String, String)>,
+    pub wardrobe_cape: crate::own_skin::CapeChoice,
+    pub wardrobe_skin_titles: std::collections::HashMap<String, String>,
+    pub wardrobe_account_capes: Option<Vec<AccountCape>>,
+    pending_account_cape: Option<Option<String>>,
+    pending_skin_upload: bool,
+    wardrobe_sync_started: Option<Instant>,
+    wardrobe_sync_failed: bool,
+    pub wardrobe_account_busy: bool,
+    /// Whether the Mods, Resource Packs and Shader Packs pages have their Catalog button: the
+    /// game's options on a phone (`offer_catalog`). The menus before the game can't show it.
+    catalog_buttons: bool,
+    skin: SkinPage,
     /// The page layout's revision: every change to an input the layout reads
     /// (the page, the scroll, the search text, a setting's shown value) bumps
     /// it, so the layout is made again once and not on every draw or click.
@@ -2004,6 +2607,52 @@ pub struct OptionsUi {
     #[cfg(test)]
     layouts_built: u32,
 }
+/// The Skin Customization page: the name being typed and the skins to choose from, read from
+/// beside options.txt when the page opens.
+struct SkinPage {
+    name: ui::EditBox,
+    /// The name worlds open with now (`offline_name::for_worlds`).
+    saved: String,
+    /// The signed-in account's name, which servers get.
+    account: Option<String>,
+    /// The PNGs of `skins/` (`own_skin::list`).
+    files: Vec<String>,
+    capes: bool,
+    angle: f32,
+    drag_x: Option<f32>,
+    auto_rotate_since: Option<Instant>,
+    thumbnails:
+        std::cell::RefCell<std::collections::HashMap<String, Option<crate::own_skin::Thumbnail>>>,
+    choice: crate::own_skin::SkinChoice,
+    /// Ely.by Skins (`elyby::enabled`).
+    elyby: bool,
+    /// A name refused, or a skin the game could not put on.
+    warning: Option<String>,
+    /// For the game, oldest first.
+    actions: Vec<SkinAction>,
+}
+impl Default for SkinPage {
+    fn default() -> Self {
+        let mut name = ui::EditBox::new(0.0, 0.0, 270.0, 20.0);
+        name.max_length = 16;
+        name.focused = false;
+        Self {
+            name,
+            saved: String::new(),
+            account: None,
+            files: Vec::new(),
+            capes: false,
+            angle: 0.0,
+            drag_x: None,
+            auto_rotate_since: None,
+            thumbnails: Default::default(),
+            choice: Default::default(),
+            elyby: true,
+            warning: None,
+            actions: Vec::new(),
+        }
+    }
+}
 
 impl Default for OptionsUi {
     fn default() -> Self {
@@ -2011,6 +2660,9 @@ impl Default for OptionsUi {
         search.max_length = 32;
         let mut settings_search = ui::EditBox::new(0.0, 0.0, 200.0, 15.0);
         settings_search.focused = false;
+        let mut custom_send = ui::EditBox::new(0.0, 0.0, 310.0, 20.0);
+        custom_send.max_length = 256;
+        custom_send.focused = false;
         Self {
             frame_draw: None,
             stack: vec![Page::Main],
@@ -2031,6 +2683,9 @@ impl Default for OptionsUi {
             language_choice: None,
             language_search: search,
             settings_search,
+            custom_send,
+            back_to_editor: false,
+            painter: Painter::default(),
             mod_browser: Default::default(),
             mod_project: String::new(),
             mods_note: None,
@@ -2044,7 +2699,6 @@ impl Default for OptionsUi {
             additional_data_pack_infos: Vec::new(),
             data_pack_stamp: (Vec::new(), Instant::now()),
             resource_error: None,
-            resource_error_title: None,
             pack_focus: Instant::now(),
             pack_reselected: false,
             in_world: false,
@@ -2054,7 +2708,6 @@ impl Default for OptionsUi {
             graphics: Default::default(),
             controller: Default::default(),
             extras: Default::default(),
-            added: Default::default(),
             radial: Default::default(),
             radial_pick: Default::default(),
             shader: Default::default(),
@@ -2066,6 +2719,11 @@ impl Default for OptionsUi {
             split_setup: Default::default(),
             studio: Default::default(),
             agent_status: Vec::new(),
+            diagnostics_status: Vec::new(),
+            perf_lab: Vec::new(),
+            perf_lab_notes: Vec::new(),
+            calibrate_notes: Vec::new(),
+            calibrate: Vec::new(),
             agent_recording: false,
             music_groups: Vec::new(),
             focus: None,
@@ -2074,9 +2732,23 @@ impl Default for OptionsUi {
             size: (427.0, 240.0),
             framebuffer: [1280, 720],
             split_guest: false,
-            split_output: String::new(),
-            split_directional: false,
             row_bands: Vec::new(),
+            skin_page: false,
+            wardrobe_enabled: false,
+            wardrobe_capes: Vec::new(),
+            wardrobe_cape: Default::default(),
+            wardrobe_skin_titles: Default::default(),
+            wardrobe_account_capes: None,
+            pending_account_cape: None,
+            pending_skin_upload: false,
+            wardrobe_sync_started: None,
+            wardrobe_sync_failed: false,
+            wardrobe_account_busy: false,
+            profile_name: None,
+            profile_key: None,
+            skin_cloud: Default::default(),
+            catalog_buttons: false,
+            skin: SkinPage::default(),
             wide_extras: Vec::new(),
             rev: 0,
             layout_cache: None,
@@ -2085,6 +2757,134 @@ impl Default for OptionsUi {
         }
     }
 }
+/// The longest line of a Mods page note, in characters: about a button's width.
+const NOTE_CHARS: usize = 52;
+
+/// `text` in lines of at most `max` characters, broken between words.
+fn wrap_words(text: &str, max: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > max {
+            lines.push(std::mem::take(&mut line));
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
+/// Android: the Mods page's game with native mods (`ModList::native_game`): its lines, cut to the
+/// list's width, its buttons two to a row, and a gap before the mods.
+fn native_game_rows(s: &Settings) -> Vec<Row> {
+    let Some(game) = &s.mods.native_game else {
+        return Vec::new();
+    };
+    let mut rows = Vec::new();
+    for (text, warning) in &game.lines {
+        for line in wrap_words(text, NOTE_CHARS) {
+            rows.push(if *warning {
+                Row::Warning(line)
+            } else {
+                Row::Note(line)
+            });
+        }
+    }
+    let widget = |(label, act): &(String, crate::mod_list::NativeGameAct), w: f32| {
+        button(
+            0.0,
+            0.0,
+            w,
+            Text::literal(label.clone()),
+            Act::NativeGame(*act),
+        )
+    };
+    for pair in game.buttons.chunks(2) {
+        rows.push(match pair {
+            [a, b] => Row::Buttons(widget(a, 150.0), Some(widget(b, 150.0))),
+            _ => Row::Buttons(widget(&pair[0], 310.0), None),
+        });
+    }
+    rows
+}
+
+/// Starling's Mods page (`Page::NativeGame`, which the Mods buttons open: a phone has no launcher
+/// to choose the mods): which game runs and its buttons (Android), then every mod's switch. A
+/// native mod is a box ticked when it is chosen for the next build (the buttons' Compile builds
+/// with those); one chosen and not in this game says so beside it, and one in it with settings
+/// has Settings there. Details opens upstream's Mods screen (`Page::Mods`).
+fn native_game_page_rows(s: &Settings) -> Vec<Row> {
+    let mut rows = native_game_rows(s);
+    if s.mods.installed.is_empty() {
+        rows.push(Row::Header("horizon.mods.empty"));
+        return rows;
+    }
+    rows.push(Row::Buttons(
+        button(
+            0.0,
+            0.0,
+            310.0,
+            tr("starling.mods.details"),
+            Act::Push(Page::Mods),
+        ),
+        None,
+    ));
+    let mods = s.mods.installed.iter().enumerate().map(|(i, installed)| {
+        let on = s.mods.is_on(i);
+        let not_built = installed.problem.as_deref() == Some(crate::mod_list::NOT_BUILT);
+        let compiled_here = not_built && installed.native.is_some();
+        let chosen_box = installed.native.is_some() && !installed.id.is_empty();
+        let mut label = if chosen_box {
+            let tick = if on { '\u{2611}' } else { '\u{2610}' };
+            Text::literal(format!("{tick} {}", installed.title))
+        } else {
+            Text::literal(format!("{}: ", installed.title)).append(on_off(on))
+        };
+        if not_built {
+            if !compiled_here {
+                label = label.append(tr("horizon.mods.not_built"));
+            }
+        } else if installed.problem.is_some() {
+            label = label.append(tr("horizon.mods.stopped"));
+        } else if installed.dev {
+            label = label.append(tr("horizon.mods.dev"));
+        }
+        let dead = installed.dev || installed.id.is_empty();
+        // Beside it: a warning, as Java's, for a native mod chosen and not in this game (nothing
+        // to press: Compile is the page's), Settings for one in it that has settings.
+        let side = if compiled_here {
+            on.then(|| {
+                let warning = Text::literal(format!(
+                    "\u{a7}e\u{26a0} {}",
+                    lang::get("starling.mods.native.not_compiled")
+                ));
+                inactive(button(0.0, 0.0, 150.0, warning, Act::ModSettings(i)))
+            })
+        } else {
+            (installed.native.as_ref())
+                .is_some_and(|page| !page.settings.is_empty())
+                .then(|| {
+                    let settings = tr("horizon.mods.settings");
+                    button(0.0, 0.0, 150.0, settings, Act::ModSettings(i))
+                })
+        };
+        if let Some(side) = side {
+            let toggle = button(0.0, 0.0, 150.0, label, Act::ToggleMod(i));
+            Row::Buttons(if dead { inactive(toggle) } else { toggle }, Some(side))
+        } else {
+            let widget = button(0.0, 0.0, 310.0, label, Act::ToggleMod(i));
+            Row::Buttons(if dead { inactive(widget) } else { widget }, None)
+        }
+    });
+    rows.extend(mods);
+    rows
+}
+
 fn option_widget(s: &Settings, opt: Opt, x: f32, y: f32, w: f32) -> Widget {
     // OptionsSubScreen.addContents: the narrator button is active only while
     // the narrator is (`narratorButton.active = narrator.isActive()`).
@@ -2125,7 +2925,7 @@ fn pvp_rows() -> Vec<Result<crate::extras::Item, &'static str>> {
 /// half-width button holds (`width` measures text with the screen's font): those take the
 /// whole row, so no label slides past its edges, in any language.
 fn wide_extras(s: &Settings, width: impl Fn(&str) -> f32) -> Vec<crate::extras::Item> {
-    // A button's label keeps 2 px off each edge (`AbstractButton.extractDefaultLabel`'s margin),
+    // A button's label keeps 2 px off each edge (`AbstractButton.renderString`'s margin),
     // past which it slides back and forth.
     let room = 150.0 - 4.0;
     pvp_rows()
@@ -2154,26 +2954,122 @@ enum Row {
     Heading(String),
     /// A line of grey text (a path).
     Note(String),
+    /// Grey text in as many lines as the page's width takes (a page's explanations).
+    Paragraph(String),
+    /// A button, and another after it.
     Buttons(Widget, Option<Widget>),
-    /// A keybind row on a list page (label, change button, reset button).
-    Key {
-        label: Text,
-        change: Widget,
-        reset: Widget,
-    },
+    /// Skin Customization's name box, after its label.
+    Field,
+    /// What a custom button sends.
+    SendField,
+    /// A row of icons to pick.
+    Icons(Vec<Widget>),
+    /// A custom button's canvas, drawn by the page itself (`painter`).
+    Canvas(u32),
+    /// A line of red text: what was refused.
+    Warning(String),
 }
-/// `Options.directionalAudio`: a tooltip per displayed value.
-fn directional_audio_tooltip(enabled: bool) -> &'static str {
-    if enabled {
-        "options.directionalAudio.on.tooltip"
-    } else {
-        "options.directionalAudio.off.tooltip"
+/// The GPU Drivers page (Android arm64, #470): the system driver or one installed driver,
+/// applied at the next start, the notice when a driver was set aside for crashing starts, and
+/// Import... for a package.
+fn gpu_driver_rows() -> Vec<Row> {
+    let drivers = crate::gpu_drivers::list();
+    let selected = crate::gpu_drivers::selected();
+    let active = crate::gpu_drivers::active().map(|(id, _)| id.to_owned());
+    let mut rows = vec![Row::Paragraph(
+        tr("horizon.pages.gpu_drivers.warning").plain(),
+    )];
+    if let Some(notice) = crate::gpu_drivers::take_notice() {
+        rows.push(Row::Paragraph(notice));
     }
+    if let Some(id) = &active
+        && let Some(driver) = drivers.iter().find(|d| &d.id == id)
+    {
+        rows.push(Row::Note(
+            Text::translate(
+                "horizon.pages.gpu_drivers.playing",
+                &[Text::literal(driver.label())],
+            )
+            .plain(),
+        ));
+    }
+    if selected != active {
+        rows.push(Row::Note(tr("options.restartRequired").plain()));
+        rows.push(Row::Buttons(
+            button(
+                0.0,
+                0.0,
+                310.0,
+                tr("horizon.pages.gpu_drivers.restart"),
+                Act::RestartGame,
+            ),
+            None,
+        ));
+    }
+    let marked = |on: bool, name: String| if on { format!("> {name} <") } else { name };
+    rows.push(Row::Buttons(
+        button(
+            0.0,
+            0.0,
+            310.0,
+            Text::literal(marked(
+                selected.is_none(),
+                tr("horizon.pages.gpu_drivers.system").plain(),
+            )),
+            Act::PickGpuDriver(String::new()),
+        ),
+        None,
+    ));
+    for driver in &drivers {
+        let on = selected.as_deref() == Some(driver.id.as_str());
+        rows.push(Row::Buttons(
+            button(
+                0.0,
+                0.0,
+                150.0,
+                Text::literal(marked(on, driver.label())),
+                Act::PickGpuDriver(driver.id.clone()),
+            ),
+            Some(button(
+                0.0,
+                0.0,
+                150.0,
+                tr("horizon.pages.gpu_drivers.delete"),
+                Act::DeleteGpuDriver(driver.id.clone()),
+            )),
+        ));
+    }
+    rows.push(Row::Buttons(
+        button(
+            0.0,
+            0.0,
+            310.0,
+            tr("horizon.pages.gpu_drivers.import"),
+            Act::ImportGpuDriver,
+        ),
+        None,
+    ));
+    if let Some(id) = &selected
+        && let Some(driver) = drivers.iter().find(|d| &d.id == id)
+        && !driver.meta.description.is_empty()
+    {
+        rows.push(Row::Paragraph(driver.meta.description.clone()));
+    }
+    rows
 }
-
+/// A GPU Drivers page pick: that driver for the next start, or the system's when it was the
+/// pick already (or `id` is empty).
+fn pick_gpu_driver(id: &str) {
+    let selected = crate::gpu_drivers::selected();
+    crate::gpu_drivers::select(if selected.as_deref() == Some(id) {
+        ""
+    } else {
+        id
+    });
+}
 /// A widget's tooltip (`setTooltip`), unwrapped: drawn while hovered, and
 /// its narration's hint.
-fn tooltip_text(ui: &OptionsUi, s: &Settings, wd: &Widget) -> Option<Text> {
+fn tooltip_text(s: &Settings, wd: &Widget) -> Option<Text> {
     let WKind::Button { act, .. } = &wd.kind else {
         let WKind::Slider { opt, .. } = &wd.kind else {
             return None;
@@ -2194,15 +3090,7 @@ fn tooltip_text(ui: &OptionsUi, s: &Settings, wd: &Widget) -> Option<Text> {
         tip = Some(tr(text));
     }
     let key = match act {
-        Act::Cycle(Opt::DirectionalAudio) if ui.split_guest => {
-            Some(directional_audio_tooltip(ui.split_directional).into())
-        }
         Act::Cycle(opt) => Some(opt.tooltip_key(s)),
-        // A toggle, choice or colour button carries its setting's tooltip, like its slider.
-        Act::NativeSetting(i, j) => u16::try_from(*i)
-            .ok()
-            .zip(u16::try_from(*j).ok())
-            .map(|(i, j)| Opt::ModSetting(i, j).tooltip_key(s)),
         Act::Push(Page::Language) => Some("options.language.tooltip".into()),
         Act::Push(Page::Accessibility) => Some("options.accessibility.tooltip".into()),
         Act::PvpPreset => Some("horizon.pvp.preset.tooltip".into()),
@@ -2217,6 +3105,18 @@ fn tooltip_text(ui: &OptionsUi, s: &Settings, wd: &Widget) -> Option<Text> {
     }
     match act {
         Act::Cycle(opt) if !opt.available() => Some(tr("horizon.options.unavailable")),
+        Act::PageRow(page, row) => pages::tooltip(*page, *row),
+        Act::ToggleMod(i) => match s.mods.installed.get(*i) {
+            Some(installed) => {
+                let description = match installed.problem.as_deref() {
+                    Some(crate::mod_list::NOT_BUILT) => lang::get(crate::mod_list::NOT_BUILT_TIP),
+                    Some(problem) => problem.to_owned(),
+                    None => installed.description.clone(),
+                };
+                Some(Text::literal(format!("{}\n{description}", installed.title)))
+            }
+            None => tip,
+        },
         Act::ModKey(i, k) => {
             let installed = s.mods.installed.get(*i)?;
             let mapping = installed.native.as_ref()?.mappings.get(*k)?;
@@ -2287,7 +3187,6 @@ fn option_value(opt: Opt, s: &Settings) -> String {
 /// bind's buttons `narrator.controls.*`, its tooltip as a hint; a list row's
 /// widget belongs to the list keyed `list`.
 fn narrate_widget(
-    ui: &OptionsUi,
     n: &mut crate::widgets::Narratable,
     s: &Settings,
     wd: &Widget,
@@ -2296,7 +3195,10 @@ fn narrate_widget(
     framebuffer: [i32; 2],
 ) {
     use crate::widgets::What;
-    if let WKind::Button { label, active, act } = &wd.kind {
+    if let WKind::Button {
+        label, active, act, ..
+    } = &wd.kind
+    {
         let t = |key: &str, args: &[Text]| Text::translate(key, args).plain();
         let bind = |name: Text, bound: bool| {
             if bound {
@@ -2358,7 +3260,7 @@ fn narrate_widget(
             _ => {}
         }
     }
-    n.hint = tooltip_text(ui, s, wd).map(|tip| tip.plain());
+    n.hint = tooltip_text(s, wd).map(|tip| tip.plain());
     if wd.list {
         // Stable while the list scrolls: its row and column.
         n.key = crate::widgets::key_of(&(list, wd.row, wd.x.round() as i32));
@@ -2392,6 +3294,20 @@ fn pairs(opts: &[Opt]) -> Vec<Row> {
         .map(|c| Row::Pair(c[0], c.get(1).copied()))
         .collect()
 }
+/// The focused text field as the on-screen keyboard's editor on Android mirrors it
+/// (`OptionsUi::focused_text`).
+pub struct FocusedText {
+    /// Which field: 0 the language search, 1 the settings search, 2 the pack search, 3 Skin
+    /// Customization's name, 4 a custom button's text.
+    pub index: usize,
+    /// It searches a list.
+    pub search: bool,
+    pub value: String,
+    /// The cursor and the selection's other end, in characters.
+    pub selection: (usize, usize),
+    /// The most characters it takes.
+    pub max: usize,
+}
 impl OptionsUi {
     /// No widget keeps the highlight a click gave it; a focus the keyboard
     /// moved stays.
@@ -2417,6 +3333,514 @@ impl OptionsUi {
                 self.page(),
                 Page::Video | Page::Controls | Page::KeyBinds | Page::ModBrowser
             )
+    }
+    /// Whether a text field shown now has the focus: the language and settings searches, the
+    /// pack search, or Skin Customization's name.
+    pub fn text_focused(&self) -> bool {
+        match self.page() {
+            Page::Language => self.language_search.focused,
+            Page::Packs => self
+                .pack_screen
+                .as_ref()
+                .is_some_and(|p| p.search_focused()),
+            Page::Skin => self.profile_name.is_none() && self.skin.name.focused,
+            Page::CustomButton(_) => self.custom_send.focused,
+            _ => self.settings_search_active(),
+        }
+    }
+    /// Whether `(x, y)` (GUI pixels) is on the focused text field shown now.
+    pub fn text_field_at(&self, x: f32, y: f32) -> bool {
+        let on = |e: &ui::EditBox| {
+            e.focused && x >= e.x && x < e.x + e.width && y >= e.y && y < e.y + e.height
+        };
+        match self.page() {
+            Page::Language => on(&self.language_search),
+            Page::Packs => self.pack_screen.as_ref().is_some_and(|p| p.search_at(x, y)),
+            Page::Skin => self.profile_name.is_none() && on(&self.skin.name),
+            Page::CustomButton(_) => on(&self.custom_send),
+            _ => self.settings_search_active() && on(&self.settings_search),
+        }
+    }
+    /// The text field that has the focus (`text_focused`), for the on-screen keyboard's editor
+    /// on Android.
+    pub fn focused_text(&self) -> Option<FocusedText> {
+        if !self.text_focused() {
+            return None;
+        }
+        let edit = |e: &ui::EditBox| (e.value.clone(), (e.cursor, e.highlight), e.max_length);
+        let (index, (value, selection, max)) = match self.page() {
+            Page::Language => (0, edit(&self.language_search)),
+            Page::Packs => {
+                let s = self.pack_screen.as_ref()?.search_field();
+                (2, (s.value.clone(), (s.cursor, s.highlight), s.max_length))
+            }
+            Page::Skin => (3, edit(&self.skin.name)),
+            Page::CustomButton(_) => (4, edit(&self.custom_send)),
+            _ => (1, edit(&self.settings_search)),
+        };
+        Some(FocusedText {
+            index,
+            search: index <= 2,
+            value,
+            selection,
+            max,
+        })
+    }
+    /// The on-screen keyboard's editor's text and selection on the focused field (Android),
+    /// through the field's filter and limit as typing would leave them: a position after a
+    /// character the filter drops moves back with it. A search's list goes back to its top
+    /// when its text changed, as after a typed key.
+    pub fn set_focused_text(&mut self, atlas: &HudAtlas, text: &str, cursor: usize, anchor: usize) {
+        if !self.text_focused() {
+            return;
+        }
+        let kept = |pos: usize| {
+            let before: String = text.chars().take(pos).collect();
+            crate::clipboard::filter_text(&before, false)
+                .chars()
+                .count()
+        };
+        let (cursor, anchor) = (kept(cursor), kept(anchor));
+        let value = crate::clipboard::filter_text(text, false);
+        let page = self.page();
+        let edit = match page {
+            Page::Packs => {
+                if let Some(p) = &mut self.pack_screen {
+                    p.set_search(
+                        &crate::screen_draw::Measure(&atlas.font),
+                        &value,
+                        cursor,
+                        anchor,
+                    );
+                }
+                return;
+            }
+            Page::Language => &mut self.language_search,
+            Page::Skin => &mut self.skin.name,
+            Page::CustomButton(_) => &mut self.custom_send,
+            _ => &mut self.settings_search,
+        };
+        let changed = value != edit.value;
+        if changed {
+            edit.set_value(&value);
+        }
+        edit.set_cursor(anchor, false);
+        edit.set_cursor(cursor, true);
+        if changed && !matches!(page, Page::Skin | Page::CustomButton(_)) {
+            self.scroll = 0.0;
+        }
+    }
+    /// Read the Skin Customization page's name, skins and choice again (it opened, or a skin
+    /// came through the import inbox).
+    pub fn refresh_skin_page(&mut self) {
+        let dir = crate::logging::player_dir();
+        let page = &mut self.skin;
+        page.saved = self
+            .profile_name
+            .clone()
+            .unwrap_or_else(|| crate::offline_name::for_worlds(&dir));
+        if self.profile_name.is_some() {
+            page.name.focused = false;
+        }
+        page.account = crate::auth::current().map(|a| a.name.clone());
+        page.files = crate::own_skin::list(&dir.join(crate::own_skin::DIR));
+        if !self.wardrobe_skin_titles.is_empty() {
+            page.files.sort_by_cached_key(|file| {
+                self.wardrobe_skin_titles
+                    .get(file)
+                    .map_or(file.as_str(), String::as_str)
+                    .to_lowercase()
+            });
+        }
+        page.thumbnails.get_mut().clear();
+        page.choice = if self.wardrobe_enabled {
+            crate::own_skin::SkinChoice::for_game(&dir, self.profile_key.as_deref())
+        } else {
+            crate::own_skin::SkinChoice::for_profile(&dir, self.profile_key.as_deref())
+        };
+        page.elyby = crate::elyby::enabled(&dir);
+        page.warning = None;
+        if !page.name.focused {
+            page.name.set_value(&page.saved);
+        }
+        self.relayout();
+    }
+    /// A line in red on the Skin Customization page (a skin the game could not put on).
+    pub fn skin_warning(&mut self, text: String) {
+        self.skin.warning = Some(text);
+        self.relayout();
+    }
+    /// What Skin Customization asked of the game since the last call.
+    pub fn take_skin_actions(&mut self) -> Vec<SkinAction> {
+        std::mem::take(&mut self.skin.actions)
+    }
+    fn select_skin(&mut self, file: Option<String>) {
+        if self.skin.choice.file != file {
+            self.pending_skin_upload = false;
+            self.skin.choice.file = file;
+            self.skin.warning = None;
+            self.skin
+                .actions
+                .push(SkinAction::Choice(self.skin.choice.clone()));
+        }
+    }
+
+    fn select_wardrobe_tab(&mut self, capes: bool) {
+        self.skin.capes = capes;
+        self.finish_wardrobe_drag();
+        self.skin.angle = 0.0;
+        self.skin.auto_rotate_since = self.skin.auto_rotate_since.map(|_| Instant::now());
+        self.scroll = 0.0;
+    }
+
+    pub fn viewing_wardrobe_capes(&self) -> bool {
+        self.page() == Page::Skin && self.skin.capes
+    }
+
+    pub fn wardrobe_rotation(&self) -> f32 {
+        let facing = if self.skin.capes { 180.0 } else { 22.5 };
+        facing + self.wardrobe_angle()
+    }
+
+    fn wardrobe_angle(&self) -> f32 {
+        let spin = self
+            .skin
+            .auto_rotate_since
+            .filter(|_| self.skin.drag_x.is_none())
+            .map_or(0.0, |since| since.elapsed().as_secs_f32() * 36.0);
+        (self.skin.angle + spin).rem_euclid(360.0)
+    }
+
+    fn toggle_wardrobe_auto_rotate(&mut self) {
+        self.skin.angle = self.wardrobe_angle();
+        self.skin.auto_rotate_since = self.skin.auto_rotate_since.is_none().then(Instant::now);
+    }
+
+    pub fn wardrobe_preview_at(&self, size: (f32, f32), cursor: (f32, f32)) -> bool {
+        self.wardrobe_preview_rect(size.0, size.1)
+            .is_some_and(|[x0, y0, x1, y1]| ui::hovered(cursor, x0, y0, x1 - x0, y1 - y0))
+    }
+
+    fn finish_wardrobe_drag(&mut self) {
+        if self.skin.drag_x.take().is_some() && self.skin.auto_rotate_since.is_some() {
+            self.skin.auto_rotate_since = Some(Instant::now());
+        }
+    }
+
+    pub fn discard_wardrobe_changes(&mut self) {
+        self.wardrobe_sync_started = None;
+        self.wardrobe_sync_failed = false;
+        self.pending_account_cape = None;
+        self.pending_skin_upload = false;
+    }
+
+    /// The outer option distinguishes no edit from a request to unequip the cape.
+    pub fn pending_account_cape(&self) -> Option<Option<&AccountCape>> {
+        match self.pending_account_cape.as_ref()? {
+            Some(id) => self
+                .wardrobe_account_capes
+                .as_ref()?
+                .iter()
+                .find(|cape| cape.id == *id)
+                .map(Some),
+            None => Some(None),
+        }
+    }
+
+    fn stage_account_cape(&mut self, id: Option<String>) {
+        if let Some(capes) = &self.wardrobe_account_capes {
+            let active = capes.iter().find(|cape| cape.active).map(|cape| &cape.id);
+            self.pending_account_cape = (id.as_ref() != active).then_some(id);
+            self.skin.warning = None;
+            self.relayout();
+        }
+    }
+
+    fn queue_skin_upload(&mut self) {
+        self.skin.warning = None;
+        if self.wardrobe_enabled {
+            self.pending_skin_upload = true;
+            self.relayout();
+        } else {
+            self.skin
+                .actions
+                .push(SkinAction::Upload(self.skin.choice.clone()));
+        }
+    }
+
+    pub fn wardrobe_saving(&self) -> bool {
+        self.wardrobe_sync_started.is_some()
+    }
+
+    fn wardrobe_sync_stage(&self) -> &'static str {
+        if self.pending_account_cape.is_some() {
+            "starling.wardrobe.syncing_cape"
+        } else {
+            "starling.wardrobe.syncing_skin"
+        }
+    }
+
+    fn wardrobe_sync_pending(&self) -> bool {
+        self.pending_account_cape.is_some() || self.pending_skin_upload
+    }
+
+    fn start_wardrobe_sync(&mut self) {
+        if self.wardrobe_saving() || !self.wardrobe_sync_pending() {
+            return;
+        }
+        let cape = self.pending_account_cape.clone();
+        let skin = self.pending_skin_upload.then(|| self.skin.choice.clone());
+        self.wardrobe_sync_started = Some(Instant::now());
+        self.wardrobe_sync_failed = false;
+        self.skin.warning = None;
+        self.skin
+            .actions
+            .push(SkinAction::SaveWardrobe { cape, skin });
+        self.relayout();
+    }
+
+    fn done(&mut self, s: &mut Settings) -> Vec<Event> {
+        if self.page() == Page::Skin && self.wardrobe_enabled {
+            if self.wardrobe_saving() {
+                return Vec::new();
+            }
+            if self.wardrobe_sync_pending() && !self.wardrobe_sync_failed {
+                self.start_wardrobe_sync();
+                return Vec::new();
+            }
+        }
+        self.back(s)
+    }
+
+    pub fn wardrobe_cape_saved(&mut self) {
+        self.pending_account_cape = None;
+    }
+
+    pub fn finish_wardrobe_save(
+        &mut self,
+        settings: &mut Settings,
+        result: Result<(), String>,
+    ) -> Vec<Event> {
+        if self.wardrobe_sync_started.take().is_none() || self.page() != Page::Skin {
+            return Vec::new();
+        }
+        match result {
+            Ok(()) => self.back(settings),
+            Err(error) => {
+                self.wardrobe_sync_failed = true;
+                self.scroll = 0.0;
+                self.skin_warning(lang::get_or(&error, &error));
+                Vec::new()
+            }
+        }
+    }
+
+    fn select_cape(&mut self, choice: crate::own_skin::CapeChoice) {
+        self.pending_account_cape = None;
+        self.skin.warning = None;
+        self.skin.actions.push(SkinAction::Cape(choice));
+    }
+
+    fn cape_rows(&self) -> Vec<Row> {
+        use crate::own_skin::CapeChoice;
+        let pick = |choice, label: Text, width| {
+            let label = if self.wardrobe_cape == choice {
+                label.with_color(0x55_FF_55)
+            } else {
+                label
+            };
+            button(0.0, 0.0, width, label, Act::SelectCape(choice))
+        };
+        let mut rows = vec![
+            Row::Buttons(
+                pick(
+                    CapeChoice::Account,
+                    tr("starling.wardrobe.account_cape"),
+                    150.0,
+                ),
+                Some(pick(
+                    CapeChoice::Hidden,
+                    tr("starling.wardrobe.hide_cape"),
+                    150.0,
+                )),
+            ),
+            Row::Buttons(
+                button(
+                    0.0,
+                    0.0,
+                    310.0,
+                    tr("starling.wardrobe.import_cape"),
+                    Act::ImportCape,
+                ),
+                None,
+            ),
+        ];
+        for pair in self.wardrobe_capes.chunks(2) {
+            let card = |(id, title): &(String, String)| {
+                pick(
+                    CapeChoice::Local(id.clone()),
+                    Text::literal(clipped(title, 23)),
+                    150.0,
+                )
+            };
+            rows.push(Row::Buttons(card(&pair[0]), pair.get(1).map(card)));
+        }
+        rows.push(Row::Paragraph(lang::get("starling.wardrobe.local_cape")));
+        match &self.skin_cloud {
+            crate::own_skin::Cloud::Ely => rows.extend(self.skin_cloud_rows()),
+            crate::own_skin::Cloud::Microsoft(_) => {
+                if self.wardrobe_account_busy {
+                    rows.push(Row::Note(lang::get("starling.wardrobe.loading_capes")));
+                } else if let Some(capes) = &self.wardrobe_account_capes {
+                    if capes.is_empty() {
+                        rows.push(Row::Note(lang::get("starling.wardrobe.no_owned_capes")));
+                    }
+                    let active = capes.iter().any(|cape| cape.active);
+                    if active || self.pending_account_cape.is_some() {
+                        let remove = tr("starling.wardrobe.remove_account_cape");
+                        let remove = if self.pending_account_cape == Some(None) {
+                            remove.with_color(0x55_FF_55)
+                        } else {
+                            remove
+                        };
+                        rows.push(Row::Buttons(
+                            button(0.0, 0.0, 310.0, remove, Act::ActivateCape(None)),
+                            None,
+                        ));
+                    }
+                    for cape in capes {
+                        let pending = self.pending_account_cape.as_ref().and_then(Option::as_ref)
+                            == Some(&cape.id);
+                        let label = Text::translate(
+                            if cape.active {
+                                "starling.wardrobe.active_cape"
+                            } else {
+                                "starling.wardrobe.activate_cape"
+                            },
+                            &[Text::literal(clipped(&cape.name, 24))],
+                        );
+                        let widget = button(
+                            0.0,
+                            0.0,
+                            310.0,
+                            if pending {
+                                label.with_color(0x55_FF_55)
+                            } else {
+                                label
+                            },
+                            Act::ActivateCape(Some(cape.id.clone())),
+                        );
+                        rows.push(Row::Buttons(
+                            if cape.active && self.pending_account_cape.is_none() {
+                                inactive(widget)
+                            } else {
+                                widget
+                            },
+                            None,
+                        ));
+                    }
+                    if self.pending_account_cape.is_some() {
+                        rows.push(Row::Note(lang::get("starling.wardrobe.sync_on_done")));
+                    }
+                } else {
+                    rows.push(Row::Buttons(
+                        button(
+                            0.0,
+                            0.0,
+                            310.0,
+                            tr("starling.wardrobe.load_capes"),
+                            Act::FetchCapes,
+                        ),
+                        None,
+                    ));
+                }
+            }
+            crate::own_skin::Cloud::Local => {}
+        }
+        rows
+    }
+    /// What the skin button calls no file of `skins/`: an account's own skin, else the default.
+    fn skin_default_name(&self) -> String {
+        lang::get(match self.skin_cloud {
+            crate::own_skin::Cloud::Local => "starling.skin.default",
+            _ => "starling.skin.account",
+        })
+    }
+    /// Skin Customization's rows for the playing profile's account, as Horizon Android's wardrobe
+    /// has them: a Microsoft account's upload of the chosen skin to its profile, and how the last
+    /// one went; an Ely.by account's page on ely.by, where its skin is changed.
+    fn skin_cloud_rows(&self) -> Vec<Row> {
+        use crate::own_skin::{Cloud, Upload};
+        let chosen = self.skin.choice.file.is_some();
+        match &self.skin_cloud {
+            Cloud::Local => Vec::new(),
+            Cloud::Ely => vec![
+                Row::Buttons(
+                    button(
+                        0.0,
+                        0.0,
+                        310.0,
+                        tr("starling.skin.ely_site"),
+                        Act::ElySkinSite,
+                    ),
+                    None,
+                ),
+                Row::Note(lang::get("starling.skin.ely_hint")),
+            ],
+            Cloud::Microsoft(upload) => {
+                let sending = *upload == Upload::Sending;
+                let label = tr(if sending {
+                    "starling.skin.uploading"
+                } else {
+                    "starling.skin.upload"
+                });
+                let upload_button = button(0.0, 0.0, 310.0, label, Act::UploadSkin);
+                let upload_button = if chosen && !sending {
+                    upload_button
+                } else {
+                    inactive(upload_button)
+                };
+                let note = match upload {
+                    Upload::Failed(why) => Row::Warning(lang::get_or(why, why)),
+                    _ if self.pending_skin_upload => {
+                        Row::Note(lang::get("starling.wardrobe.sync_on_done"))
+                    }
+                    Upload::Sent => Row::Note(lang::get("starling.skin.uploaded")),
+                    _ if !chosen => Row::Note(lang::get("starling.skin.upload_choose")),
+                    _ => Row::Note(lang::get("starling.skin.upload_hint")),
+                };
+                vec![Row::Buttons(upload_button, None), note]
+            }
+        }
+    }
+    /// The name box loses the focus: a changed name is kept when it is one, else refused and
+    /// the old one back in the box.
+    fn commit_name(&mut self) {
+        if self.profile_name.is_some() {
+            self.skin.name.focused = false;
+            return;
+        }
+        let page = &mut self.skin;
+        page.name.focused = false;
+        let typed = page.name.value.clone();
+        if typed == page.saved {
+            return;
+        }
+        if crate::offline_name::is_valid_choice(&typed) {
+            page.saved = typed.clone();
+            page.warning = None;
+            page.actions.push(SkinAction::Name(typed));
+            return;
+        }
+        page.warning = Some(format!(
+            "Not a name: 3 to 16 letters, digits or _ ({} kept)",
+            page.saved
+        ));
+        page.name.set_value(&page.saved);
+    }
+    /// The game is up, so on a phone the pages can open its catalog.
+    pub fn offer_catalog(&mut self) {
+        self.catalog_buttons = ON_A_PHONE;
     }
     pub fn page(&self) -> Page {
         *self.stack.last().unwrap_or(&Page::Main)
@@ -2524,6 +3948,13 @@ impl OptionsUi {
     }
     /// Open a page whose Done/Escape returns directly to the calling screen.
     pub fn open_at(&mut self, in_world: bool, page: Page) {
+        // Starling: the Mods buttons open its Mods page (the switches and Compile: a phone has no
+        // launcher to choose the mods); upstream's Mods screen is that page's Details.
+        let page = if page == Page::Mods {
+            Page::NativeGame
+        } else {
+            page
+        };
         self.discard_draw();
         self.stack.clear();
         self.data_pack_dir = None;
@@ -2533,11 +3964,11 @@ impl OptionsUi {
         self.push(page);
         self.in_world = in_world;
         self.selected_key = None;
-        self.selected_mod_key = None;
         self.pending_mod_key = None;
     }
     fn push(&mut self, page: Page) {
         self.relayout();
+        self.finish_wardrobe_drag();
         self.stack.push(page);
         self.scroll = 0.0;
         self.scrollbar_drag_y = None;
@@ -2580,28 +4011,18 @@ impl OptionsUi {
         if page == Page::SplitProfiles {
             self.split_profiles.reset();
         }
+        if page == Page::Skin {
+            self.skin.name.focused = false;
+            self.refresh_skin_page();
+        }
         if page == Page::Studio {
             self.studio.refresh();
         }
-    }
-    /// Picks a shader pack (empty for none) through the Shader Packs screen's path: saves any
-    /// unsaved options of the outgoing pack, updates `s.horizon.shader_pack`, and returns the
-    /// events the screen emits.
-    pub fn pick_shader_pack(&mut self, s: &mut Settings, key: String) -> Vec<Event> {
-        self.shader.screen.pick_pack(s, key)
     }
     /// A controller's or the keyboard's focus landed on `rect`: a row of a shell screen's list
     /// that is partly hidden scrolls all into view. How far it moved down, when it moved.
     pub fn reveal(&mut self, s: &Settings, size: (f32, f32), rect: [f32; 4]) -> Option<f32> {
         self.shell_mut()?.reveal(s, size, rect)
-    }
-    pub fn set_graphics_benchmark(
-        &mut self,
-        view: Option<std::sync::Arc<crate::graphics_ui::BenchmarkView>>,
-    ) {
-        if horizon_extras() {
-            self.graphics.screen.benchmark = view;
-        }
     }
     /// Whether a video settings screen is open, Horizon's or vanilla's: the fullscreen mode
     /// waits for it to close, and Ctrl with the wheel steps the GUI scale.
@@ -2619,12 +4040,14 @@ impl OptionsUi {
     }
     fn title(page: Page) -> &'static str {
         match page {
+            Page::Diagnostics => "starling.diagnostics.title",
             Page::Main => "options.title",
             Page::Video => "options.videoTitle",
             Page::Sound => "options.sounds.title",
             Page::Skin => "options.skinCustomisation.title",
             Page::Online => "options.online.title",
             Page::Controls => "controls.title",
+            Page::Touch => "Touch Controls",
             Page::KeyBinds => "controls.keybinds.title",
             Page::Mouse => "options.mouse_settings.title",
             Page::Chat => "options.chat.title",
@@ -2636,13 +4059,20 @@ impl OptionsUi {
             Page::ModBrowser => "horizon.mods.browse.title",
             Page::ModProject => "horizon.mods.browse.project",
             Page::NativeMod(_) => "Mod Settings",
+            Page::NativeGame => "horizon.pages.mods",
             Page::Added(i) => pages::title(i),
             Page::ShaderPacks => "horizon.pages.shader_packs",
             Page::ShaderOptions => "horizon.pages.shader_options",
+            Page::CustomButtons
+            | Page::CustomButton(_)
+            | Page::CustomPick(..)
+            | Page::CustomDraw(_) => "Custom Buttons",
             Page::PackOptions => "horizon.pack.options.title",
             Page::Graphics | Page::GraphicsAdvanced | Page::GraphicsHdr | Page::HdrCalibration => {
                 "options.videoTitle"
             }
+            Page::PerfCalibration => "starling.calibrate.title",
+            Page::GpuDrivers => "horizon.pages.gpu_drivers",
             Page::Controller | Page::PadBinds => "horizon.pages.controller",
             Page::ControllerRadial => "horizon.pages.controller_radial",
             Page::ControllerRadialName => "horizon.radial.name_title",
@@ -2659,6 +4089,9 @@ impl OptionsUi {
         }
     }
     fn scrollbar_x(&self, width: f32) -> f32 {
+        if let Some((left, preview, list)) = self.wardrobe_columns(width) {
+            return left + preview + 12.0 + list + 4.0;
+        }
         (width / 2.0).floor()
             + match self.page() {
                 Page::KeyBinds => 178.0,
@@ -2833,55 +4266,6 @@ impl OptionsUi {
         }
         rows
     }
-    /// A native mod's keybind row (`Act::ModKey` + `Act::ResetModKey`), sharing
-    /// binding lookup, formatting, conflict highlighting, and capture state
-    /// between Options > Controls > Key Binds and the mod's Config page.
-    pub(super) fn mod_key_row(
-        &self,
-        s: &Settings,
-        i: usize,
-        k: usize,
-    ) -> Option<(Text, Widget, Widget)> {
-        let m = s.mods.installed.get(i)?;
-        let mapping = m.native.as_ref()?.mappings.get(k)?;
-        let (key, modifiers) = s.mods.binding(
-            &m.id,
-            &mapping.id,
-            (mapping.key.as_str(), mapping.modifiers),
-        );
-        let at_default = key == mapping.key && modifiers == mapping.modifiers;
-        let mut message = binding_text(&key, modifiers);
-        if !key_conflicts(
-            s,
-            &m.id,
-            &mapping.id,
-            &key,
-            modifiers,
-            mapping.context,
-            at_default,
-        )
-        .is_empty()
-        {
-            message = Text::literal("[ ")
-                .append(message.with_color(text::WHITE))
-                .append(" ]")
-                .with_color(text::YELLOW);
-        }
-        if self.selected_key == Some(MOD_KEY) && self.selected_mod_key == Some((i, k)) {
-            message = Text::literal("> ")
-                .append(message.with_style(&Style {
-                    color: Some(text::WHITE),
-                    underlined: Some(true),
-                    ..Style::default()
-                }))
-                .append(" <")
-                .with_color(text::YELLOW);
-        }
-        let change = button(0.0, 0.0, 75.0, message, Act::ModKey(i, k));
-        let reset = button(0.0, 0.0, 50.0, tr("controls.reset"), Act::ResetModKey(i, k));
-        let reset = if at_default { inactive(reset) } else { reset };
-        Some((tr(&mapping.label), change, reset))
-    }
     /// A native mod's page: its name, its keys as Key Binds rows (the
     /// player's choice, else the default), then its buttons.
     fn native_rows(&self, s: &Settings, i: usize) -> Vec<Row> {
@@ -2892,68 +4276,123 @@ impl OptionsUi {
         let Some(page) = &m.native else {
             return rows;
         };
-        for k in 0..page.mappings.len() {
-            if let Some((label, change, reset)) = self.mod_key_row(s, i, k) {
-                rows.push(Row::Key {
-                    label,
-                    change,
-                    reset,
-                });
-            }
-        }
-        let visible = page.visible_settings();
-        // Settings sharing a category draw under one heading, even when registrations
-        // interleave categories: groups in first-appearance order, registration order
-        // within each, uncategorized settings headingless where they first appear. `j`
-        // stays the setting's index in the page, whatever order its row draws in.
-        let mut categories: Vec<Option<&str>> = Vec::new();
-        for (setting, &shown) in page.settings.iter().zip(&visible) {
-            if !shown {
-                continue;
-            }
-            let category = setting.category.as_deref();
-            if !categories.contains(&category) {
-                categories.push(category);
-            }
-        }
-        for group in categories {
-            if let Some(category) = group {
-                rows.push(Row::Heading(category.to_owned()));
-            }
-            for ((j, setting), &shown) in page.settings.iter().enumerate().zip(&visible) {
-                if !shown || setting.category.as_deref() != group {
-                    continue;
-                }
-                let widget = match (&setting.value, u16::try_from(i), u16::try_from(j)) {
-                    (crate::mod_list::NativeSettingValue::Range { .. }, Ok(i), Ok(j)) => Widget {
-                        x: 0.0,
-                        y: 0.0,
-                        w: 310.0,
-                        h: 20.0,
-                        kind: WKind::Slider {
-                            label: mod_setting_label(setting),
-                            value: setting.value.fraction(),
-                            opt: Opt::ModSetting(i, j),
-                        },
-                        list: false,
-                        row: 0,
+        for (j, setting) in page.settings.iter().enumerate() {
+            let widget = match (&setting.value, u16::try_from(i), u16::try_from(j)) {
+                (crate::mod_list::NativeSettingValue::Range { .. }, Ok(i), Ok(j)) => Widget {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 310.0,
+                    h: 20.0,
+                    kind: WKind::Slider {
+                        label: mod_setting_label(setting),
+                        value: setting.value.fraction(),
+                        opt: Opt::ModSetting(i, j),
                     },
-                    _ => button(
-                        0.0,
-                        0.0,
-                        310.0,
-                        mod_setting_label(setting),
-                        Act::NativeSetting(i, j),
-                    ),
-                };
-                rows.push(Row::Buttons(widget, None));
-            }
+                    list: false,
+                    row: 0,
+                },
+                _ => button(
+                    0.0,
+                    0.0,
+                    310.0,
+                    mod_setting_label(setting),
+                    Act::NativeSetting(i, j),
+                ),
+            };
+            rows.push(Row::Buttons(widget, None));
         }
         rows
     }
 
     fn list_rows(&self, s: &Settings) -> Vec<Row> {
         match self.page() {
+            Page::Diagnostics => {
+                let mut rows = vec![
+                    Row::Paragraph(lang::get("starling.diagnostics.notice")),
+                    Row::Paragraph(lang::get("starling.diagnostics.overhead")),
+                    Row::Buttons(
+                        button(
+                            0.0,
+                            0.0,
+                            310.0,
+                            tr("starling.diagnostics.export"),
+                            Act::DiagnosticsExport,
+                        ),
+                        None,
+                    ),
+                    Row::Buttons(
+                        button(
+                            0.0,
+                            0.0,
+                            310.0,
+                            tr("starling.diagnostics.record"),
+                            Act::DiagnosticsRecord,
+                        ),
+                        None,
+                    ),
+                    Row::Buttons(
+                        button(
+                            0.0,
+                            0.0,
+                            310.0,
+                            tr("starling.diagnostics.gpu"),
+                            Act::DiagnosticsGpu,
+                        ),
+                        None,
+                    ),
+                    Row::Buttons(
+                        button(
+                            0.0,
+                            0.0,
+                            310.0,
+                            tr("starling.diagnostics.open"),
+                            Act::DiagnosticsOpen,
+                        ),
+                        None,
+                    ),
+                ];
+                rows.extend(self.diagnostics_status.iter().cloned().map(Row::Paragraph));
+                if !self.perf_lab.is_empty() {
+                    rows.push(Row::Paragraph(lang::get("starling.perf.title")));
+                    rows.push(Row::Paragraph(lang::get("starling.perf.about")));
+                    for (i, label) in self.perf_lab.iter().enumerate() {
+                        rows.push(Row::Buttons(
+                            button(
+                                0.0,
+                                0.0,
+                                310.0,
+                                Text::literal(label.clone()),
+                                Act::PerfLab(i as u8),
+                            ),
+                            None,
+                        ));
+                    }
+                    rows.extend(self.perf_lab_notes.iter().cloned().map(Row::Paragraph));
+                }
+                rows
+            }
+            Page::GpuDrivers => gpu_driver_rows(),
+            Page::PerfCalibration => {
+                let mut rows = vec![Row::Paragraph(lang::get("starling.calibrate.about"))];
+                if self.calibrate.is_empty() && self.calibrate_notes.is_empty() {
+                    // Before the game is up (the startup menu), there is nothing to run it in.
+                    rows.push(Row::Paragraph(lang::get("starling.calibrate.later")));
+                }
+                rows.extend(self.calibrate_notes.iter().cloned().map(Row::Paragraph));
+                for (i, label) in self.calibrate.iter().enumerate() {
+                    rows.push(Row::Buttons(
+                        button(
+                            0.0,
+                            0.0,
+                            310.0,
+                            Text::literal(label.clone()),
+                            Act::Calibrate(i as u8),
+                        ),
+                        None,
+                    ));
+                }
+                rows
+            }
             Page::SplitSetup => Vec::new(),
             Page::Pvp => {
                 // Each section's switches two to a row, as vanilla's
@@ -3055,22 +4494,165 @@ impl OptionsUi {
                 rows.extend(self.agent_status.iter().cloned().map(Row::Note));
                 rows
             }
+            Page::Skin => {
+                if self.wardrobe_saving() {
+                    return Vec::new();
+                }
+                // SkinCustomizationScreen: the seven layers, then Main Hand; in the game's own
+                // options, the player's name and skin before them.
+                let mut opts: Vec<Opt> = (0..MODEL_PART_KEYS.len()).map(Opt::ModelPart).collect();
+                // Horizon's own: the outer layer as real pixels, not one box.
+                opts.push(Opt::SkinLayers3d);
+                opts.push(Opt::MainHand);
+                let layers = pairs(&opts);
+                if !self.skin_page {
+                    return layers;
+                }
+                let page = &self.skin;
+                let mut rows = if let Some(name) = &self.profile_name {
+                    let mut rows = vec![Row::Note(
+                        tr("starling.account.active")
+                            .plain()
+                            .replacen("%s", name, 1),
+                    )];
+                    if !self.wardrobe_enabled {
+                        rows.push(Row::Note(tr("starling.account.name_in_accounts").plain()));
+                    }
+                    rows
+                } else {
+                    vec![Row::Field]
+                };
+                if self.profile_name.is_none() || page.warning.is_some() {
+                    rows.push(match (&page.warning, &page.account) {
+                        (Some(warning), _) => Row::Warning(warning.clone()),
+                        // Online-mode servers take only the account's name, and the game can't tell
+                        // them from the others before it joins.
+                        (None, Some(account)) => {
+                            Row::Note(format!("Worlds use this name; servers use {account}"))
+                        }
+                        (None, None) => Row::Note(
+                            "Your name in worlds and on servers, from the next one".into(),
+                        ),
+                    });
+                }
+                if self.wardrobe_enabled && page.capes {
+                    rows.extend(self.cape_rows());
+                    return rows;
+                }
+                let model = if page.choice.slim { "Slim" } else { "Classic" };
+                let model = button(
+                    0.0,
+                    0.0,
+                    150.0,
+                    Text::literal(format!("Model: {model}")),
+                    Act::SkinModel,
+                );
+                // The default skin's model goes with it (Steve's or Alex's, by the UUID).
+                let model = if page.choice.file.is_some() {
+                    model
+                } else {
+                    inactive(model)
+                };
+                let pick = |file: Option<&str>, label: Text, width| {
+                    button(
+                        0.0,
+                        0.0,
+                        width,
+                        if page.choice.file.as_deref() == file {
+                            label.with_color(0x55_FF_55)
+                        } else {
+                            label
+                        },
+                        Act::SelectSkin(file.map(str::to_owned)),
+                    )
+                };
+                rows.push(Row::Buttons(
+                    pick(None, Text::literal(self.skin_default_name()), 150.0),
+                    Some(model),
+                ));
+                let elyby = |width: f32| {
+                    let on = if page.elyby { "ON" } else { "OFF" };
+                    button(
+                        0.0,
+                        0.0,
+                        width,
+                        Text::literal(format!("Ely.by Skins: {on}")),
+                        Act::ElyBySkins,
+                    )
+                };
+                // A phone's own file picker: the file chosen comes through the import inbox.
+                if self.wardrobe_enabled {
+                    rows.push(Row::Buttons(
+                        button(
+                            0.0,
+                            0.0,
+                            150.0,
+                            tr("starling.wardrobe.import_skin"),
+                            Act::PickSkin,
+                        ),
+                        Some(elyby(150.0)),
+                    ));
+                } else {
+                    rows.push(Row::Buttons(elyby(310.0), None));
+                }
+                if page.files.is_empty() {
+                    rows.push(Row::Paragraph(lang::get("starling.wardrobe.empty")));
+                }
+                for pair in page.files.chunks(2) {
+                    let card = |file: &String| {
+                        let name = self
+                            .wardrobe_skin_titles
+                            .get(file)
+                            .map_or(file.as_str(), String::as_str);
+                        let name = crate::own_skin::shown_name(name);
+                        pick(Some(file), Text::literal(clipped(name, 19)), 150.0)
+                    };
+                    rows.push(Row::Buttons(card(&pair[0]), pair.get(1).map(card)));
+                }
+                rows.extend(self.skin_cloud_rows());
+                if page.choice.file.is_some() {
+                    rows.push(Row::Paragraph(lang::get("starling.wardrobe.local_skin")));
+                }
+                // Offline play's skins: by the player's name, where nothing else gives one.
+                if page.elyby {
+                    rows.push(Row::Note(
+                        "Ely.by Skins: a player without a skin shows the one".into(),
+                    ));
+                    rows.push(Row::Note(
+                        "their name has on ely.by (yours too, on Default)".into(),
+                    ));
+                }
+                rows.extend(layers);
+                rows
+            }
             Page::Video => {
                 // Vanilla's VideoSettingsScreen as vanilla lays it out. No menu opens it (Video
                 // Settings... opens the graphics screen, which has all of it); it stays for
                 // `horizon-ctl options video-vanilla` and the tests that pin vanilla's screen.
                 let mut rows = vec![Row::Header("options.video.display.header")];
-                rows.push(Row::Big(Opt::ExclusiveMode));
-                rows.extend(pairs(&[
-                    Opt::MaxFps,
-                    Opt::Vsync,
-                    Opt::InactivityFps,
-                    Opt::GuiScale,
-                    Opt::Fullscreen,
-                    Opt::ExclusiveFullscreen,
-                    Opt::Gamma,
-                    Opt::GraphicsBackend,
-                ]));
+                // A phone's app always fills its screen.
+                let display: &[Opt] = if cfg!(target_os = "android") {
+                    &[
+                        Opt::MaxFps,
+                        Opt::Vsync,
+                        Opt::InactivityFps,
+                        Opt::GuiScale,
+                        Opt::Gamma,
+                    ]
+                } else {
+                    rows.push(Row::Big(Opt::ExclusiveMode));
+                    &[
+                        Opt::MaxFps,
+                        Opt::Vsync,
+                        Opt::InactivityFps,
+                        Opt::GuiScale,
+                        Opt::Fullscreen,
+                        Opt::ExclusiveFullscreen,
+                        Opt::Gamma,
+                        Opt::GraphicsBackend,
+                    ]
+                };
+                rows.extend(pairs(display));
                 rows.push(Row::Header("options.video.quality.header"));
                 rows.push(Row::Big(Opt::Preset));
                 rows.extend(pairs(&[
@@ -3098,7 +4680,6 @@ impl OptionsUi {
                     Opt::Vignette,
                     Opt::AttackIndicator,
                     Opt::ChunkFade,
-                    Opt::BetterGrass,
                 ]));
                 self.filter_option_rows(rows)
             }
@@ -3157,14 +4738,6 @@ impl OptionsUi {
                 }
                 rows
             }
-            Page::Skin => {
-                // SkinCustomizationScreen: the seven layers, then Main Hand.
-                let mut opts: Vec<Opt> = (0..MODEL_PART_KEYS.len()).map(Opt::ModelPart).collect();
-                // Horizon's own: the outer layer as real pixels, not one box.
-                opts.push(Opt::SkinLayers3d);
-                opts.push(Opt::MainHand);
-                pairs(&opts)
-            }
             Page::Online => {
                 // OnlineOptionsScreen without the Xbox and friends-list parts.
                 let mut rows = vec![Row::Header("options.online.friends.header")];
@@ -3176,38 +4749,134 @@ impl OptionsUi {
                 rows
             }
             Page::Controls => {
-                let mut rows = vec![Row::Buttons(
+                let android = cfg!(target_os = "android");
+                let mut rows = Vec::new();
+                if android {
+                    rows.push(Row::Big(Opt::AndroidInputSelection));
+                    rows.push(Row::Buttons(
+                        button(
+                            0.,
+                            0.,
+                            150.,
+                            Text::literal("Touch Controls..."),
+                            Act::Push(Page::Touch),
+                        ),
+                        Some(button(
+                            0.,
+                            0.,
+                            150.,
+                            tr("horizon.pages.open.controller"),
+                            Act::Push(Page::Controller),
+                        )),
+                    ));
+                }
+                rows.push(Row::Buttons(
                     button(
-                        0.0,
-                        0.0,
-                        150.0,
-                        tr("options.mouse_settings"),
-                        Act::Push(Page::Mouse),
-                    ),
-                    Some(button(
-                        0.0,
-                        0.0,
-                        150.0,
+                        0.,
+                        0.,
+                        150.,
                         tr("controls.keybinds"),
                         Act::Push(Page::KeyBinds),
+                    ),
+                    Some(button(
+                        0.,
+                        0.,
+                        150.,
+                        tr("options.mouse_settings"),
+                        Act::Push(Page::Mouse),
                     )),
-                )];
-                let controls = vanilla_control_options();
-                rows.extend(pairs(&controls));
-                // Horizon's macOS-only Shift-scroll fix (MC-266429), after
-                // vanilla's rows and off by default. A whole row: the caption
-                // is long in every language.
-                if horizon_extras() && cfg!(target_os = "macos") {
-                    rows.push(Row::Big(Opt::MacosShiftHotbarScrollFix));
+                ));
+                if !android {
+                    rows.push(Row::Buttons(
+                        button(
+                            0.,
+                            0.,
+                            310.,
+                            tr("horizon.pages.open.controller"),
+                            Act::Push(Page::Controller),
+                        ),
+                        None,
+                    ));
                 }
-                // Horizon's controller page, after vanilla's rows.
+                let mut controls = vanilla_control_options();
+                if android {
+                    let at = controls.iter().position(|o| *o == Opt::AutoJump).unwrap() + 1;
+                    controls.insert(at, Opt::TouchAutoSprint);
+                    controls.retain(|o| *o != Opt::OperatorItemsTab);
+                }
+                rows.extend(pairs(&controls));
+                rows.push(Row::Buttons(
+                    button(
+                        0.,
+                        0.,
+                        150.,
+                        Text::literal("Bedrock Inventory: ").append(on_off(s.bedrock_inventory)),
+                        Act::BedrockInventory,
+                    ),
+                    Some(if android {
+                        option_widget(s, Opt::OperatorItemsTab, 0., 0., 150.)
+                    } else {
+                        button(
+                            0.,
+                            0.,
+                            150.,
+                            Text::literal("Customize Layout..."),
+                            Act::CustomButtons,
+                        )
+                    }),
+                ));
+                self.filter_option_rows(rows)
+            }
+            Page::Touch => {
+                let mut rows = vec![Row::Header("Movement & Look Sensitivity")];
+                rows.push(Row::Big(Opt::TouchMode));
+                rows.extend(pairs(&[
+                    Opt::TouchCrosshairGestures,
+                    Opt::TouchAttackButtonLook,
+                    Opt::TouchSensitivity,
+                    Opt::TouchSensitivityHorizontal,
+                    Opt::TouchSensitivityVertical,
+                ]));
+                rows.push(Row::Header("Control Hub & Feedback"));
+                rows.extend(pairs(&[
+                    Opt::TouchControlHub,
+                    Opt::TouchUiVibration,
+                    Opt::TouchGameVibration,
+                ]));
+                rows.push(Row::Header("HUD Buttons & Layout"));
+                rows.extend(pairs(&[
+                    Opt::TouchMouseButton,
+                    Opt::TouchKeyboardButton,
+                    Opt::TouchOffhand,
+                    Opt::TouchShield,
+                    Opt::TouchButtonScale,
+                    Opt::TouchCircleSize,
+                    Opt::TouchAttackSide,
+                    Opt::GuiScale,
+                    Opt::TouchLeftHand,
+                    Opt::TouchSwapJumpSneak,
+                    Opt::TouchAvoidCutout,
+                ]));
+                rows.push(Row::Header("Joystick, Actions & Gyroscope"));
+                rows.extend(pairs(&[
+                    Opt::TouchAnalog,
+                    Opt::TouchSprintButton,
+                    Opt::TouchSprintToggle,
+                    Opt::TouchInventoryControls,
+                    Opt::TouchInteract,
+                    Opt::TouchDynamicJoystick,
+                    Opt::TouchDynamicAreaX,
+                    Opt::TouchDynamicAreaY,
+                    Opt::AndroidGyroscope,
+                    Opt::AndroidGyroSensitivity,
+                ]));
                 rows.push(Row::Buttons(
                     button(
                         0.0,
                         0.0,
                         310.0,
-                        tr("horizon.pages.open.controller"),
-                        Act::Push(Page::Controller),
+                        Text::literal("Customize Touch & GoyControl Layout..."),
+                        Act::TouchLayout,
                     ),
                     None,
                 ));
@@ -3251,16 +4920,205 @@ impl OptionsUi {
             Page::ModBrowser => self.mod_browser_rows(),
             Page::ModProject => self.mod_project_rows(),
             Page::NativeMod(i) => self.native_rows(s, i),
-            Page::Added(_) => Vec::new(),
+            Page::NativeGame => native_game_page_rows(s),
+            Page::CustomButtons => {
+                let mut rows = vec![Row::Note(
+                    "Buttons of your own: place them in Touch Controls".into(),
+                )];
+                for b in &s.custom_buttons {
+                    rows.push(Row::Buttons(
+                        button(
+                            0.0,
+                            0.0,
+                            150.0,
+                            Text::literal(b.label()),
+                            Act::CustomEdit(b.id),
+                        ),
+                        Some(button(
+                            0.0,
+                            0.0,
+                            150.0,
+                            Text::literal("Delete"),
+                            Act::CustomDelete(b.id),
+                        )),
+                    ));
+                }
+                rows.push(Row::Buttons(
+                    button(0.0, 0.0, 310.0, Text::literal("Add Button"), Act::CustomAdd),
+                    None,
+                ));
+                rows
+            }
+            Page::CustomButton(id) => {
+                use crate::settings::CustomAction as A;
+                let b = s.custom_buttons.iter().find(|b| b.id == id);
+                let held = |pick: CustomPick| match b.map(|b| &b.action) {
+                    Some(A::Key(_)) if pick == CustomPick::Control => b.map(|b| b.label()),
+                    Some(A::Input(_)) if pick == CustomPick::Keyboard => b.map(|b| b.label()),
+                    _ => None,
+                };
+                let choice = |caption: &str, pick: CustomPick| {
+                    let label = match held(pick) {
+                        Some(now) => format!("{caption}: {now}"),
+                        None => format!("{caption}..."),
+                    };
+                    button(
+                        0.0,
+                        0.0,
+                        150.0,
+                        Text::literal(label),
+                        Act::Push(Page::CustomPick(id, pick)),
+                    )
+                };
+                let look = match b {
+                    Some(b) if b.image => "Yours",
+                    Some(b) => b.icon.as_deref().unwrap_or("Its Name"),
+                    None => "Its Name",
+                };
+                vec![
+                    Row::Note("Sends a /command or a chat line when pressed".into()),
+                    Row::SendField,
+                    Row::Note("Or holds a key while pressed".into()),
+                    Row::Buttons(
+                        choice("Game Control", CustomPick::Control),
+                        Some(choice("Keyboard Key", CustomPick::Keyboard)),
+                    ),
+                    Row::Note("How it looks".into()),
+                    Row::Buttons(
+                        button(
+                            0.0,
+                            0.0,
+                            150.0,
+                            Text::literal(format!("Icon: {look}")),
+                            Act::Push(Page::CustomPick(id, CustomPick::Icon)),
+                        ),
+                        Some(button(
+                            0.0,
+                            0.0,
+                            150.0,
+                            Text::literal("Draw or Import..."),
+                            Act::CustomDraw(id),
+                        )),
+                    ),
+                    Row::Note("While pressed".into()),
+                    Row::Buttons(
+                        button(
+                            0.0,
+                            0.0,
+                            150.0,
+                            Text::literal(if b.is_some_and(|b| b.toggle) {
+                                "Type: Toggle"
+                            } else {
+                                "Type: Hold"
+                            }),
+                            Act::CustomToggle(id),
+                        ),
+                        Some(button(
+                            0.0,
+                            0.0,
+                            150.0,
+                            Text::literal(if b.is_some_and(|b| b.pressed) {
+                                "Pressed Image: Yours"
+                            } else {
+                                "Pressed Image..."
+                            }),
+                            Act::CustomDraw(own_buttons::pressed_slot(id)),
+                        )),
+                    ),
+                ]
+            }
+            Page::CustomDraw(id) => vec![Row::Canvas(id)],
+            Page::CustomPick(id, CustomPick::Control) => {
+                let mut mappings: Vec<(&'static str, &'static str)> =
+                    MAPPINGS.iter().map(|(n, _, c)| (*n, *c)).collect();
+                mappings.retain(|(name, _)| keybinds::key_code(s.keys.get(name)).is_some());
+                mappings.sort_by(|a, b| {
+                    let ca = CATEGORIES.iter().position(|c| *c == a.1).unwrap_or(99);
+                    let cb = CATEGORIES.iter().position(|c| *c == b.1).unwrap_or(99);
+                    ca.cmp(&cb)
+                        .then_with(|| lang::get(a.0).cmp(&lang::get(b.0)))
+                });
+                let mut rows: Vec<Row> = mappings
+                    .into_iter()
+                    .map(|(name, _)| {
+                        let label = Text::literal(lang::get(name));
+                        Row::Buttons(
+                            button(0.0, 0.0, 310.0, label, Act::CustomKey(id, name)),
+                            None,
+                        )
+                    })
+                    .collect();
+                // The keys native mods register, after the game's own.
+                for (i, m) in s.mods.installed.iter().enumerate() {
+                    let Some(page) = &m.native else {
+                        continue;
+                    };
+                    for (k, mapping) in page.mappings.iter().enumerate() {
+                        let label = Text::literal(format!("{}: {}", m.title, mapping.label));
+                        rows.push(Row::Buttons(
+                            button(0.0, 0.0, 310.0, label, Act::CustomModKey(id, i, k)),
+                            None,
+                        ));
+                    }
+                }
+                rows
+            }
+            Page::CustomPick(id, CustomPick::Keyboard) => keybinds::keyboard_keys()
+                .chunks(2)
+                .map(|pair| {
+                    let key = |name: &'static str| {
+                        let label = keybinds::display_name(name);
+                        button(0.0, 0.0, 150.0, label, Act::CustomInput(id, name))
+                    };
+                    Row::Buttons(key(pair[0]), pair.get(1).map(|name| key(name)))
+                })
+                .collect(),
+            Page::CustomPick(id, CustomPick::Icon) => {
+                let mut rows = vec![Row::Buttons(
+                    button(
+                        0.0,
+                        0.0,
+                        310.0,
+                        Text::literal("No Icon: Its Name"),
+                        Act::CustomIcon(id, None),
+                    ),
+                    None,
+                )];
+                for icons in crate::settings::CUSTOM_ICONS.chunks(7) {
+                    let widgets = icons
+                        .iter()
+                        .map(|name| {
+                            let mut w = button(
+                                0.0,
+                                0.0,
+                                36.0,
+                                Text::literal(*name),
+                                Act::CustomIcon(id, Some(name)),
+                            );
+                            w.h = 36.0;
+                            if let WKind::Button { icon, .. } = &mut w.kind {
+                                *icon = Some(format!("starling:gui/sprites/touch/custom_{name}"));
+                            }
+                            w
+                        })
+                        .collect();
+                    rows.push(Row::Icons(widgets));
+                }
+                rows
+            }
+            Page::Added(i) => self.added_rows(i),
             _ => {
                 let _ = s;
                 Vec::new()
             }
         }
     }
-    /// `OptionsList.addHeader` (and `KeyBindsList.CategoryEntry`): a section
-    /// heading of a list (`Row::Header`, `Row::Heading`), at `y` — a
-    /// focusable text widget, centred, 18 tall with its top padding.
+    /// The chosen pack's profiles (`profile.<name>` in its shaders.properties, in
+    /// `shaderpacks/` beside `options.txt`), for the Shader Packs page.
+    fn refresh_shader_profiles(&mut self, s: &Settings) {
+        self.shader.screen.refresh_profiles(s);
+    }
+    /// A section heading of a list (`Row::Header`, `Row::Heading`), at `y`.
     fn heading_row(&self, out: &mut Vec<Widget>, label: Text, y: &mut f32, w: f32, top: f32) {
         let padding = if *y + self.scroll <= top + 2.0 {
             0.0
@@ -3274,11 +5132,14 @@ impl OptionsUi {
         });
         out.push(Widget {
             x: 0.0,
-            y: *y + 2.0 + padding,
+            y: *y + 2.0 + padding + 4.0,
             w,
-            // The widget's rect: 4 pixels of padding round the 9-tall text.
-            h: 17.0,
-            kind: WKind::Header { text: label },
+            h: 9.0,
+            kind: WKind::Text {
+                text: label,
+                color: u32::MAX,
+                centered: true,
+            },
             list: false,
             row: 0,
         });
@@ -3352,6 +5213,14 @@ impl OptionsUi {
             Narratable::container_list(self.row_bands.len(), hovered_row, rect).key(key)
         });
     }
+    /// The finger lifted from a touch screen: the widget it tapped keeps no focus, so neither its
+    /// highlight nor its tooltip stays there. A keyboard's or a controller's focus stays.
+    pub fn drop_pointer_focus(&mut self) {
+        if !self.focus_from_keyboard {
+            self.focus = None;
+        }
+    }
+
     /// Mouse press/drag. Returns events for the game.
     pub fn click(
         &mut self,
@@ -3364,6 +5233,9 @@ impl OptionsUi {
         drag: bool,
         right: bool,
     ) -> Vec<Event> {
+        if self.wardrobe_saving() {
+            return Vec::new();
+        }
         let events = self.click_unrevised(s, atlas, x, y, size, framebuffer, drag, right);
         // A click that changed nothing the layout reads (an empty spot, a
         // focus move) keeps the built layout.
@@ -3391,10 +5263,25 @@ impl OptionsUi {
                 && ui::hovered((x, y), size.0 / 2.0 - 100.0, size.1 - 28.0, 200.0, 20.0)
             {
                 self.resource_error = None;
-                self.resource_error_title = None;
                 return vec![Event::ButtonClick];
             }
             return Vec::new();
+        }
+        if self.page() == Page::Skin && self.wardrobe_enabled && !right {
+            if drag {
+                if let Some(last_x) = self.skin.drag_x {
+                    self.skin.angle = (self.skin.angle - (x - last_x) * 2.5).rem_euclid(360.0);
+                    self.skin.drag_x = Some(x);
+                    return Vec::new();
+                }
+            } else {
+                self.finish_wardrobe_drag();
+                if self.wardrobe_preview_at(size, (x, y)) {
+                    self.skin.angle = self.wardrobe_angle();
+                    self.skin.drag_x = Some(x);
+                    return Vec::new();
+                }
+            }
         }
         if self.page() == Page::SplitSetup {
             use crate::split_ui::Click;
@@ -3462,13 +5349,11 @@ impl OptionsUi {
         if self.page() == Page::ControllerRadialName {
             return self.click_radial_name(s, atlas, (x, y), size, drag || right);
         }
-        // Waiting on a controller button: a click cancels the wait, on a registered
-        // page as on a shell one, and the waiting highlight leaves the layout.
-        if !drag && self.selected_pad_action.take().is_some() {
-            self.relayout();
-            return Vec::new();
-        }
         if self.shell().is_some() {
+            // Waiting on a controller button: a click cancels the wait.
+            if !drag && self.selected_pad_action.take().is_some() {
+                return Vec::new();
+            }
             // Waiting on a key: a mouse button binds, as on Key Binds.
             if self.selected_key.is_some() && !drag {
                 let button = if right {
@@ -3539,19 +5424,7 @@ impl OptionsUi {
                 self.pack_focus = Instant::now();
             }
             match action {
-                crate::pack_screen::Action::Import(paths) => match self.data_pack_dir.clone() {
-                    // The Data Packs screen copies into its own folder; its watcher
-                    // lists what arrived.
-                    Some(dir) => {
-                        let outcome = crate::packs::import_dropped(
-                            &paths,
-                            &dir,
-                            &crate::packs::DirectoryValidator::game(),
-                        );
-                        self.show_drop_outcome(&outcome);
-                    }
-                    None => events.push(Event::ImportPacks(paths)),
-                },
+                crate::pack_screen::Action::Import(paths) => events.push(Event::ImportPacks(paths)),
                 crate::pack_screen::Action::OpenFolder => events.push(match &self.data_pack_dir {
                     Some(dir) => Event::OpenDataPackFolder(dir.clone()),
                     None => Event::OpenPackFolder,
@@ -3559,6 +5432,9 @@ impl OptionsUi {
                 crate::pack_screen::Action::Done => events.extend(self.back(s)),
                 crate::pack_screen::Action::BrowsePick(i) => {
                     events.push(Event::DownloadPack(i));
+                }
+                crate::pack_screen::Action::Catalog => {
+                    events.push(Event::OpenCatalog(CatalogShelf::ResourcePacks));
                 }
                 crate::pack_screen::Action::Options(id) => self.open_pack_options(&id),
                 crate::pack_screen::Action::None => {}
@@ -3570,6 +5446,9 @@ impl OptionsUi {
         self.size = size;
         self.framebuffer = framebuffer;
         let mut events = Vec::new();
+        if !right && self.painting() && self.painter.press(x, y, drag) {
+            return events;
+        }
         if !drag
             && matches!(
                 self.page(),
@@ -3587,6 +5466,44 @@ impl OptionsUi {
                 events.push(Event::ButtonClick);
                 return events;
             }
+        }
+        if !drag
+            && !right
+            && self.page() == Page::Skin
+            && self.skin_page
+            && self.profile_name.is_none()
+        {
+            let field = &mut self.skin.name;
+            if ui::hovered((x, y), field.x, field.y, field.width, field.height)
+                && y >= top
+                && y < bottom
+            {
+                if !field.focused {
+                    field.reset_blink();
+                }
+                field.focused = true;
+                field.click(atlas, x, false, false);
+                return events;
+            }
+            // A press anywhere else leaves the box.
+            if field.focused {
+                self.commit_name();
+            }
+        }
+        if !drag && !right && matches!(self.page(), Page::CustomButton(_)) {
+            let field = &mut self.custom_send;
+            if ui::hovered((x, y), field.x, field.y, field.width, field.height)
+                && y >= top
+                && y < bottom
+            {
+                if !field.focused {
+                    field.reset_blink();
+                }
+                field.focused = true;
+                field.click(atlas, x, false, false);
+                return events;
+            }
+            field.focused = false;
         }
         if !drag && self.page() == Page::Language {
             let search = &mut self.language_search;
@@ -3676,8 +5593,12 @@ impl OptionsUi {
                             if *p == Page::ShaderPacks {
                                 // The pack list, and the picked pack's own settings with it.
                                 events.push(Event::ListShaderPacks);
+                                self.refresh_shader_profiles(s);
                                 s.shader_options = None;
                                 events.push(Event::OpenShaderOptions);
+                            }
+                            if *p == Page::Mods || *p == Page::NativeGame {
+                                events.push(Event::ListMods);
                             }
                             if *p == Page::Music {
                                 events.push(Event::ListMusicTracks);
@@ -3687,7 +5608,11 @@ impl OptionsUi {
                             }
                             self.push(*p)
                         }
-                        Act::Done => events.extend(self.back(s)),
+                        Act::Done => events.extend(self.done(s)),
+                        Act::RetryWardrobeSync => self.start_wardrobe_sync(),
+                        Act::OpenWardrobeFolder => {
+                            self.skin.actions.push(SkinAction::OpenWardrobeFolder)
+                        }
                         Act::Cycle(opt) => {
                             events.extend(self.cycle_option(s, *opt, self.shift, framebuffer));
                         }
@@ -3712,15 +5637,39 @@ impl OptionsUi {
                             events.push(Event::Changed);
                         }
                         Act::Key(name) => self.selected_key = Some(*name),
+                        Act::KeyboardProfile => {
+                            s.keypad.enabled ^= true;
+                            self.selected_key = None;
+                            self.scroll = 0.;
+                            events.push(Event::Changed);
+                        }
                         Act::ResetKey(name) => {
-                            s.bind_key(name, KeyBinds::default_of(name));
+                            if name.starts_with("key.keypad.") {
+                                s.keypad.bindings.remove(*name);
+                            } else {
+                                s.keys.set(name, KeyBinds::default_of(name));
+                            }
                             events.push(Event::Changed);
                         }
                         Act::ResetKeys => {
-                            s.reset_bindings();
-                            s.mods.keys.clear();
+                            if s.keypad.enabled {
+                                s.keypad.bindings.clear();
+                            } else {
+                                s.keys.reset_all();
+                                s.mods.keys.clear();
+                            }
                             events.push(Event::Changed);
                         }
+                        Act::ToggleMod(i) => {
+                            s.mods.toggle(*i);
+                            events.push(Event::Changed);
+                            events.push(Event::ModToggled(*i));
+                        }
+                        Act::ModSettings(i) => {
+                            self.push(Page::NativeMod(*i));
+                            events.push(Event::NativeSettings(*i));
+                        }
+                        Act::OpenModFolder => events.push(Event::OpenModFolder),
                         Act::ModKey(i, k) => {
                             self.selected_key = Some(MOD_KEY);
                             self.selected_mod_key = Some((*i, *k));
@@ -3732,6 +5681,7 @@ impl OptionsUi {
                                 events.push(Event::Changed);
                             }
                         }
+                        Act::PageRow(p, r) => events.extend(self.page_act(*p, *r, self.shift)),
                         Act::NativeSetting(i, j) => {
                             let setting = s
                                 .mods
@@ -3744,12 +5694,106 @@ impl OptionsUi {
                                 events.push(Event::NativeSetting(*i, *j));
                             }
                         }
+                        Act::NativeGame(act) => events.push(Event::NativeGame(*act)),
+                        Act::OpenCatalog(shelf) => events.push(Event::OpenCatalog(*shelf)),
                         Act::ModProject(i) => {
                             if let Some(listing) = self.mod_browser.listings.get(*i) {
                                 self.mod_project = listing.id.clone();
                                 self.push(Page::ModProject);
                             }
                         }
+                        Act::CustomButtons => {
+                            self.push(Page::CustomButtons);
+                            events.push(Event::OpenCustomButtons);
+                        }
+                        Act::CustomAdd => {
+                            self.custom_add(s);
+                        }
+                        Act::CustomEdit(id) => {
+                            let id = *id;
+                            let line =
+                                s.custom_buttons.iter().find(|b| b.id == id).map(|b| {
+                                    match &b.action {
+                                        crate::settings::CustomAction::Send(line) => line.as_str(),
+                                        crate::settings::CustomAction::Key(_)
+                                        | crate::settings::CustomAction::Input(_) => "",
+                                    }
+                                });
+                            self.custom_send.set_value(line.unwrap_or_default());
+                            self.custom_send.focused = false;
+                            self.push(Page::CustomButton(id));
+                        }
+                        Act::CustomDelete(id) => {
+                            let id = *id;
+                            own_buttons::remove_all(id);
+                            s.custom_buttons.retain(|b| b.id != id);
+                            events.push(Event::CustomButtons);
+                        }
+                        Act::CustomToggle(id) => {
+                            let id = *id;
+                            if let Some(b) = s.custom_buttons.iter_mut().find(|b| b.id == id) {
+                                b.toggle = !b.toggle;
+                            }
+                        }
+                        Act::CustomKey(id, name) => {
+                            let id = *id;
+                            if let Some(b) = s.custom_buttons.iter_mut().find(|b| b.id == id) {
+                                b.action = crate::settings::CustomAction::Key((*name).to_owned());
+                            }
+                            self.custom_send.set_value("");
+                            self.custom_send.focused = false;
+                            events.extend(self.back(s));
+                        }
+                        Act::CustomInput(id, name) => {
+                            let id = *id;
+                            if let Some(b) = s.custom_buttons.iter_mut().find(|b| b.id == id) {
+                                b.action = crate::settings::CustomAction::Input((*name).to_owned());
+                            }
+                            self.custom_send.set_value("");
+                            self.custom_send.focused = false;
+                            events.extend(self.back(s));
+                        }
+                        Act::CustomModKey(id, i, k) => {
+                            let id = *id;
+                            let key = s.mods.installed.get(*i).and_then(|m| {
+                                let mapping = m.native.as_ref()?.mappings.get(*k)?;
+                                let chosen =
+                                    s.mods.keys.get(&m.id).and_then(|c| c.get(&mapping.id));
+                                Some(chosen.unwrap_or(&mapping.key).clone())
+                            });
+                            if let Some(key) = key
+                                && let Some(b) = s.custom_buttons.iter_mut().find(|b| b.id == id)
+                            {
+                                b.action = crate::settings::CustomAction::Input(key);
+                            }
+                            self.custom_send.set_value("");
+                            self.custom_send.focused = false;
+                            events.extend(self.back(s));
+                        }
+                        Act::CustomIcon(id, icon) => {
+                            let id = *id;
+                            if let Some(b) = s.custom_buttons.iter_mut().find(|b| b.id == id) {
+                                b.icon = icon.map(str::to_owned);
+                                if b.image {
+                                    b.image = false;
+                                    own_buttons::remove(id);
+                                }
+                            }
+                            events.extend(self.back(s));
+                        }
+                        Act::CustomDraw(id) => {
+                            let id = *id;
+                            if id < own_buttons::SLOTS {
+                                self.painter
+                                    .open(atlas, s.custom_buttons.iter().find(|b| b.id == id));
+                            } else {
+                                self.painter.open_pressed(atlas, id);
+                            }
+                            self.push(Page::CustomDraw(id));
+                        }
+                        Act::CanvasClear => self.painter.clear(),
+                        Act::CanvasPlate => self.painter.plate(atlas),
+                        Act::CanvasImport(id) => events.push(Event::ImportButtonImage(*id)),
                         Act::InstallMod => {
                             self.mod_browser.message = None;
                             events.push(Event::InstallMod(self.mod_project.clone()));
@@ -3763,11 +5807,45 @@ impl OptionsUi {
                             crate::pvp::apply_preset(s);
                             events.push(Event::Changed);
                         }
+                        Act::TouchLayout => events.push(Event::TouchLayout),
+                        Act::BedrockInventory => s.bedrock_inventory = !s.bedrock_inventory,
                         Act::HudEditor => events.push(Event::HudEditor),
                         Act::AccessibilityHelp => events.push(Event::AccessibilityHelp),
                         Act::Credits => events.push(Event::Credits),
                         Act::CopyAgentDetails => events.push(Event::CopyAgentDetails),
+                        Act::SelectSkin(file) => self.select_skin(file.clone()),
+                        Act::WardrobeTab(capes) => self.select_wardrobe_tab(*capes),
+                        Act::AutoRotateWardrobe => self.toggle_wardrobe_auto_rotate(),
+                        Act::SelectCape(cape) => self.select_cape(cape.clone()),
+                        Act::ImportCape => self.skin.actions.push(SkinAction::PickCape),
+                        Act::FetchCapes => self.skin.actions.push(SkinAction::LoadAccountCapes),
+                        Act::ActivateCape(id) => self.stage_account_cape(id.clone()),
+                        Act::SkinModel => {
+                            self.pending_skin_upload = false;
+                            let page = &mut self.skin;
+                            page.choice.slim = !page.choice.slim;
+                            page.actions.push(SkinAction::Choice(page.choice.clone()));
+                        }
+                        Act::PickSkin => self.skin.actions.push(SkinAction::PickFile),
+                        Act::ElyBySkins => {
+                            let page = &mut self.skin;
+                            page.elyby = !page.elyby;
+                            page.actions.push(SkinAction::ElyBy(page.elyby));
+                        }
+                        Act::OpenSkinFolder => self.skin.actions.push(SkinAction::OpenFolder),
+                        Act::UploadSkin => self.queue_skin_upload(),
+                        Act::ElySkinSite => self.skin.actions.push(SkinAction::ElySite),
                         Act::ToggleRecording => events.push(Event::ToggleRecording),
+                        Act::DiagnosticsExport => events.push(Event::DiagnosticsExport),
+                        Act::DiagnosticsOpen => events.push(Event::DiagnosticsOpen),
+                        Act::DiagnosticsRecord => events.push(Event::DiagnosticsRecord),
+                        Act::DiagnosticsGpu => events.push(Event::DiagnosticsGpu),
+                        Act::PerfLab(i) => events.push(Event::PerfLab(*i)),
+                        Act::Calibrate(i) => events.push(Event::Calibrate(*i)),
+                        Act::PickGpuDriver(id) => pick_gpu_driver(id),
+                        Act::DeleteGpuDriver(id) => crate::gpu_drivers::remove(id),
+                        Act::ImportGpuDriver => events.push(Event::ImportGpuDriver),
+                        Act::RestartGame => events.push(Event::RestartGame),
                         Act::ExportRepro => events.push(Event::ExportRepro),
                         Act::None => {}
                     }
@@ -3803,6 +5881,7 @@ impl OptionsUi {
         }
     }
     pub fn release(&mut self) -> Vec<Event> {
+        self.finish_wardrobe_drag();
         self.scrollbar_drag_y = None;
         if let Some(p) = &mut self.pack_screen {
             p.release();
@@ -3856,12 +5935,20 @@ impl OptionsUi {
         if opt == Opt::Preset {
             apply_preset(s);
         }
-        if opt == Opt::HighContrast && s.sync_high_contrast_pack() {
-            // PackSelectionScreen reads the repository each time it opens: the
-            // next one starts from this selection.
-            self.pack_selection = s.resource_packs.clone();
-            self.pack_screen = None;
-            events.push(Event::Packs(s.resource_packs.clone()));
+        if opt == Opt::HighContrast {
+            // Options.highContrast: the built-in pack follows the option.
+            let on = s.resource_packs.iter().any(|id| id == "high_contrast");
+            if on != s.high_contrast {
+                s.resource_packs.retain(|id| id != "high_contrast");
+                if s.high_contrast {
+                    s.resource_packs.push("high_contrast".into());
+                }
+                // PackSelectionScreen reads the repository each time it
+                // opens: the next one starts from this selection.
+                self.pack_selection = s.resource_packs.clone();
+                self.pack_screen = None;
+                events.push(Event::Packs(s.resource_packs.clone()));
+            }
         }
         events.push(Event::Changed);
         if opt == Opt::Narrator {
@@ -4019,6 +6106,42 @@ impl OptionsUi {
             _ => self.scroll(s, size, amount),
         }
     }
+    /// Whether `cursor` is on a button that a finger moving from it should scroll past rather than
+    /// press (touch.rs, `prefer_scroll`): any active button or language row, and on Video Settings
+    /// any row but a slider's. Sliders keep their sideways drag, and the pages with drags of their
+    /// own (packs, the canvas, calibration, split screen) are left as they are.
+    pub fn list_button_at(&mut self, s: &Settings, size: (f32, f32), cursor: (f32, f32)) -> bool {
+        if self.resource_error.is_some() || self.painting() {
+            return false;
+        }
+        // Upstream's settings shell lays these pages' rows out.
+        if let Some(shell) = self.shell_mut() {
+            return shell.pressable_at(s, size, cursor);
+        }
+        if matches!(
+            self.page(),
+            Page::Packs | Page::SplitSetup | Page::SplitProfiles | Page::HdrCalibration
+        ) {
+            return false;
+        }
+        let (widgets, top, bottom, _) = self.layout(s, size.0, size.1);
+        widgets.iter().any(|wd| {
+            matches!(
+                wd.kind,
+                WKind::Button { active: true, .. } | WKind::LanguageRow { .. }
+            ) && ui::hovered(cursor, wd.x, wd.y, wd.w, wd.h)
+                && !(wd.list && (cursor.1 < top || cursor.1 >= bottom))
+        })
+    }
+    /// Whether `cursor` is on a slider of the settings shell's pages, which a finger takes only
+    /// moving clearly sideways (touch.rs, `prefer_slider`).
+    pub fn list_slider_at(&mut self, s: &Settings, size: (f32, f32), cursor: (f32, f32)) -> bool {
+        if self.resource_error.is_some() || self.painting() {
+            return false;
+        }
+        self.shell_mut()
+            .is_some_and(|shell| shell.slider_at(s, size, cursor))
+    }
     /// `VideoSettingsScreen.mouseScrolled`: with Ctrl held the wheel steps the GUI scale
     /// (auto counts as one past the maximum) and the list goes back to the top.
     pub fn video_wheel_gui_scale(
@@ -4090,6 +6213,8 @@ impl OptionsUi {
                 self.pack_screen = Some(screen);
             }
         }
+        // Here, not when it's made: the menu's screen goes on as the game's (`offer_catalog`).
+        let catalog = self.catalog_buttons && self.data_pack_dir.is_none();
         // The cards of packs with Polytone options carry their button (data packs have none).
         let with_options = if self.data_pack_dir.is_none() {
             self.pack_configs
@@ -4101,6 +6226,7 @@ impl OptionsUi {
             Default::default()
         };
         let screen = self.pack_screen.as_mut().expect("made above");
+        screen.catalog = catalog;
         screen.with_options = with_options;
         screen
     }
@@ -4135,7 +6261,17 @@ impl OptionsUi {
             .filter(|_| self.page() == Page::HdrCalibration)
             .map(|c| c.picture(&atlas.font, size))
     }
+    /// A lifted finger no longer hovers a button. Text editing retains its focus.
+    pub fn release_touch_focus(&mut self) {
+        if !self.focus_from_keyboard && self.focus != Some(FocusId::Search) {
+            self.focus = None;
+        }
+    }
     pub fn back(&mut self, s: &mut Settings) -> Vec<Event> {
+        if self.page() == Page::Skin && self.wardrobe_saving() {
+            return Vec::new();
+        }
+        self.finish_wardrobe_drag();
         self.relayout();
         let mut events = Vec::new();
         // A pack's screen goes back to the one that opened it.
@@ -4147,12 +6283,14 @@ impl OptionsUi {
             return events;
         }
         let page = self.stack.pop().unwrap_or(Page::Main);
+        if page == Page::Skin {
+            self.discard_wardrobe_changes();
+        }
         self.scroll = 0.0;
         self.scrollbar_drag_y = None;
         self.dragging = None;
         self.slider_value = None;
         self.selected_key = None;
-        self.selected_mod_key = None;
         self.pending_mod_key = None;
         self.selected_pad_action = None;
         self.focus = None;
@@ -4171,7 +6309,6 @@ impl OptionsUi {
                 } else {
                     s.shader_options = None;
                 }
-                events.extend(self.shader.screen.flush_native(s));
             }
             Page::Language => {
                 if let Some(code) = self.language_choice.take()
@@ -4197,20 +6334,49 @@ impl OptionsUi {
                         // `PackSelectionModel.commit` already drops `server/…`
                         // ids; keep the same filter if the screen is rebuilt.
                         let ids = crate::packs::player_pack_ids(ids);
-                        // The High Contrast option follows this list: a pack
-                        // removed here must not leave the option reading on.
-                        s.set_resource_packs(ids.clone());
-                        // `Options.updateResourcePacks`' second list, so vanilla
-                        // keeps a confirmed incompatible pack on the next launch
-                        // instead of stripping it from `resourcePacks`.
-                        s.file.set(
-                            "incompatibleResourcePacks",
-                            crate::options_file::V::List(p.model.incompatible_committed()),
-                        );
+                        s.resource_packs = ids.clone();
                         self.pack_selection = ids.clone();
                         events.push(Event::Packs(ids));
                     }
                 }
+            }
+            // Done or Escape with the name box focused keeps what it holds, as leaving it does.
+            Page::Skin if self.profile_name.is_none() && self.skin.name.focused => {
+                self.commit_name()
+            }
+            // Done keeps a canvas that changed: the file, the atlas's slot, and the button's look.
+            Page::CustomDraw(id) => {
+                if std::mem::take(&mut self.painter.dirty) {
+                    let pixels = self.painter.pixels.clone();
+                    self.painter.upload = Some((id, pixels.clone()));
+                    if let Some(b) = s.custom_buttons.iter_mut().find(|b| b.id == id) {
+                        b.image = true;
+                        b.icon = None;
+                    }
+                    // Its pressed image: a canvas cleared takes it away.
+                    if let Some(b) = s
+                        .custom_buttons
+                        .iter_mut()
+                        .find(|b| own_buttons::pressed_slot(b.id) == id)
+                    {
+                        b.pressed = pixels.chunks(4).any(|p| p[3] != 0);
+                    }
+                    events.push(Event::CustomImage(id, pixels));
+                }
+            }
+            // What the box holds is what it sends; one that does nothing goes.
+            Page::CustomButton(id) => {
+                let line = self.custom_send.value.trim().to_owned();
+                self.custom_send.focused = false;
+                if let Some(b) = s.custom_buttons.iter_mut().find(|b| b.id == id)
+                    && (!line.is_empty()
+                        || matches!(b.action, crate::settings::CustomAction::Send(_)))
+                {
+                    b.action = crate::settings::CustomAction::Send(line);
+                }
+                s.custom_buttons
+                    .retain(|b| b.action != crate::settings::CustomAction::Send(String::new()));
+                events.push(Event::CustomButtons);
             }
             _ => {}
         }
@@ -4218,7 +6384,49 @@ impl OptionsUi {
         if self.stack.is_empty() {
             events.push(Event::Close);
         }
+        if self.back_to_editor && matches!(page, Page::CustomButton(_)) {
+            self.back_to_editor = false;
+            events.push(Event::TouchLayout);
+        }
         events
+    }
+    /// A new custom button's page. False with every slot taken.
+    fn custom_add(&mut self, s: &mut Settings) -> bool {
+        // A button's id is the slot of its image: the first one free.
+        let free = (0..own_buttons::SLOTS).find(|id| !s.custom_buttons.iter().any(|b| b.id == *id));
+        let Some(id) = free else {
+            return false;
+        };
+        s.custom_buttons.push(crate::settings::CustomButton {
+            id,
+            action: crate::settings::CustomAction::Send(String::new()),
+            icon: None,
+            image: false,
+            pressed: false,
+            toggle: false,
+        });
+        self.custom_send.set_value("");
+        self.custom_send.focused = false;
+        self.push(Page::CustomButton(id));
+        true
+    }
+    /// The touch editor's Add: a new button's page, over the page of them all; done with it, the
+    /// editor again.
+    pub fn add_custom_button(&mut self, s: &mut Settings) {
+        if self.page() != Page::CustomButtons {
+            self.push(Page::CustomButtons);
+        }
+        self.back_to_editor = self.custom_add(s);
+    }
+    /// Whether a custom button's canvas shows: a finger on the page drags, it never scrolls.
+    pub fn painting(&self) -> bool {
+        matches!(self.page(), Page::CustomDraw(_))
+    }
+    /// A picture for the canvas showing now.
+    pub fn import_button_image(&mut self, width: u32, height: u32, rgba: &[u8]) {
+        if self.painting() {
+            self.painter.import(width, height, rgba);
+        }
     }
     /// Typed text (the language search box).
     pub fn type_text(&mut self, atlas: &HudAtlas, text: &str) {
@@ -4253,6 +6461,11 @@ impl OptionsUi {
             self.settings_search.insert_text(text);
             self.scroll = 0.0;
             self.relayout();
+        } else if self.page() == Page::Skin && self.profile_name.is_none() && self.skin.name.focused
+        {
+            self.skin.name.insert_text(text);
+        } else if matches!(self.page(), Page::CustomButton(_)) && self.custom_send.focused {
+            self.custom_send.insert_text(text);
         }
     }
     /// Ctrl+A/C/V/X in the language or pack search box; false when neither
@@ -4302,6 +6515,14 @@ impl OptionsUi {
             self.relayout();
             return true;
         }
+        if self.page() == Page::Skin && self.profile_name.is_none() && self.skin.name.focused {
+            self.skin.name.shortcut(shortcut, clipboard);
+            return true;
+        }
+        if matches!(self.page(), Page::CustomButton(_)) && self.custom_send.focused {
+            self.custom_send.shortcut(shortcut, clipboard);
+            return true;
+        }
         false
     }
     fn bind_key(&mut self, s: &mut Settings, value: String) -> Vec<Event> {
@@ -4311,6 +6532,10 @@ impl OptionsUi {
         let Some(name) = self.selected_key.take() else {
             return Vec::new();
         };
+        if name.starts_with("key.keypad.") {
+            s.keypad.set(name, value);
+            return vec![Event::Changed];
+        }
         if name == pages::PAGE_KEY {
             return self.bind_page_key(value);
         }
@@ -4335,7 +6560,7 @@ impl OptionsUi {
             return vec![Event::Changed];
         }
         if !s.extras.set_key(name, value.clone()) {
-            s.bind_key(name, &value);
+            s.keys.set(name, &value);
         }
         vec![Event::Changed]
     }
@@ -4380,6 +6605,9 @@ impl OptionsUi {
         text: Option<&str>,
         shift: bool,
     ) -> Vec<Event> {
+        if self.wardrobe_saving() {
+            return Vec::new();
+        }
         let events = self.key_modifiers_unrevised(s, atlas, key, text, shift);
         if !events.is_empty() {
             self.relayout();
@@ -4407,7 +6635,6 @@ impl OptionsUi {
         if self.resource_error.is_some() {
             if matches!(key, K::Escape | K::Enter | K::NumpadEnter) {
                 self.resource_error = None;
-                self.resource_error_title = None;
             }
             return Vec::new();
         }
@@ -4545,6 +6772,39 @@ impl OptionsUi {
             }
             self.scroll = 0.0;
             self.relayout();
+        } else if self.page() == Page::Skin && self.profile_name.is_none() && self.skin.name.focused
+        {
+            // Enter (the on-screen keyboard's Done) keeps the name.
+            if matches!(key, K::Enter | K::NumpadEnter) {
+                self.commit_name();
+                return Vec::new();
+            }
+            let field = &mut self.skin.name;
+            if !field.key(key, false, false)
+                && let Some(t) = text
+            {
+                let typed: String = t.chars().filter(|c| !c.is_control()).collect();
+                if !typed.is_empty() {
+                    field.insert_text(&typed);
+                }
+            }
+            field.reset_blink();
+        } else if matches!(self.page(), Page::CustomButton(_)) && self.custom_send.focused {
+            // Enter (the on-screen keyboard's Done) leaves the box; Done on the page keeps it.
+            let field = &mut self.custom_send;
+            if matches!(key, K::Enter | K::NumpadEnter) {
+                field.focused = false;
+                return Vec::new();
+            }
+            if !field.key(key, false, false)
+                && let Some(t) = text
+            {
+                let typed: String = t.chars().filter(|c| !c.is_control()).collect();
+                if !typed.is_empty() {
+                    field.insert_text(&typed);
+                }
+            }
+            field.reset_blink();
         }
 
         // Gather focusables on the current page
@@ -4568,7 +6828,6 @@ impl OptionsUi {
             match &wd.kind {
                 WKind::Button { active: true, .. }
                 | WKind::Slider { .. }
-                | WKind::Header { .. }
                 | WKind::LanguageRow { .. } => {
                     focusables.push((focus_id(i, wd), [wd.x, wd.y, wd.w, wd.h], wd.list));
                 }
@@ -4716,17 +6975,6 @@ impl OptionsUi {
                     return events;
                 }
                 Some(FocusId::Act(act)) => {
-                    // A retained focus can name a button Reset All (or a
-                    // per-row Reset) made inactive since: it is no longer
-                    // among the focusable (active) widgets, so Enter must
-                    // not dispatch it, as the mouse path already refuses
-                    // inactive buttons.
-                    if !focusables
-                        .iter()
-                        .any(|(id, ..)| matches!(id, FocusId::Act(a) if a == act))
-                    {
-                        return Vec::new();
-                    }
                     let mut events = vec![Event::ButtonClick];
                     let act = act.clone();
                     match act {
@@ -4740,6 +6988,9 @@ impl OptionsUi {
                                 s.shader_options = None;
                                 events.push(Event::OpenShaderOptions);
                             }
+                            if p == Page::Mods || p == Page::NativeGame {
+                                events.push(Event::ListMods);
+                            }
                             if p == Page::Music {
                                 events.push(Event::ListMusicTracks);
                             }
@@ -4752,7 +7003,11 @@ impl OptionsUi {
                             self.focus = None;
                             self.focus_from_keyboard = false;
                             self.can_change_value = false;
-                            events.extend(self.back(s));
+                            events.extend(self.done(s));
+                        }
+                        Act::RetryWardrobeSync => self.start_wardrobe_sync(),
+                        Act::OpenWardrobeFolder => {
+                            self.skin.actions.push(SkinAction::OpenWardrobeFolder)
                         }
                         Act::Cycle(opt) => {
                             events.extend(self.cycle_option(s, opt, shift, self.framebuffer));
@@ -4778,15 +7033,39 @@ impl OptionsUi {
                             events.push(Event::Changed);
                         }
                         Act::Key(name) => self.selected_key = Some(name),
+                        Act::KeyboardProfile => {
+                            s.keypad.enabled ^= true;
+                            self.selected_key = None;
+                            self.scroll = 0.;
+                            events.push(Event::Changed);
+                        }
                         Act::ResetKey(name) => {
-                            s.bind_key(name, KeyBinds::default_of(name));
+                            if name.starts_with("key.keypad.") {
+                                s.keypad.bindings.remove(name);
+                            } else {
+                                s.keys.set(name, KeyBinds::default_of(name));
+                            }
                             events.push(Event::Changed);
                         }
                         Act::ResetKeys => {
-                            s.reset_bindings();
-                            s.mods.keys.clear();
+                            if s.keypad.enabled {
+                                s.keypad.bindings.clear();
+                            } else {
+                                s.keys.reset_all();
+                                s.mods.keys.clear();
+                            }
                             events.push(Event::Changed);
                         }
+                        Act::ToggleMod(i) => {
+                            s.mods.toggle(i);
+                            events.push(Event::Changed);
+                            events.push(Event::ModToggled(i));
+                        }
+                        Act::ModSettings(i) => {
+                            self.push(Page::NativeMod(i));
+                            events.push(Event::NativeSettings(i));
+                        }
+                        Act::OpenModFolder => events.push(Event::OpenModFolder),
                         Act::ModKey(i, k) => {
                             self.selected_key = Some(MOD_KEY);
                             self.selected_mod_key = Some((i, k));
@@ -4798,6 +7077,7 @@ impl OptionsUi {
                                 events.push(Event::Changed);
                             }
                         }
+                        Act::PageRow(p, r) => events.extend(self.page_act(p, r, shift)),
                         Act::NativeSetting(i, j) => {
                             let setting = s
                                 .mods
@@ -4810,6 +7090,8 @@ impl OptionsUi {
                                 events.push(Event::NativeSetting(i, j));
                             }
                         }
+                        Act::NativeGame(act) => events.push(Event::NativeGame(act)),
+                        Act::OpenCatalog(shelf) => events.push(Event::OpenCatalog(shelf)),
                         Act::ModProject(i) => {
                             if let Some(listing) = self.mod_browser.listings.get(i) {
                                 self.mod_project = listing.id.clone();
@@ -4834,7 +7116,46 @@ impl OptionsUi {
                         Act::Credits => events.push(Event::Credits),
                         Act::CopyAgentDetails => events.push(Event::CopyAgentDetails),
                         Act::ToggleRecording => events.push(Event::ToggleRecording),
+                        Act::DiagnosticsExport => events.push(Event::DiagnosticsExport),
+                        Act::DiagnosticsOpen => events.push(Event::DiagnosticsOpen),
+                        Act::DiagnosticsRecord => events.push(Event::DiagnosticsRecord),
+                        Act::DiagnosticsGpu => events.push(Event::DiagnosticsGpu),
+                        Act::PerfLab(i) => events.push(Event::PerfLab(i)),
+                        Act::Calibrate(i) => events.push(Event::Calibrate(i)),
+                        Act::PickGpuDriver(id) => pick_gpu_driver(&id),
+                        Act::DeleteGpuDriver(id) => crate::gpu_drivers::remove(&id),
+                        Act::ImportGpuDriver => events.push(Event::ImportGpuDriver),
+                        Act::RestartGame => events.push(Event::RestartGame),
                         Act::ExportRepro => events.push(Event::ExportRepro),
+                        Act::SelectSkin(file) => self.select_skin(file),
+                        Act::WardrobeTab(capes) => self.select_wardrobe_tab(capes),
+                        Act::AutoRotateWardrobe => self.toggle_wardrobe_auto_rotate(),
+                        Act::SelectCape(cape) => self.select_cape(cape),
+                        Act::ImportCape => self.skin.actions.push(SkinAction::PickCape),
+                        Act::FetchCapes => self.skin.actions.push(SkinAction::LoadAccountCapes),
+                        Act::ActivateCape(id) => self.stage_account_cape(id),
+                        // Starling's pages answer taps only.
+                        Act::CustomButtons
+                        | Act::CustomAdd
+                        | Act::CustomEdit(_)
+                        | Act::CustomDelete(_)
+                        | Act::CustomKey(..)
+                        | Act::CustomInput(..)
+                        | Act::CustomModKey(..)
+                        | Act::CustomIcon(..)
+                        | Act::CustomDraw(_)
+                        | Act::CustomToggle(_)
+                        | Act::CanvasClear
+                        | Act::CanvasPlate
+                        | Act::CanvasImport(_)
+                        | Act::TouchLayout
+                        | Act::BedrockInventory
+                        | Act::SkinModel
+                        | Act::PickSkin
+                        | Act::OpenSkinFolder
+                        | Act::ElyBySkins
+                        | Act::ElySkinSite => {}
+                        Act::UploadSkin => self.queue_skin_upload(),
                         Act::None => {}
                     }
                     return events;
@@ -5148,7 +7469,6 @@ mod tests {
             Opt::TextBackground,
             Opt::HideLightningFlashes,
             Opt::HideSplashTexts,
-            Opt::AllowModScreenReplacement,
             Opt::MonochromeLogo,
         ] {
             let key = opt.file_key().unwrap();
@@ -5330,13 +7650,7 @@ mod tests {
                     }
                     options
                 });
-        let mut expected = vanilla_control_options();
-        // Horizon's macOS-only Shift-scroll fix (MC-266429) follows vanilla's
-        // rows on macOS, off by default.
-        if horizon_extras() && cfg!(target_os = "macos") {
-            expected.push(Opt::MacosShiftHotbarScrollFix);
-        }
-        assert_eq!(options, expected);
+        assert_eq!(options, vanilla_control_options());
     }
 
     #[test]
@@ -5376,36 +7690,22 @@ mod tests {
             Opt::ImprovedTransparency,
             Opt::ChatDelay,
             Opt::SaveChatDrafts,
-            Opt::HideMatchedNames,
             Opt::MusicToast,
             Opt::CtrlClickEmulatesRightClick,
         ] {
             assert!(opt.available(), "{opt:?} is read and must be clickable");
         }
         for opt in [
+            Opt::HideMatchedNames,
             Opt::OnlySecureChat,
             Opt::RealmsNotifications,
             Opt::InGameNotification,
             Opt::SharePresence,
+            Opt::DirectionalAudio,
             Opt::ChunkBuilder,
         ] {
             assert!(!opt.available(), "{opt:?} still has no reader");
         }
-    }
-
-    #[test]
-    fn macos_shift_hotbar_scroll_fix_option_can_be_switched() {
-        // MC-266429: the hotbar wheel in play reads it, so it stays clickable.
-        assert!(Opt::MacosShiftHotbarScrollFix.available());
-        assert_eq!(
-            Opt::MacosShiftHotbarScrollFix.caption(),
-            "horizon.options.macos_shift_hotbar_scroll_fix"
-        );
-        let mut s = Settings::default();
-        assert!(!s.extras.macos_shift_hotbar_scroll_fix);
-        Opt::MacosShiftHotbarScrollFix.cycle(&mut s, false, [854, 480]);
-        assert!(s.extras.macos_shift_hotbar_scroll_fix);
-        assert!(crate::extras::Extras::parse(&s.extras.serialize()).macos_shift_hotbar_scroll_fix);
     }
 
     #[test]
@@ -5457,7 +7757,6 @@ mod tests {
             options: Vec::new(),
             values: Vec::new(),
             pages: Vec::new(),
-            traces: false,
         };
         let mut s = Settings {
             shader_packs: vec![entry("A.zip"), entry("B.zip")],
@@ -5584,8 +7883,7 @@ mod tests {
                     match w.kind {
                         WKind::Button { label: t, .. }
                         | WKind::Slider { label: t, .. }
-                        | WKind::Text { text: t, .. }
-                        | WKind::Header { text: t } => texts.push(t.plain()),
+                        | WKind::Text { text: t, .. } => texts.push(t.plain()),
                         _ => {}
                     }
                 }
@@ -5632,20 +7930,23 @@ mod tests {
         }
     }
 
-    /// At 480x240, the list starts at (38, 32) and each row is 28 px tall.
-    /// The panel buttons start at (190, 182), 84 px apart. The footer starts at y 213.
+    /// The Mods page is NeoForge's list screen: no switches, a footer of folder and
+    /// Back, and Config on the selected native mod. Positions are the layout at 480x240:
+    /// 150 px buttons 4 px apart, centred 27 px above the bottom; the sidebar at x 41 with its
+    /// list at y 32 and 28 px rows; the panel at x 188 with its buttons at y 182, 84 px apart.
     #[test]
     fn the_mods_page_opens_the_folder_and_a_native_mods_settings() {
         let atlas = atlas();
         let mut s = Settings::default();
         let mut ui = OptionsUi::default();
         let size = (480.0, 240.0);
+        // Starling: Options' Mods button opens its Mods page, whose Details is this screen.
         assert!(ui.layout(&s, size.0, size.1).0.iter().any(|w| {
             matches!(
                 w.kind,
                 WKind::Button {
                     active: true,
-                    act: Act::Push(Page::Mods),
+                    act: Act::Push(Page::NativeGame),
                     ..
                 }
             )
@@ -5662,8 +7963,6 @@ mod tests {
                     label: "Trails".into(),
                     tooltip: None,
                     value: crate::mod_list::NativeSettingValue::Toggle(true),
-                    category: None,
-                    show_when: None,
                 }],
                 ..Default::default()
             }),
@@ -5693,49 +7992,17 @@ mod tests {
     }
 
     #[test]
-    fn range_captions_round_decimal_ties_up_before_trimming_zeroes() {
-        use crate::mod_list::{NativeSetting, NativeSettingValue};
-        for (value, expected) in [
-            (1.005_f64.next_down(), "Speed: 1"),
-            (1.005, "Speed: 1.01"),
-            (1.005_f64.next_up(), "Speed: 1.01"),
-            (1.125, "Speed: 1.13"),
-            (100_000_000_000_000.0 + 0.125, "Speed: 100000000000000.12"),
-            (-1.125, "Speed: -1.13"),
-            (1.995, "Speed: 2"),
-            (1.2, "Speed: 1.2"),
-        ] {
-            let setting = NativeSetting {
-                key: "speed".into(),
-                label: "Speed".into(),
-                tooltip: None,
-                category: None,
-                show_when: None,
-                value: NativeSettingValue::Range {
-                    min: -2.0,
-                    max: 200_000_000_000_000.0,
-                    step: 0.001,
-                    value,
-                },
-            };
-            assert_eq!(mod_setting_label(&setting).plain(), expected, "{value}");
-        }
-    }
-
-    #[test]
     fn a_mod_page_draws_its_settings_and_a_change_reaches_the_game() {
         use crate::mod_list::{NativeSetting, NativeSettingValue as V};
         let atlas = atlas();
         let mut s = Settings::default();
         let mut ui = OptionsUi::default();
         let size = (480.0, 240.0);
-        let setting = |key: &str, category: Option<&str>, value: V| NativeSetting {
+        let setting = |key: &str, value: V| NativeSetting {
             key: key.into(),
             label: key.into(),
             tooltip: None,
-            category: category.map(str::to_owned),
             value,
-            show_when: None,
         };
         s.mods.installed.push(crate::mod_list::Installed {
             id: "native".into(),
@@ -5745,10 +8012,9 @@ mod tests {
             dev: false,
             native: Some(crate::mod_list::NativePage {
                 settings: vec![
-                    setting("trails", None, V::Toggle(true)),
+                    setting("trails", V::Toggle(true)),
                     setting(
                         "speed",
-                        Some("test.movement"),
                         V::Range {
                             min: 0.0,
                             max: 4.0,
@@ -5756,51 +8022,11 @@ mod tests {
                             value: 1.0,
                         },
                     ),
-                    setting("jump", Some("test.movement"), V::Toggle(false)),
-                    setting("sneak", Some("test.safety"), V::Toggle(false)),
-                    // Registered after another category began: still draws under the
-                    // movement heading, not a second one.
-                    setting("grip", Some("test.movement"), V::Toggle(false)),
                 ],
                 ..Default::default()
             }),
         });
         ui.show(Page::NativeMod(0));
-        // One heading per category, at its first setting; each setting's (i, j)
-        // is its index in the page, headings never taking one.
-        let rows = ui.native_rows(&s, 0);
-        let summary: Vec<String> = rows
-            .iter()
-            .map(|row| match row {
-                Row::Note(_) => "note".to_string(),
-                Row::Heading(key) => format!("heading:{key}"),
-                Row::Buttons(widget, _) => match &widget.kind {
-                    WKind::Button {
-                        act: Act::NativeSetting(_, j),
-                        ..
-                    } => format!("button:{j}"),
-                    WKind::Slider {
-                        opt: Opt::ModSetting(_, j),
-                        ..
-                    } => format!("slider:{j}"),
-                    _ => "other".to_string(),
-                },
-                _ => "other".to_string(),
-            })
-            .collect();
-        assert_eq!(
-            summary.iter().map(String::as_str).collect::<Vec<_>>(),
-            [
-                "note",
-                "button:0",
-                "heading:test.movement",
-                "slider:1",
-                "button:2",
-                "button:4",
-                "heading:test.safety",
-                "button:3",
-            ]
-        );
         let (widgets, ..) = ui.layout(&s, size.0, size.1);
         let toggle = widgets
             .iter()
@@ -5862,635 +8088,25 @@ mod tests {
         );
     }
 
-    #[test]
-    fn an_uncategorized_mod_page_has_no_headings() {
-        use crate::mod_list::{NativeSetting, NativeSettingValue as V};
-        let mut s = Settings::default();
-        let ui = OptionsUi::default();
-        let setting = |key: &str, value: V| NativeSetting {
-            key: key.into(),
-            label: key.into(),
-            tooltip: None,
-            category: None,
-            value,
-            show_when: None,
-        };
-        s.mods.installed.push(crate::mod_list::Installed {
-            id: "native".into(),
-            title: "Native 1.0".into(),
-            description: String::new(),
-            problem: None,
-            dev: false,
-            native: Some(crate::mod_list::NativePage {
-                settings: vec![
-                    setting("trails", V::Toggle(true)),
-                    setting(
-                        "speed",
-                        V::Range {
-                            min: 0.0,
-                            max: 4.0,
-                            step: 1.0,
-                            value: 1.0,
-                        },
-                    ),
-                ],
-                ..Default::default()
-            }),
-        });
-        let rows = ui.native_rows(&s, 0);
-        assert_eq!(
-            rows.iter()
-                .filter(|row| matches!(row, Row::Heading(_)))
-                .count(),
-            0,
-            "uncategorized settings draw no headings"
-        );
-    }
-
-    #[test]
-    fn keybind_only_native_mod_page_supports_capture_reset_conflicts_and_live_refresh() {
-        use winit::keyboard::KeyCode as K;
-
-        let atlas = atlas();
-        let size = (480.0, 240.0);
-        let mut s = Settings::default();
-        s.mods.installed.push(crate::mod_list::Installed {
-            id: "zoom".into(),
-            title: "Zoom 1.0".into(),
-            description: String::new(),
-            problem: None,
-            dev: false,
-            native: Some(crate::mod_list::NativePage {
-                mappings: vec![crate::mod_list::KeyMapping {
-                    id: "hold".into(),
-                    label: "key.zoom.hold".into(),
-                    category: "key.categories.misc".into(),
-                    key: "key.keyboard.c".into(),
-                    ..Default::default()
-                }],
-                settings: Vec::new(),
-            }),
-        });
-        let mut ui = OptionsUi::default();
-        ui.show(Page::NativeMod(0));
-
-        // Title + keybind row, no settings headings.
-        let rows = ui.native_rows(&s, 0);
-        assert_eq!(rows.len(), 2, "title note + one keybind row");
-        assert!(matches!(&rows[0], Row::Note(t) if t == "Zoom 1.0"));
-        assert!(matches!(
-            &rows[1],
-            Row::Key {
-                change: Widget {
-                    kind: WKind::Button {
-                        act: Act::ModKey(0, 0),
-                        active: true,
-                        ..
-                    },
-                    ..
-                },
-                reset: Widget {
-                    kind: WKind::Button {
-                        act: Act::ResetModKey(0, 0),
-                        active: false,
-                        ..
-                    },
-                    ..
-                },
-                ..
-            }
-        ));
-
-        let find_button = |ui: &mut OptionsUi, s: &Settings, target: Act| {
-            let (widgets, ..) = ui.layout(s, size.0, size.1);
-            widgets
-                .into_iter()
-                .find(|w| matches!(&w.kind, WKind::Button { act, .. } if *act == target))
-                .expect("expected button on native mod page")
-        };
-
-        // Clicking the ModKey button starts capture and highlights the button.
-        let change = find_button(&mut ui, &s, Act::ModKey(0, 0));
-        let events = ui.click(
-            &mut s,
-            &atlas,
-            change.x + 1.0,
-            change.y + 1.0,
-            size,
-            [480, 240],
-            false,
-            false,
-        );
-        assert!(events.contains(&Event::ButtonClick));
-        assert_eq!(ui.selected_key, Some(MOD_KEY));
-        assert_eq!(ui.selected_mod_key, Some((0, 0)));
-        let capturing = find_button(&mut ui, &s, Act::ModKey(0, 0));
-        let WKind::Button { label, .. } = &capturing.kind else {
-            unreachable!();
-        };
-        assert!(
-            label.plain().starts_with("> ") && label.plain().ends_with(" <"),
-            "capture prompt shown: {:?}",
-            label.plain()
-        );
-
-        // Binding to W (collides with vanilla key.forward) updates the binding,
-        // activates Reset, brackets the label, and exposes the conflict tooltip.
-        let events = ui.key(&mut s, &atlas, K::KeyW, None);
-        assert!(events.contains(&Event::Changed));
-        assert_eq!(ui.selected_key, None);
-        assert_eq!(
-            s.mods.binding("zoom", "hold", ("key.keyboard.c", 0)),
-            ("key.keyboard.w".into(), 0)
-        );
-        let conflicted = find_button(&mut ui, &s, Act::ModKey(0, 0));
-        let WKind::Button { label, .. } = &conflicted.kind else {
-            unreachable!();
-        };
-        assert!(
-            label.plain().starts_with("[ ") && label.plain().ends_with(" ]"),
-            "conflict highlight shown: {:?}",
-            label.plain()
-        );
-        assert!(
-            tooltip_text(&ui, &s, &conflicted).is_some(),
-            "conflicting ModKey exposes duplicate keybind tooltip"
-        );
-        let reset = find_button(&mut ui, &s, Act::ResetModKey(0, 0));
-        assert!(matches!(reset.kind, WKind::Button { active: true, .. }));
-
-        // Clicking Reset restores the default and disables Reset.
-        let events = ui.click(
-            &mut s,
-            &atlas,
-            reset.x + 1.0,
-            reset.y + 1.0,
-            size,
-            [480, 240],
-            false,
-            false,
-        );
-        assert!(events.contains(&Event::Changed));
-        assert_eq!(
-            s.mods.binding("zoom", "hold", ("key.keyboard.c", 0)),
-            ("key.keyboard.c".into(), 0)
-        );
-        let reset_after = find_button(&mut ui, &s, Act::ResetModKey(0, 0));
-        assert!(matches!(
-            reset_after.kind,
-            WKind::Button { active: false, .. }
-        ));
-
-        // External rebind (as from Controls) reflects immediately on the next draw/layout.
-        s.mods.set_binding("zoom", "hold", "key.keyboard.k", 0);
-        let refreshed = find_button(&mut ui, &s, Act::ModKey(0, 0));
-        let WKind::Button { label, .. } = &refreshed.kind else {
-            unreachable!();
-        };
-        assert_eq!(label.plain(), binding_text("key.keyboard.k", 0).plain());
-        let reset_refreshed = find_button(&mut ui, &s, Act::ResetModKey(0, 0));
-        assert!(matches!(
-            reset_refreshed.kind,
-            WKind::Button { active: true, .. }
-        ));
-    }
-
-    #[test]
-    fn native_mod_with_keys_and_settings_draws_keys_before_grouped_settings() {
-        use crate::mod_list::{KeyMapping, NativeSetting, NativeSettingValue as V};
-
-        let mut s = Settings::default();
-        s.mods.installed.push(crate::mod_list::Installed {
-            id: "combo".into(),
-            title: "Combo 1.0".into(),
-            description: String::new(),
-            problem: None,
-            dev: false,
-            native: Some(crate::mod_list::NativePage {
-                mappings: vec![KeyMapping {
-                    id: "toggle".into(),
-                    label: "key.combo.toggle".into(),
-                    category: "key.categories.misc".into(),
-                    key: "key.keyboard.v".into(),
-                    ..Default::default()
-                }],
-                settings: vec![
-                    NativeSetting {
-                        key: "smooth".into(),
-                        label: "smooth".into(),
-                        tooltip: None,
-                        category: Some("test.camera".into()),
-                        value: V::Toggle(true),
-                        show_when: None,
-                    },
-                    NativeSetting {
-                        key: "fov".into(),
-                        label: "fov".into(),
-                        tooltip: None,
-                        category: Some("test.camera".into()),
-                        value: V::Toggle(false),
-                        show_when: None,
-                    },
-                ],
-            }),
-        });
-        let ui = OptionsUi::default();
-        let rows = ui.native_rows(&s, 0);
-        let summary: Vec<&str> = rows
-            .iter()
-            .map(|row| match row {
-                Row::Note(_) => "note",
-                Row::Key { .. } => "key",
-                Row::Heading(_) => "heading",
-                Row::Buttons(..) => "setting",
-                _ => "other",
-            })
-            .collect();
-        assert_eq!(summary, ["note", "key", "heading", "setting", "setting"]);
-    }
-
-    #[test]
-    fn a_mod_page_shows_only_matching_conditional_settings() {
-        use crate::mod_list::{NativeSetting, NativeSettingValue as V, NativeSettingVisibility};
-        use mod_api::SettingValue;
-        let atlas = atlas();
-        let mut s = Settings::default();
-        let mut ui = OptionsUi::default();
-        let size = (480.0, 240.0);
-        let setting =
-            |key: &str,
-             category: Option<&str>,
-             value: V,
-             show_when: Option<(&str, SettingValue)>| NativeSetting {
-                key: key.into(),
-                label: key.into(),
-                tooltip: None,
-                category: category.map(str::to_owned),
-                value,
-                show_when: show_when.map(|(k, v)| NativeSettingVisibility {
-                    key: k.into(),
-                    value: v,
-                }),
-            };
-        s.mods.installed.push(crate::mod_list::Installed {
-            id: "native".into(),
-            title: "Native 1.0".into(),
-            description: String::new(),
-            problem: None,
-            dev: false,
-            native: Some(crate::mod_list::NativePage {
-                settings: vec![
-                    setting(
-                        "mode",
-                        None,
-                        V::Choice {
-                            options: vec!["a".into(), "b".into()],
-                            index: 0,
-                        },
-                        None,
-                    ),
-                    // Non-default saved value (3.0) hidden while `mode` is 0; must stay 3.0
-                    // across hide and reopen.
-                    setting(
-                        "strength",
-                        Some("test.advanced"),
-                        V::Range {
-                            min: 0.0,
-                            max: 4.0,
-                            step: 1.0,
-                            value: 3.0,
-                        },
-                        Some(("mode", SettingValue::Choice(1))),
-                    ),
-                    setting(
-                        "boost",
-                        Some("test.advanced"),
-                        V::Toggle(true),
-                        Some(("strength", SettingValue::Range(3.0))),
-                    ),
-                ],
-                ..Default::default()
-            }),
-        });
-        ui.show(Page::NativeMod(0));
-        let row_summary = |ui: &OptionsUi, s: &Settings| -> Vec<String> {
-            ui.native_rows(s, 0)
-                .iter()
-                .map(|row| match row {
-                    Row::Note(_) => "note".to_string(),
-                    Row::Heading(key) => format!("heading:{key}"),
-                    Row::Buttons(widget, _) => match &widget.kind {
-                        WKind::Button {
-                            act: Act::NativeSetting(_, j),
-                            ..
-                        } => format!("button:{j}"),
-                        WKind::Slider {
-                            opt: Opt::ModSetting(_, j),
-                            ..
-                        } => format!("slider:{j}"),
-                        _ => "other".to_string(),
-                    },
-                    _ => "other".to_string(),
-                })
-                .collect()
-        };
-        // Initially `mode` is 0, so `strength`, `boost`, and their heading are all omitted.
-        assert_eq!(row_summary(&ui, &s), ["note", "button:0"]);
-
-        // Clicking `mode` switches it to 1, revealing the heading, `strength` (still 3.0),
-        // and `boost` (since `strength` == 3.0).
-        let (widgets, ..) = ui.layout(&s, size.0, size.1);
-        let mode_btn = widgets
-            .iter()
-            .find(|w| {
-                matches!(
-                    w.kind,
-                    WKind::Button {
-                        act: Act::NativeSetting(0, 0),
-                        ..
-                    }
-                )
-            })
-            .expect("mode button");
-        let (mx, my) = (mode_btn.x + 1.0, mode_btn.y + 1.0);
-        let events = ui.click(&mut s, &atlas, mx, my, size, [480, 240], false, false);
-        assert!(events.contains(&Event::NativeSetting(0, 0)), "{events:?}");
-        assert_eq!(
-            row_summary(&ui, &s),
-            [
-                "note",
-                "button:0",
-                "heading:test.advanced",
-                "slider:1",
-                "button:2"
-            ]
-        );
-
-        // Clicking `mode` again hides them, while preserving `strength`'s saved 3.0 value.
-        ui.click(&mut s, &atlas, mx, my, size, [480, 240], false, false);
-        assert_eq!(row_summary(&ui, &s), ["note", "button:0"]);
-        assert_eq!(
-            s.mods.installed[0].native.as_ref().unwrap().settings[1].value,
-            V::Range {
-                min: 0.0,
-                max: 4.0,
-                step: 1.0,
-                value: 3.0,
-            }
-        );
-
-        // Reopening the page still keeps the hidden setting hidden and its value untouched.
-        ui.show(Page::NativeMod(0));
-        assert_eq!(row_summary(&ui, &s), ["note", "button:0"]);
-        assert_eq!(
-            s.mods.installed[0].native.as_ref().unwrap().settings[1].value,
-            V::Range {
-                min: 0.0,
-                max: 4.0,
-                step: 1.0,
-                value: 3.0,
-            }
-        );
-    }
-
-    #[test]
-    fn hiding_a_mod_setting_drops_its_keyboard_focus_and_slider_drag() {
-        use crate::mod_list::{NativeSetting, NativeSettingValue as V, NativeSettingVisibility};
-        use mod_api::SettingValue;
-        let mut s = Settings::default();
-        let mut ui = OptionsUi::default();
-        s.mods.installed.push(crate::mod_list::Installed {
-            id: "native".into(),
-            title: "Native 1.0".into(),
-            description: String::new(),
-            problem: None,
-            dev: false,
-            native: Some(crate::mod_list::NativePage {
-                settings: vec![
-                    NativeSetting {
-                        key: "enabled".into(),
-                        label: "enabled".into(),
-                        tooltip: None,
-                        value: V::Toggle(true),
-                        category: None,
-                        show_when: None,
-                    },
-                    NativeSetting {
-                        key: "extra".into(),
-                        label: "extra".into(),
-                        tooltip: None,
-                        value: V::Toggle(false),
-                        category: None,
-                        show_when: Some(NativeSettingVisibility {
-                            key: "enabled".into(),
-                            value: SettingValue::Toggle(true),
-                        }),
-                    },
-                    NativeSetting {
-                        key: "scale".into(),
-                        label: "scale".into(),
-                        tooltip: None,
-                        value: V::Range {
-                            min: 0.0,
-                            max: 2.0,
-                            step: 0.5,
-                            value: 1.0,
-                        },
-                        category: None,
-                        show_when: Some(NativeSettingVisibility {
-                            key: "enabled".into(),
-                            value: SettingValue::Toggle(true),
-                        }),
-                    },
-                ],
-                ..Default::default()
-            }),
-        });
-        ui.show(Page::NativeMod(0));
-        ui.focus = Some(FocusId::Act(Act::NativeSetting(0, 1)));
-        ui.focus_from_keyboard = true;
-        ui.dragging = Some(Opt::ModSetting(0, 2));
-        ui.slider_value = Some((Opt::ModSetting(0, 2), 0.5, Instant::now()));
-        // While visible, layout keeps focus and drag.
-        let _ = ui.layout(&s, 480.0, 240.0);
-        assert_eq!(ui.focus, Some(FocusId::Act(Act::NativeSetting(0, 1))));
-        assert_eq!(ui.dragging, Some(Opt::ModSetting(0, 2)));
-
-        // Hiding the dependent settings drops their stale focus and drag on relayout.
-        s.mods.installed[0].native.as_mut().unwrap().settings[0].value = V::Toggle(false);
-        let _ = ui.layout(&s, 480.0, 240.0);
-        assert_eq!(ui.focus, None);
-        assert!(!ui.focus_from_keyboard);
-        assert_eq!(ui.dragging, None);
-        assert!(ui.slider_value.is_none());
-
-        // Slider focus is dropped too when the slider becomes hidden.
-        s.mods.installed[0].native.as_mut().unwrap().settings[0].value = V::Toggle(true);
-        ui.focus = Some(FocusId::Slider(Opt::ModSetting(0, 2)));
-        ui.focus_from_keyboard = true;
-        ui.can_change_value = true;
-        let _ = ui.layout(&s, 480.0, 240.0);
-        assert_eq!(ui.focus, Some(FocusId::Slider(Opt::ModSetting(0, 2))));
-        s.mods.installed[0].native.as_mut().unwrap().settings[0].value = V::Toggle(false);
-        let _ = ui.layout(&s, 480.0, 240.0);
-        assert_eq!(ui.focus, None);
-        assert!(!ui.can_change_value);
-    }
-
-    #[test]
-    fn rebuilding_video_layout_keeps_separately_drawn_search_focus() {
-        let s = Settings::default();
-        let mut ui = OptionsUi::default();
-        ui.show(Page::Video);
-        ui.focus = Some(FocusId::Search);
-        ui.focus_from_keyboard = true;
-        let _ = ui.layout(&s, 480.0, 240.0);
-        assert_eq!(ui.focus, Some(FocusId::Search));
-        assert!(ui.focus_from_keyboard);
-    }
-
-    #[test]
-    fn toggle_choice_and_colour_buttons_carry_their_settings_tooltips() {
-        use crate::mod_list::{NativeSetting, NativeSettingValue as V};
-        // Real bundled tooltip keys stand in for the ones a mod registers.
-        const TOGGLE: &str = "horizon.pages.mods.tooltip";
-        const CHOICE: &str = "horizon.pages.music.tooltip";
-        const COLOUR: &str = "horizon.pages.graphics.tooltip";
-        const RANGE: &str = "horizon.pages.settings.tooltip";
-        const MISSING: &str = "test.mod.absent.tooltip";
-        let setting = |key: &str, tooltip: Option<&str>, value: V| NativeSetting {
-            key: key.into(),
-            label: key.into(),
-            tooltip: tooltip.map(str::to_owned),
-            category: None,
-            value,
-            show_when: None,
-        };
-        let mut s = Settings::default();
-        s.mods.installed.push(crate::mod_list::Installed {
-            id: "native".into(),
-            title: "Native 1.0".into(),
-            description: String::new(),
-            problem: None,
-            dev: false,
-            native: Some(crate::mod_list::NativePage {
-                settings: vec![
-                    setting("trails", Some(TOGGLE), V::Toggle(true)),
-                    setting(
-                        "mode",
-                        Some(CHOICE),
-                        V::Choice {
-                            options: vec!["options.on".into(), "options.off".into()],
-                            index: 0,
-                        },
-                    ),
-                    setting("tint", Some(COLOUR), V::Color(0xF9801D)),
-                    setting("plain", None, V::Toggle(false)),
-                    setting("lost", Some(MISSING), V::Toggle(false)),
-                    setting(
-                        "speed",
-                        Some(RANGE),
-                        V::Range {
-                            min: 0.0,
-                            max: 4.0,
-                            step: 1.0,
-                            value: 1.0,
-                        },
-                    ),
-                ],
-                ..Default::default()
-            }),
-        });
-        let ui = OptionsUi::default();
-        let rows = ui.native_rows(&s, 0);
-        // Uncategorized settings draw in registration order, one row each.
-        let widgets: Vec<&Widget> = rows
-            .iter()
-            .filter_map(|row| match row {
-                Row::Buttons(widget, _) => Some(widget),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(widgets.len(), 6, "one row per setting");
-        let _ = lang::scoped(lang::Language::load(&[], "en_us"), || {
-            for key in [TOGGLE, CHOICE, COLOUR, RANGE] {
-                assert!(
-                    lang::has(key),
-                    "{key} is a bundled tooltip, not the key itself"
-                );
-            }
-            assert!(!lang::has(MISSING), "{MISSING} stays untranslated");
-            let hint = |widget: &Widget| {
-                let mut narration = crate::widgets::Narratable::button("", [0.0; 4], true);
-                narrate_widget(&ui, &mut narration, &s, widget, false, 0, [480, 240]);
-                narration.hint
-            };
-            for (j, key) in [(0, TOGGLE), (1, CHOICE), (2, COLOUR)] {
-                let expected = lang::get(key);
-                assert_eq!(
-                    tooltip_text(&ui, &s, widgets[j]).map(|tip| tip.plain()),
-                    Some(expected.clone()),
-                    "setting {j} shows its tooltip"
-                );
-                assert_eq!(
-                    hint(widgets[j]).as_deref(),
-                    Some(expected.as_str()),
-                    "setting {j} narrates its tooltip"
-                );
-            }
-            // No tooltip registered, or none in this language: nothing shows or narrates.
-            for j in [3, 4] {
-                assert_eq!(
-                    tooltip_text(&ui, &s, widgets[j]).map(|tip| tip.plain()),
-                    None,
-                    "setting {j} has no tooltip to show"
-                );
-                assert_eq!(hint(widgets[j]), None, "setting {j} narrates no hint");
-            }
-            // The slider beside them keeps its tooltip.
-            let expected = lang::get(RANGE);
-            assert_eq!(
-                tooltip_text(&ui, &s, widgets[5]).map(|tip| tip.plain()),
-                Some(expected)
-            );
-        });
-    }
-
     /// Typing goes to the Mods search box once a click focuses it; the one match is selected,
-    /// so Homepage opens that installed mod's declared link without product-global state.
+    /// so Homepage opens Minecraft's link.
     #[test]
     fn the_mods_search_takes_the_typing_after_a_click() {
         let atlas = atlas();
         let mut s = Settings::default();
-        s.mods.installed.push(crate::mod_list::Installed {
-            id: "search_fixture".into(),
-            title: "Search fixture".into(),
-            description: String::new(),
-            problem: None,
-            dev: false,
-            native: None,
-        });
-        s.mods.info.insert(
-            "search_fixture".into(),
-            crate::mod_list::ModInfo {
-                name: "Search fixture".into(),
-                homepage: Some("https://example.org/search".into()),
-                ..Default::default()
-            },
-        );
         let mut ui = OptionsUi::default();
         let size = (480.0, 240.0);
         ui.show(Page::Mods);
         assert!(!ui.typing());
         ui.click(&mut s, &atlas, 60.0, 16.0, size, [480, 240], false, false);
         assert!(ui.typing());
-        ui.type_text(&atlas, "fixture");
+        ui.type_text(&atlas, "mine");
         let events = ui.click(&mut s, &atlas, 229.0, 192.0, size, [480, 240], false, false);
         assert_eq!(
             events,
             vec![
                 Event::ButtonClick,
-                Event::OpenLink("https://example.org/search".into())
+                Event::OpenLink("https://minecraft.net".into())
             ]
         );
         assert!(!ui.typing());
@@ -6524,15 +8140,7 @@ mod tests {
                 let reset = matches!(act, Act::ResetModKey(..));
                 let widget = button(0.0, 0.0, 75.0, Text::literal("Z"), act);
                 let mut narration = crate::widgets::Narratable::button("", [0.0; 4], true);
-                narrate_widget(
-                    &ui,
-                    &mut narration,
-                    &settings,
-                    &widget,
-                    false,
-                    0,
-                    [480, 240],
-                );
+                narrate_widget(&mut narration, &settings, &widget, false, 0, [480, 240]);
                 let name = tr("controls.reset");
                 let expected = if reset {
                     Text::translate("narrator.controls.reset", &[name])
@@ -6556,7 +8164,7 @@ mod tests {
                 );
                 assert_eq!(
                     narration.hint,
-                    tooltip_text(&ui, &settings, &widget).map(|tip| tip.plain())
+                    tooltip_text(&settings, &widget).map(|tip| tip.plain())
                 );
             }
         }
@@ -6787,6 +8395,329 @@ mod tests {
     }
 
     #[test]
+    fn the_native_game_page_says_which_game_runs_above_the_mods_and_its_buttons_act() {
+        use crate::mod_list::{NativeGame, NativeGameAct};
+        let atlas = atlas();
+        let mut s = Settings::default();
+        let mut ui = OptionsUi::default();
+        let size = (480.0, 400.0);
+        let now = "Now: Starling 0.8.0 from the APK, without native mods.";
+        let old = "The build with Wrench was made for an earlier install of Starling, so it no \
+                   longer loads. Compile again.";
+        s.mods.native_game = Some(NativeGame {
+            lines: vec![(now.into(), false), (old.into(), true)],
+            buttons: vec![
+                ("Compile".into(), NativeGameAct::Compile),
+                ("Use GitHub (slower)".into(), NativeGameAct::CompileOnGithub),
+                (
+                    "Play without native mods".into(),
+                    NativeGameAct::PlayWithout,
+                ),
+            ],
+        });
+        s.mods.installed.push(crate::mod_list::Installed {
+            id: "wrench".into(),
+            title: "Wrench 0.1.0".into(),
+            description: String::new(),
+            problem: Some(crate::mod_list::NOT_BUILT.into()),
+            dev: false,
+            native: Some(crate::mod_list::NativePage::default()),
+        });
+        ui.show(Page::NativeGame);
+        let (widgets, ..) = ui.layout(&s, size.0, size.1);
+        // Each line in pieces that fit a button's width, red for the build that no longer loads.
+        let lines = |color: u32| -> Vec<String> {
+            widgets
+                .iter()
+                .filter_map(|w| match &w.kind {
+                    WKind::Text { text, color: c, .. } if *c == color => Some(text.plain()),
+                    _ => None,
+                })
+                .filter(|line| !line.is_empty())
+                .collect()
+        };
+        let grey = lines(0xFFA0A0A0);
+        let red = lines(rgba(255, 85, 85, 255));
+        assert!(grey.len() > 1 && red.len() > 1, "{grey:?} {red:?}");
+        for line in wrap_words(old, NOTE_CHARS) {
+            assert!(
+                line.chars().count() <= NOTE_CHARS && red.contains(&line),
+                "{line}"
+            );
+        }
+        assert!(grey.join(" ").contains(now), "{grey:?}");
+        let old_words = old.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(red.join(" ").contains(&old_words), "{red:?}");
+        let shown = |act: NativeGameAct| {
+            widgets
+                .iter()
+                .find(
+                    |w| matches!(w.kind, WKind::Button { act: Act::NativeGame(a), .. } if a == act),
+                )
+                .unwrap_or_else(|| panic!("{act:?}'s button"))
+        };
+        // Two to a row; the one left over takes the row.
+        assert_eq!(shown(NativeGameAct::Compile).w, 150.0);
+        assert_eq!(shown(NativeGameAct::CompileOnGithub).w, 150.0);
+        let without = shown(NativeGameAct::PlayWithout);
+        assert_eq!(without.w, 310.0);
+        let (x, y) = (without.x + 1.0, without.y + 1.0);
+        let events = ui.click(&mut s, &atlas, x, y, size, [480, 400], false, false);
+        assert_eq!(
+            events.last(),
+            Some(&Event::NativeGame(NativeGameAct::PlayWithout))
+        );
+        // Above the mods. The mod is chosen and not in this game: its row is a ticked box, without
+        // "(Not built)" after it, and beside it a warning that presses nothing (Compile is the
+        // page's, at the top).
+        // The row's toggle (where, how wide, its label) and the button beside it, if any.
+        let row = |widgets: &[Widget]| {
+            let toggle = widgets
+                .iter()
+                .find_map(|w| match &w.kind {
+                    WKind::Button {
+                        label,
+                        act: Act::ToggleMod(0),
+                        ..
+                    } => Some(([w.x, w.y, w.w], label.plain())),
+                    _ => None,
+                })
+                .expect("the mod's row");
+            let side = widgets.iter().find_map(|w| match &w.kind {
+                WKind::Button {
+                    act: Act::ModSettings(0),
+                    ..
+                } => Some([w.x, w.y, w.w]),
+                _ => None,
+            });
+            (toggle, side)
+        };
+        let ((toggle, label), warning) = row(&widgets);
+        assert!(toggle[1] > without.y);
+        assert!(label.starts_with('\u{2611}'), "{label}");
+        assert!(
+            !label.contains(&tr("horizon.mods.not_built").plain()),
+            "{label}"
+        );
+        let warning = warning.expect("the warning beside the row");
+        assert_eq!(
+            (toggle[2], warning[2], warning[1]),
+            (150.0, 150.0, toggle[1])
+        );
+        let (x, y) = (warning[0] + 1.0, warning[1] + 1.0);
+        let events = ui.click(&mut s, &atlas, x, y, size, [480, 400], false, false);
+        assert!(!events.contains(&Event::NativeSettings(0)), "{events:?}");
+        // Not chosen, it has nothing to compile: the row is the box alone.
+        let (x, y) = (toggle[0] + 1.0, toggle[1] + 1.0);
+        ui.click(&mut s, &atlas, x, y, size, [480, 400], false, false);
+        assert!(!s.mods.is_on(0));
+        let (widgets, ..) = ui.layout(&s, size.0, size.1);
+        let ((toggle, label), warning) = row(&widgets);
+        assert!(label.starts_with('\u{2610}'), "{label}");
+        assert!(warning.is_none());
+        assert_eq!(toggle[2], 310.0);
+    }
+
+    #[test]
+    fn starlings_mods_page_switches_every_mod_and_keeps_dev_and_invalid_ones_inactive() {
+        let atlas = atlas();
+        let mut s = Settings::default();
+        let mut ui = OptionsUi::default();
+        let size = (480.0, 240.0);
+        // The title's and the pause menu's Mods open it (a phone has no launcher).
+        ui.open_at(false, Page::Mods);
+        assert_eq!(ui.page(), Page::NativeGame);
+        let empty = ui.layout(&s, size.0, size.1).0;
+        assert!(empty.iter().any(|w| {
+            matches!(&w.kind, WKind::Text { text, .. } if text.plain() == "horizon.mods.empty")
+        }));
+        let open_folder = empty
+            .iter()
+            .find(|w| {
+                matches!(
+                    &w.kind,
+                    WKind::Button {
+                        act: Act::OpenModFolder,
+                        ..
+                    }
+                )
+            })
+            .expect("the Mods page has an Open Mod Folder button");
+        let (x, y) = (open_folder.x + 1.0, open_folder.y + 1.0);
+        assert_eq!(
+            ui.click(&mut s, &atlas, x, y, size, [480, 240], false, false),
+            vec![Event::ButtonClick, Event::OpenModFolder]
+        );
+        for (id, dev) in [("normal", false), ("dev", true), ("", false)] {
+            s.mods.installed.push(crate::mod_list::Installed {
+                id: id.into(),
+                title: id.into(),
+                description: "May show HUD panels.".into(),
+                problem: id.is_empty().then(|| "Invalid package".into()),
+                dev,
+                native: None,
+            });
+        }
+        let (widgets, ..) = ui.layout(&s, size.0, size.1);
+        // Details opens upstream's Mods screen.
+        assert!(widgets.iter().any(|w| matches!(
+            w.kind,
+            WKind::Button {
+                act: Act::Push(Page::Mods),
+                ..
+            }
+        )));
+        let rows: Vec<(f32, f32)> = widgets
+            .iter()
+            .filter(|w| {
+                matches!(
+                    w.kind,
+                    WKind::Button {
+                        act: Act::ToggleMod(_),
+                        ..
+                    }
+                )
+            })
+            .map(|w| (w.x + 1.0, w.y + 1.0))
+            .collect();
+        assert_eq!(rows.len(), 3);
+        for (i, &(x, y)) in rows.iter().enumerate() {
+            let events = ui.click(&mut s, &atlas, x, y, size, [480, 240], false, false);
+            if i == 0 {
+                assert!(events.contains(&Event::Changed));
+                assert!(events.contains(&Event::ModToggled(0)));
+            } else {
+                assert!(events.is_empty(), "{events:?}");
+            }
+        }
+        // A mod that is not native starts off: the click turned it on. A dev mod is always on,
+        // the invalid one never.
+        assert!(s.mods.is_on(0));
+        assert!(s.mods.is_on(1));
+        assert!(!s.mods.is_on(2));
+    }
+
+    #[test]
+    fn a_native_mod_with_settings_has_them_beside_its_switch() {
+        let atlas = atlas();
+        let mut s = Settings::default();
+        let mut ui = OptionsUi::default();
+        let size = (480.0, 240.0);
+        s.mods.installed.push(crate::mod_list::Installed {
+            id: "native".into(),
+            title: "Native 1.0".into(),
+            description: String::new(),
+            problem: None,
+            dev: false,
+            native: Some(crate::mod_list::NativePage {
+                settings: vec![crate::mod_list::NativeSetting {
+                    key: "trails".into(),
+                    label: "Trails".into(),
+                    tooltip: None,
+                    value: crate::mod_list::NativeSettingValue::Toggle(true),
+                }],
+                ..Default::default()
+            }),
+        });
+        s.mods.installed.push(crate::mod_list::Installed {
+            id: "no_settings".into(),
+            title: "Plain 1.0".into(),
+            description: String::new(),
+            problem: None,
+            dev: false,
+            native: Some(crate::mod_list::NativePage::default()),
+        });
+        ui.show(Page::NativeGame);
+        let (widgets, ..) = ui.layout(&s, size.0, size.1);
+        let toggle_w = |i: usize| {
+            widgets
+                .iter()
+                .find(|w| matches!(w.kind, WKind::Button { act: Act::ToggleMod(j), .. } if j == i))
+                .map(|w| w.w)
+                .unwrap()
+        };
+        // Without settings, the switch takes the row.
+        assert_eq!(toggle_w(1), 310.0);
+        assert_eq!(toggle_w(0), 150.0);
+        let (x, y) = widgets
+            .iter()
+            .find(|w| {
+                matches!(
+                    w.kind,
+                    WKind::Button {
+                        active: true,
+                        act: Act::ModSettings(0),
+                        ..
+                    }
+                )
+            })
+            .map(|w| (w.x + 1.0, w.y + 1.0))
+            .expect("Settings beside the switch");
+        let events = ui.click(&mut s, &atlas, x, y, size, [480, 240], false, false);
+        // Its labels were made with the list, maybe in another language.
+        assert_eq!(events.last(), Some(&Event::NativeSettings(0)));
+        assert_eq!(ui.page(), Page::NativeMod(0));
+        ui.back(&mut s);
+        assert_eq!(ui.page(), Page::NativeGame);
+    }
+
+    #[test]
+    fn a_tapped_row_keeps_no_tooltip_once_the_finger_lifts() {
+        let atlas = atlas();
+        let mut s = Settings::default();
+        let size = (480.0, 400.0);
+        s.mods.installed.push(crate::mod_list::Installed {
+            id: "zoom".into(),
+            title: "Zoom 2.0.0".into(),
+            description: "Zooms in.".into(),
+            problem: None,
+            dev: false,
+            native: Some(crate::mod_list::NativePage::default()),
+        });
+        let mut tapped = OptionsUi::default();
+        tapped.show(Page::NativeGame);
+        let mut never = OptionsUi::default();
+        never.show(Page::NativeGame);
+        let (widgets, ..) = tapped.layout(&s, size.0, size.1);
+        let toggle = widgets
+            .iter()
+            .find(|w| {
+                matches!(
+                    w.kind,
+                    WKind::Button {
+                        act: Act::ToggleMod(0),
+                        ..
+                    }
+                )
+            })
+            .expect("the mod's row");
+        let (x, y) = (toggle.x + 1.0, toggle.y + 1.0);
+        tapped.click(&mut s, &atlas, x, y, size, [480, 400], false, false);
+        // The finger went away (the game draws with no pointer then).
+        let away = (-10_000.0, -10_000.0);
+        let drawn = |ui: &mut OptionsUi| {
+            let mut batch = HudBatch::new(
+                [480, 400],
+                crate::hud::GuiScale {
+                    requested: 0,
+                    unicode: false,
+                },
+            );
+            ui.draw_test_frame(&s, NONE, &mut batch, &atlas, away, &mut |_, _| {});
+            batch.vertices
+        };
+        let plain = drawn(&mut never);
+        // A click's focus draws no tooltip away from the pointer (upstream follows vanilla
+        // there), and a lifted finger lets go of its highlight too.
+        tapped.drop_pointer_focus();
+        let after = drawn(&mut tapped);
+        assert_eq!(
+            bytemuck::cast_slice::<_, u8>(&after),
+            bytemuck::cast_slice::<_, u8>(&plain)
+        );
+    }
+
+    #[test]
     fn a_native_mods_key_shows_and_keeps_the_key_pressed() {
         // #3539: Zoom's key set to R showed another key.
         let atlas = atlas();
@@ -7007,53 +8938,6 @@ mod tests {
     }
 
     #[test]
-    fn pointer_cursor_on_the_list_scrollbar_points_then_resizes_while_dragged() {
-        use crate::widgets::{Cursor, take_cursor};
-        let atlas = atlas();
-        let s = Settings::default();
-        let mut ui = OptionsUi::default();
-        // A long list at a size where it scrolls (the same page and window the
-        // wheel test above uses); the bar code is shared by every list page.
-        ui.show(Page::KeyBinds);
-        let frame = |ui: &mut OptionsUi, cursor: (f32, f32)| {
-            let _ = take_cursor();
-            ui.draw_test_frame(
-                &s,
-                NONE,
-                &mut HudBatch::new(
-                    [1708, 960],
-                    crate::hud::GuiScale {
-                        requested: 0,
-                        unicode: false,
-                    },
-                ),
-                &atlas,
-                cursor,
-                &mut |_, _| {},
-            );
-            take_cursor()
-        };
-        // The first frame lays the page out at the batch's GUI size, which is
-        // what `ui.size` then holds; the bar's x comes from that size, not the
-        // window's pixels.
-        let _ = frame(&mut ui, (-10.0, -10.0));
-        let (w, h) = ui.size;
-        let (_, top, bottom, content) = ui.layout(&s, w, h);
-        assert!(
-            ui::scrollbar_thumb(top, bottom, content, ui.scroll).is_some(),
-            "the key binds list has more rows than the window"
-        );
-        // Just inside the bar's left edge, near its top.
-        let over = (ui.scrollbar_x(w) + 1.0, top + 1.0);
-        assert_eq!(frame(&mut ui, over), Cursor::PointingHand);
-        // Pressing the bar holds it: the resize cursor, wherever the pointer is.
-        ui.scrollbar_drag_y = Some(over.1);
-        assert_eq!(frame(&mut ui, over), Cursor::ResizeNs);
-        ui.scrollbar_drag_y = None;
-        assert_eq!(frame(&mut ui, over), Cursor::PointingHand);
-    }
-
-    #[test]
     fn pointer_cursor_leaves_a_disabled_option_without_focusing_it() {
         use crate::widgets::{Cursor, take_cursor};
         let atlas = atlas();
@@ -7211,8 +9095,6 @@ mod tests {
                     label: "Trails".into(),
                     tooltip: None,
                     value: crate::mod_list::NativeSettingValue::Toggle(true),
-                    category: None,
-                    show_when: None,
                 }],
             }),
         });
@@ -7310,32 +9192,8 @@ mod tests {
         assert!(!grey(&s));
     }
 
-    /// `Options.percentValueLabel` widens the stored double: 0.7 and 0.9 are
-    /// whole percents in `f64` but truncate to 69/89 through an `f32`.
     #[test]
-    fn percent_labels_widen_the_stored_double() {
-        let mut s = Settings::default();
-        for (key, stored, shown) in [
-            ("panoramaScrollSpeed", 0.7, ": 70%"),
-            ("glintSpeed", 0.9, ": 90%"),
-            ("damageTiltStrength", 0.29, ": 28%"),
-        ] {
-            s.file.set(key, crate::options_file::V::Double(stored));
-            let opt = match key {
-                "panoramaScrollSpeed" => Opt::PanoramaSpeed,
-                "glintSpeed" => Opt::GlintSpeed,
-                _ => Opt::DamageTilt,
-            };
-            assert!(
-                opt.label(&s).plain().ends_with(shown),
-                "{key}={stored}: {}",
-                opt.label(&s).plain()
-            );
-        }
-    }
-
-    #[test]
-    #[ignore = "daily"]
+    #[ignore = "requires prepared language data in HORIZON_TEST_RESOURCES"]
     fn the_new_video_options_read_as_vanilla_words_them() {
         use crate::graphics::GraphicsApi;
         let root = std::path::PathBuf::from(
@@ -7409,50 +9267,6 @@ mod tests {
                 format!("options.prioritizeChunkUpdates.{name}.tooltip")
             );
         }
-        for (value, name) in ["never", "pauseMenu", "pauseMenuAndToast"]
-            .iter()
-            .enumerate()
-        {
-            s.file
-                .set("musicToast", crate::options_file::V::Int(value as i32));
-            assert_eq!(
-                Opt::MusicToast.tooltip_key(&s),
-                format!("options.musicToast.{name}.tooltip")
-            );
-        }
-        for (value, name) in ["none", "limited", "all"].iter().enumerate() {
-            s.file
-                .set("sharePresence", crate::options_file::V::Int(value as i32));
-            assert_eq!(
-                Opt::SharePresence.tooltip_key(&s),
-                format!("options.sharePresence.{name}.tooltip")
-            );
-        }
-        assert_eq!(
-            Opt::DirectionalAudio.tooltip_key(&s),
-            "options.directionalAudio.off.tooltip"
-        );
-        s.file
-            .set("directionalAudio", crate::options_file::V::Bool(true));
-        assert_eq!(
-            Opt::DirectionalAudio.tooltip_key(&s),
-            "options.directionalAudio.on.tooltip"
-        );
-        for enabled in [false, true] {
-            s.improved_transparency = enabled;
-            assert_eq!(
-                Opt::ImprovedTransparency.tooltip_key(&s),
-                "options.improvedTransparency.oit.tooltip",
-                "{enabled}"
-            );
-            s.file
-                .set("realmsNotifications", crate::options_file::V::Bool(enabled));
-            assert_eq!(
-                Opt::RealmsNotifications.tooltip_key(&s),
-                "options.realmsNotifications.tooltip",
-                "{enabled}"
-            );
-        }
         assert_eq!(
             Opt::MenuBlur.tooltip_key(&s),
             "options.accessibility.menu_background_blurriness.tooltip"
@@ -7460,7 +9274,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "requires prepared language data in HORIZON_TEST_RESOURCES"]
     fn classic_hover_draws_the_selected_options_wrapped_tooltip() {
         let root = std::path::PathBuf::from(
             std::env::var_os("HORIZON_TEST_RESOURCES").expect("HORIZON_TEST_RESOURCES"),
@@ -7678,15 +9492,25 @@ mod tests {
             ui.click(s, &atlas, at.0, at.1, size, [960, 960], false, false)
         };
         assert_eq!(
-            press(&mut ui, &mut s, crate::extras::Item::AutoReconnect),
+            press(&mut ui, &mut s, crate::extras::Item::Sort),
             vec![Event::ButtonClick, Event::Changed]
         );
-        assert!(s.extras.auto_reconnect);
+        assert!(s.extras.sort);
         assert_eq!(
-            press(&mut ui, &mut s, crate::extras::Item::ChatAnimation),
+            press(&mut ui, &mut s, crate::extras::Item::Pregen),
             vec![Event::ButtonClick, Event::Changed]
         );
-        assert!(s.extras.chat_animation);
+        assert!(s.extras.pregen);
+        assert_eq!(
+            press(&mut ui, &mut s, crate::extras::Item::SortKey),
+            vec![Event::ButtonClick]
+        );
+        assert_eq!(ui.selected_key, Some(crate::extras::SORT_KEY));
+        assert_eq!(
+            ui.key(&mut s, &atlas, winit::keyboard::KeyCode::KeyC, None),
+            vec![Event::Changed]
+        );
+        assert_eq!(s.extras.sort_key, "key.keyboard.c");
         assert_eq!(
             crate::extras::Extras::parse(&s.extras.serialize()),
             s.extras
@@ -7727,7 +9551,7 @@ mod tests {
         );
         press(&mut ui, &mut s);
         assert_eq!(
-            ui.key(&mut s, &atlas, winit::keyboard::KeyCode::Escape, None),
+            ui.key(&mut s, &atlas, K::Escape, None),
             vec![Event::Changed]
         );
         assert_eq!(s.controller.binding("key.jump"), None);
@@ -8374,8 +10198,7 @@ mod tests {
 
     #[test]
     fn extras_and_vanilla_bindings_accept_mouse_buttons() {
-        use crate::extras::Extras;
-        use crate::pvp::HUD_EDITOR_KEY;
+        use crate::extras::{Extras, SORT_KEY};
         use winit::event::MouseButton;
         for button in [
             MouseButton::Left,
@@ -8384,7 +10207,7 @@ mod tests {
             MouseButton::Back,
             MouseButton::Forward,
         ] {
-            for name in [HUD_EDITOR_KEY, "key.jump"] {
+            for name in [SORT_KEY, "key.jump"] {
                 let mut ui = OptionsUi::default();
                 let mut s = Settings::default();
                 ui.selected_key = Some(name);
@@ -8392,7 +10215,7 @@ mod tests {
                 assert_eq!(ui.selected_key, None);
                 let value = keybinds::mouse_name(button);
                 match name {
-                    HUD_EDITOR_KEY => assert_eq!(s.extras.pvp.editor_key, value),
+                    SORT_KEY => assert_eq!(s.extras.sort_key, value),
                     _ => assert_eq!(s.keys.get(name), value),
                 }
                 assert_eq!(Extras::parse(&s.extras.serialize()), s.extras);
@@ -8411,7 +10234,7 @@ mod tests {
         let mut ui = OptionsUi::default();
         ui.show(Page::Extras);
         for (right, expected) in [(false, "key.mouse.left"), (true, "key.mouse.right")] {
-            ui.selected_key = Some(crate::pvp::HUD_EDITOR_KEY);
+            ui.selected_key = Some(crate::extras::SORT_KEY);
             assert_eq!(
                 ui.click(
                     &mut s,
@@ -8425,7 +10248,7 @@ mod tests {
                 ),
                 vec![Event::Changed]
             );
-            assert_eq!(s.extras.pvp.editor_key, expected);
+            assert_eq!(s.extras.sort_key, expected);
             assert_eq!(ui.selected_key, None);
             assert_eq!(ui.page(), Page::Extras);
         }
@@ -8455,340 +10278,6 @@ mod tests {
         assert_eq!(s.keys.get("key.jump"), "key.mouse.left");
         assert_eq!(ui.scrollbar_drag_y, None);
         assert!(ui.release().is_empty());
-    }
-
-    /// The `Act::Key` rows of the Key Binds page, all of them on one tall screen.
-    fn key_bind_rows(ui: &mut OptionsUi, s: &Settings) -> Vec<&'static str> {
-        let (widgets, _, _, _) = ui.layout(s, 480.0, 8000.0);
-        widgets
-            .iter()
-            .filter_map(|w| match &w.kind {
-                WKind::Button {
-                    act: Act::Key(name),
-                    ..
-                } => Some(*name),
-                _ => None,
-            })
-            .collect()
-    }
-
-    #[test]
-    fn key_binds_list_the_emote_key_and_escape_unbinds_it() {
-        // `key.emote` is Horizon's own (`HORIZON_MAPPINGS`, kept in horizon-extras.txt). #18361
-        let atlas = atlas();
-        let dir = std::env::temp_dir().join(format!(
-            "horizon-key-binds-emote-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let options = dir.join("options.txt");
-        let mut s = Settings::default();
-        let mut ui = OptionsUi::default();
-        ui.show(Page::KeyBinds);
-        assert!(key_bind_rows(&mut ui, &s).contains(&"key.emote"));
-        // Another key put on B warns on the emote row.
-        s.keys.set("key.jump", "key.keyboard.b");
-        let warned = |s: &Settings| {
-            !key_conflicts(
-                s,
-                "",
-                "key.emote",
-                s.keys.get("key.emote"),
-                0,
-                crate::mod_list::KeyConflictContext::Universal,
-                s.keys.is_default("key.emote"),
-            )
-            .is_empty()
-        };
-        assert!(warned(&s));
-        s.keys.reset_all();
-        assert!(!warned(&s));
-        // Click the row, then Escape: "Not Bound".
-        let (widgets, _, _, _) = ui.layout(&s, 480.0, 8000.0);
-        let row = widgets
-            .iter()
-            .find(|w| {
-                matches!(
-                    w.kind,
-                    WKind::Button {
-                        act: Act::Key("key.emote"),
-                        ..
-                    }
-                )
-            })
-            .unwrap();
-        let (x, y) = (row.x + row.w / 2.0, row.y + row.h / 2.0);
-        assert_eq!(
-            ui.click(
-                &mut s,
-                &atlas,
-                x,
-                y,
-                (480.0, 8000.0),
-                [480, 8000],
-                false,
-                false
-            ),
-            vec![Event::ButtonClick]
-        );
-        assert_eq!(ui.selected_key, Some("key.emote"));
-        assert_eq!(
-            ui.key(&mut s, &atlas, winit::keyboard::KeyCode::Escape, None),
-            vec![Event::Changed]
-        );
-        assert_eq!(s.keys.get("key.emote"), "key.keyboard.unknown");
-        // Saved to horizon-extras.txt, options.txt stays vanilla's, and a restart keeps it.
-        s.save(&options);
-        let extras = std::fs::read_to_string(dir.join(crate::extras::FILE)).unwrap();
-        assert!(
-            extras.lines().any(|l| l == "emoteKey:key.keyboard.unknown"),
-            "{extras}"
-        );
-        assert!(!std::fs::read_to_string(&options).unwrap().contains("emote"));
-        assert_eq!(
-            Settings::load(&options).keys.get("key.emote"),
-            "key.keyboard.unknown"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn every_mapping_the_game_binds_has_a_key_binds_row() {
-        let s = Settings::default();
-        let mut ui = OptionsUi::default();
-        ui.show(Page::KeyBinds);
-        let rows = key_bind_rows(&mut ui, &s);
-        let (widgets, _, _, _) = ui.layout(&s, 480.0, 8000.0);
-        for &(name, _, _) in keybinds::all_mappings() {
-            assert_eq!(rows.iter().filter(|r| **r == name).count(), 1, "{name}");
-            assert!(
-                widgets.iter().any(|w| matches!(
-                    w.kind,
-                    WKind::Button {
-                        act: Act::ResetKey(n),
-                        ..
-                    } if n == name
-                )),
-                "{name} has no Reset"
-            );
-            // Searching for its name finds it, and only rows that match.
-            let query = lang::get(name);
-            ui.settings_search.value = query.clone();
-            let found = key_bind_rows(&mut ui, &s);
-            assert!(found.contains(&name), "{name}");
-            assert!(found.len() < rows.len(), "{name}");
-            assert!(
-                found
-                    .iter()
-                    .all(|r| lang::get(r).to_lowercase().contains(&query.to_lowercase())),
-                "{name}: {found:?}"
-            );
-            ui.settings_search.value.clear();
-        }
-        assert_eq!(rows.len(), keybinds::all_mappings().count());
-    }
-
-    #[test]
-    fn reset_all_is_active_only_after_a_binding_moves() {
-        // `KeyBindsScreen.extractRenderState`: Reset All is active only while
-        // a mapping differs from its default.
-        let mut s = Settings::default();
-        let mut ui = OptionsUi::default();
-        ui.show(Page::KeyBinds);
-        let reset_all_active = |ui: &mut OptionsUi, s: &Settings| {
-            let (widgets, ..) = ui.layout(s, 480.0, 800.0);
-            widgets.iter().any(|w| {
-                matches!(
-                    &w.kind,
-                    WKind::Button {
-                        act: Act::ResetKeys,
-                        active: true,
-                        ..
-                    }
-                )
-            })
-        };
-        assert!(!reset_all_active(&mut ui, &s), "at the defaults, inactive");
-        s.keys.set("key.jump", "key.keyboard.z");
-        assert!(
-            reset_all_active(&mut ui, &s),
-            "a moved binding activates it"
-        );
-        s.reset_bindings();
-        assert!(
-            !reset_all_active(&mut ui, &s),
-            "back at the defaults, inactive"
-        );
-        // Reset All also clears the native mods' bindings, so one of those
-        // differing from its registered default (key, or modifiers alone)
-        // activates it too.
-        s.mods.installed.push(crate::mod_list::Installed {
-            id: "sample".into(),
-            title: "Sample".into(),
-            description: String::new(),
-            problem: None,
-            dev: false,
-            native: Some(crate::mod_list::NativePage {
-                mappings: vec![crate::mod_list::KeyMapping {
-                    id: "zoom".into(),
-                    label: "controls.reset".into(),
-                    category: "controls.keybinds.title".into(),
-                    key: "key.keyboard.z".into(),
-                    ..Default::default()
-                }],
-                ..Default::default()
-            }),
-        });
-        assert!(
-            !reset_all_active(&mut ui, &s),
-            "a mod mapping at its registered default leaves it inactive"
-        );
-        s.mods.set_binding("sample", "zoom", "key.keyboard.z", 1);
-        assert!(
-            reset_all_active(&mut ui, &s),
-            "a mod mapping differing only in modifiers activates it"
-        );
-        s.mods.set_binding("sample", "zoom", "key.keyboard.x", 0);
-        assert!(
-            reset_all_active(&mut ui, &s),
-            "a moved mod mapping activates it"
-        );
-        s.mods.keys.clear();
-        assert!(
-            !reset_all_active(&mut ui, &s),
-            "mod bindings cleared: inactive again"
-        );
-    }
-
-    #[test]
-    fn enter_does_not_redispatch_a_reset_all_made_inactive() {
-        // The first Enter resets and disables Reset All but keeps its
-        // focus; a second Enter must not dispatch the inactive button.
-        use winit::keyboard::KeyCode;
-        let atlas = atlas();
-        let mut s = Settings::default();
-        s.keys.set("key.jump", "key.keyboard.z");
-        let mut ui = OptionsUi::default();
-        ui.show(Page::KeyBinds);
-        let _ = ui.layout(&s, 480.0, 800.0);
-        ui.focus = Some(FocusId::Act(Act::ResetKeys));
-        let events = ui.key(&mut s, &atlas, KeyCode::Enter, None);
-        assert!(
-            events.contains(&Event::ButtonClick) && events.contains(&Event::Changed),
-            "the first Enter resets: {events:?}"
-        );
-        assert!(s.keys.is_default("key.jump"), "the binding was reset");
-        let events = ui.key(&mut s, &atlas, KeyCode::Enter, None);
-        assert!(
-            events.is_empty(),
-            "the second Enter dispatches nothing: {events:?}"
-        );
-    }
-
-    #[test]
-    fn tab_reaches_a_section_header() {
-        // `OptionsList.addHeader`'s `FocusableTextWidget` is a child of the
-        // list entry: keyboard focus lands on it between the options.
-        use winit::keyboard::KeyCode;
-        let atlas = atlas();
-        let mut s = Settings::default();
-        let mut ui = OptionsUi::default();
-        ui.show(Page::Video);
-        let (widgets, ..) = ui.layout(&s, 480.0, 800.0);
-        assert!(
-            widgets
-                .iter()
-                .any(|w| matches!(w.kind, WKind::Header { .. })),
-            "the Video page has headers"
-        );
-        let mut saw_header = false;
-        for _ in 0..60 {
-            ui.key(&mut s, &atlas, KeyCode::Tab, None);
-            let (widgets, ..) = ui.layout(&s, 480.0, 800.0);
-            if let Some(FocusId::Index(i)) = ui.focus
-                && matches!(widgets.get(i).map(|w| &w.kind), Some(WKind::Header { .. }))
-            {
-                saw_header = true;
-                break;
-            }
-        }
-        assert!(saw_header, "Tab focus reaches a header widget");
-    }
-
-    #[test]
-    fn tab_reaches_a_keybinds_category_header() {
-        // `KeyBindsList.CategoryEntry` is the same `FocusableTextWidget` as
-        // `OptionsList.HeaderEntry`: in its 20-tall entry it is
-        // bottom-aligned in the content box (`getContentBottom()` is
-        // entryY+18), so the 17-tall widget sits at entry y+1 (its text,
-        // 4 down, at y+5).
-        use winit::keyboard::KeyCode;
-        let atlas = atlas();
-        let mut s = Settings::default();
-        let mut ui = OptionsUi::default();
-        ui.show(Page::KeyBinds);
-        let (widgets, top, ..) = ui.layout(&s, 480.0, 8000.0);
-        let header = widgets
-            .iter()
-            .find(|w| matches!(w.kind, WKind::Header { .. }))
-            .expect("the vanilla categories are header widgets");
-        assert_eq!(header.y, top + 2.0 + 1.0);
-        assert_eq!(header.h, 17.0);
-        let mut saw_header = false;
-        for _ in 0..60 {
-            ui.key(&mut s, &atlas, KeyCode::Tab, None);
-            let (widgets, ..) = ui.layout(&s, 480.0, 8000.0);
-            if let Some(FocusId::Index(i)) = ui.focus
-                && matches!(widgets.get(i).map(|w| &w.kind), Some(WKind::Header { .. }))
-            {
-                saw_header = true;
-                break;
-            }
-        }
-        assert!(saw_header, "Tab focus reaches a category header");
-    }
-
-    #[test]
-    fn online_headers_register_as_keyboard_focus_targets() {
-        // The shared keyboard handler tabs through the last drawn frame's
-        // registered targets (`key_focus::drawn_targets`), not through this
-        // screen's own keys: a header registered only for narration is
-        // skipped wherever the handler takes Tab first (the Online page
-        // has an enabled Done). Drawing it must register its padded text
-        // rect as a target, and its focused fill must follow the focus.
-        let atlas = atlas();
-        let s = Settings::default();
-        let mut ui = OptionsUi::default();
-        ui.show(Page::Online);
-        let mut batch = HudBatch::scratch([854, 480]);
-        let (widgets, ..) = ui.layout(&s, batch.width, batch.height);
-        let header = widgets
-            .iter()
-            .position(|w| matches!(w.kind, WKind::Header { .. }))
-            .expect("the Online page has headers");
-        let header_y = widgets[header].y;
-        ui.draw_test_frame(&s, NONE, &mut batch, &atlas, (-1.0, -1.0), &mut |_, _| {});
-        let unfocused = batch.vertices.len();
-        crate::widgets::end_frame(21709);
-        let targets = crate::widgets::last_targets();
-        assert!(
-            targets
-                .iter()
-                .any(|t| t.kind == crate::widgets::Kind::Button
-                    && t.rect[3] == 17.0
-                    && (t.rect[1] - header_y).abs() < 0.5),
-            "a header target at the header's row: {targets:?}"
-        );
-        ui.focus = Some(FocusId::Index(header));
-        let mut focused = HudBatch::scratch([854, 480]);
-        ui.draw_test_frame(&s, NONE, &mut focused, &atlas, (-1.0, -1.0), &mut |_, _| {});
-        assert!(
-            focused.vertices.len() > unfocused,
-            "focused header draws its fill ({} vs {unfocused})",
-            focused.vertices.len()
-        );
     }
 
     #[test]
@@ -8949,9 +10438,8 @@ mod tests {
                     }
                     Item::Vanilla(o) => format!("{o:?}"),
                     Item::Horizon(h) => format!("graphics:{h:?}"),
+                    Item::Display(option) => option.key().to_owned(),
                     Item::Extra(e) => format!("extra:{e:?}"),
-                    // Benchmark actions and measurements are not settings.
-                    Item::Benchmark(_) => continue,
                 };
                 graphics_rows.insert(id.clone());
                 put(id, "Graphics");
@@ -8996,7 +10484,6 @@ mod tests {
         // Vanilla's own: the same option on two of its screens.
         let vanilla_repeats: BTreeMap<&str, &[&str]> = [
             ("MenuBlur", &["Accessibility", "Graphics"][..]),
-            ("FovEffects", &["Accessibility", "Graphics"][..]),
             ("ShowSubtitles", &["Accessibility", "Sound"][..]),
             ("Narrator", &["Accessibility", "Chat"][..]),
             ("ChatOpacity", &["Accessibility", "Chat"][..]),
@@ -9071,12 +10558,12 @@ mod tests {
                 })
                 .collect()
         };
-        // Vanilla's Options buttons, Horizon's two in the Telemetry and Credits slots, then
-        // Credits & Attribution (WinScreen's credits).
+        // Vanilla's Options buttons, Horizon's two in the Telemetry and Credits slots (Mods is
+        // Starling's Mods page), then Credits & Attribution (WinScreen's credits).
         let main = pushes(&mut ui);
         assert_eq!(
             &main[main.len() - 3..],
-            [Page::Horizon, Page::Mods, Page::Credits]
+            [Page::Horizon, Page::NativeGame, Page::Credits]
         );
         // Video Settings... is the graphics screen, as Sodium's.
         assert!(main.contains(&Page::Graphics) && !main.contains(&Page::Video));
@@ -9092,42 +10579,17 @@ mod tests {
                 Page::ModBrowser,
             ]
         );
-        // No AI greys AI Agent... out and moves neither it nor the switch (#18635).
-        let agent_and_switch = |ui: &mut OptionsUi, s: &Settings| {
-            let (widgets, _, _, _) = ui.layout(s, 427.0, 240.0);
-            widgets
-                .into_iter()
-                .filter_map(|w| match w.kind {
-                    WKind::Button {
-                        act: act @ (Act::Push(Page::Agent) | Act::Extra(crate::extras::Item::NoAi)),
-                        active,
-                        ..
-                    } => Some((act, active, [w.x, w.y, w.w, w.h])),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        };
+        // No AI hides the AI Agent page.
         let mut no_ai = Settings::default();
         no_ai.extras.no_ai = true;
-        let off = agent_and_switch(&mut ui, &s);
-        let on = agent_and_switch(&mut ui, &no_ai);
-        let states = |buttons: &[(Act, bool, [f32; 4])]| -> Vec<(Act, bool)> {
-            buttons
-                .iter()
-                .map(|(act, active, _)| (act.clone(), *active))
-                .collect()
-        };
-        let agent = Act::Push(Page::Agent);
-        let switch = Act::Extra(crate::extras::Item::NoAi);
-        assert_eq!(
-            states(&off),
-            [(agent.clone(), true), (switch.clone(), true)]
-        );
-        assert_eq!(states(&on), [(agent, false), (switch, true)]);
-        let places = |buttons: &[(Act, bool, [f32; 4])]| -> Vec<[f32; 4]> {
-            buttons.iter().map(|b| b.2).collect()
-        };
-        assert_eq!(places(&on), places(&off));
+        let (widgets, _, _, _) = ui.layout(&no_ai, 427.0, 240.0);
+        assert!(!widgets.iter().any(|w| matches!(
+            &w.kind,
+            WKind::Button {
+                act: Act::Push(Page::Agent),
+                ..
+            }
+        )));
         // The AI Agent page: the switch, Copy and the status the game sets.
         ui.push(Page::Agent);
         ui.agent_status = vec!["Waiting for an agent.".into()];
@@ -9146,62 +10608,483 @@ mod tests {
     }
 
     #[test]
-    fn directional_audio_cycles_and_persists() {
-        let mut s = Settings::parse("");
-        assert!(!s.directional_audio());
-        Opt::DirectionalAudio.cycle(&mut s, false, [854, 480]);
-        let mut reloaded = Settings::parse(&s.serialize());
-        assert!(reloaded.directional_audio());
-        Opt::DirectionalAudio.cycle(&mut reloaded, true, [854, 480]);
-        assert!(!Settings::parse(&reloaded.serialize()).directional_audio());
+    fn custom_buttons_take_a_line_or_a_key_and_empty_ones_go() {
+        use crate::settings::CustomAction;
+        let atlas = atlas();
+        let mut s = Settings::default();
+        let mut ui = OptionsUi {
+            stack: vec![Page::Main, Page::CustomButtons],
+            ..Default::default()
+        };
+        let size = (427.0, 480.0);
+        let press = |ui: &mut OptionsUi, s: &mut Settings, wanted: Act| {
+            let (widgets, ..) = ui.layout(s, size.0, size.1);
+            let at = widgets
+                .iter()
+                .find_map(|w| match &w.kind {
+                    WKind::Button { act, .. } if *act == wanted => Some((w.x + 2.0, w.y + 2.0)),
+                    _ => None,
+                })
+                .expect("the button shows");
+            ui.click(s, &atlas, at.0, at.1, size, [1281, 960], false, false)
+        };
+        // Added and left empty, it goes.
+        press(&mut ui, &mut s, Act::CustomAdd);
+        assert_eq!(ui.page(), Page::CustomButton(0));
+        ui.layout(&s, size.0, size.1);
+        assert!(ui.back(&mut s).contains(&Event::CustomButtons));
+        assert!(s.custom_buttons.is_empty());
+        // What the box holds, it sends.
+        press(&mut ui, &mut s, Act::CustomAdd);
+        ui.layout(&s, size.0, size.1);
+        let field = (ui.custom_send.x + 10.0, ui.custom_send.y + 4.0);
+        ui.click(
+            &mut s,
+            &atlas,
+            field.0,
+            field.1,
+            size,
+            [1281, 960],
+            false,
+            false,
+        );
+        assert!(ui.text_focused() && ui.text_field_at(field.0, field.1));
+        ui.type_text(&atlas, "/home");
+        ui.back(&mut s);
+        assert_eq!(
+            s.custom_buttons[0].action,
+            CustomAction::Send("/home".into())
+        );
+        assert_eq!(s.custom_buttons[0].label(), "/home");
+        // A key takes its place, and stays without a line.
+        let id = s.custom_buttons[0].id;
+        press(&mut ui, &mut s, Act::CustomEdit(id));
+        assert_eq!(ui.custom_send.value, "/home");
+        ui.push(Page::CustomPick(id, CustomPick::Control));
+        press(&mut ui, &mut s, Act::CustomKey(id, "key.sprint"));
+        assert_eq!(ui.page(), Page::CustomButton(id));
+        assert_eq!(
+            s.custom_buttons[0].action,
+            CustomAction::Key("key.sprint".into())
+        );
+        // Any key of the keyboard, F1 first among them.
+        ui.push(Page::CustomPick(id, CustomPick::Keyboard));
+        press(&mut ui, &mut s, Act::CustomInput(id, "key.keyboard.f1"));
+        assert_eq!(
+            s.custom_buttons[0].action,
+            CustomAction::Input("key.keyboard.f1".into())
+        );
+        assert_eq!(
+            s.custom_buttons[0].label(),
+            keybinds::display_name("key.keyboard.f1").plain()
+        );
+        // An icon, and back to none.
+        ui.push(Page::CustomPick(id, CustomPick::Icon));
+        press(&mut ui, &mut s, Act::CustomIcon(id, Some("star")));
+        assert_eq!(s.custom_buttons[0].icon.as_deref(), Some("star"));
+        ui.push(Page::CustomPick(id, CustomPick::Icon));
+        press(&mut ui, &mut s, Act::CustomIcon(id, None));
+        assert_eq!(s.custom_buttons[0].icon, None);
+        // Its own image: a stroke across the canvas, with the swatch picked first, is kept by
+        // Done; a canvas nobody touched changes nothing.
+        press(&mut ui, &mut s, Act::CustomDraw(id));
+        assert!(ui.painting());
+        assert!(
+            !ui.back(&mut s)
+                .iter()
+                .any(|e| matches!(e, Event::CustomImage(..)))
+        );
+        assert!(!s.custom_buttons[0].image);
+        press(&mut ui, &mut s, Act::CustomDraw(id));
+        ui.layout(&s, size.0, size.1);
+        let [left, top, cell] = ui.painter.at;
+        let (sx, sy) = ui.painter.swatch(4);
+        let tap = |ui: &mut OptionsUi, s: &mut Settings, x: f32, y: f32, drag: bool| {
+            ui.click(s, &atlas, x, y, size, [1281, 960], drag, false)
+        };
+        tap(&mut ui, &mut s, sx + 2.0, sy + 2.0, false);
+        assert_eq!(ui.painter.color, 4);
+        let at = |c: f32| c * cell + cell / 2.0;
+        tap(&mut ui, &mut s, left + at(1.0), top + at(1.0), false);
+        // Fast: the pixels between are painted too.
+        tap(&mut ui, &mut s, left + at(9.0), top + at(1.0), true);
+        let pixel = |ui: &OptionsUi, x: usize, y: usize| {
+            let at = (y * own_buttons::SIZE as usize + x) * 4;
+            [ui.painter.pixels[at], ui.painter.pixels[at + 3]]
+        };
+        assert_eq!(pixel(&ui, 5, 1), [PALETTE[4][0], 255]);
+        let kept = ui.back(&mut s);
+        assert!(
+            kept.iter()
+                .any(|e| matches!(e, Event::CustomImage(i, p) if *i == id && !p.is_empty()))
+        );
+        assert!(s.custom_buttons[0].image);
+        // An icon picked after it takes its place.
+        ui.push(Page::CustomPick(id, CustomPick::Icon));
+        press(&mut ui, &mut s, Act::CustomIcon(id, Some("star")));
+        assert!(!s.custom_buttons[0].image);
+        ui.back(&mut s);
+        assert_eq!(
+            s.custom_buttons[0].action,
+            CustomAction::Input("key.keyboard.f1".into())
+        );
+        // And it can be taken away.
+        assert!(press(&mut ui, &mut s, Act::CustomDelete(id)).contains(&Event::CustomButtons));
+        assert!(s.custom_buttons.is_empty());
     }
 
     #[test]
-    fn guest_directional_audio_label_tooltip_and_narration_follow_the_host() {
-        let language = lang::Language::of(
-            "en_us",
-            [
-                ("options.generic_value", "%s: %s"),
-                ("options.directionalAudio", "Headphones"),
-                ("options.on", "On"),
-                ("options.off", "Off"),
-                ("options.directionalAudio.on.tooltip", "Spatial"),
-                ("options.directionalAudio.off.tooltip", "Plain"),
-            ]
-            .map(|(key, value)| (key.into(), value.into())),
+    fn a_selected_profile_prevents_the_legacy_skin_page_from_changing_its_name() {
+        let atlas = atlas();
+        let mut settings = Settings::default();
+        let mut ui = OptionsUi {
+            skin_page: true,
+            profile_name: Some("TabletAlpha".into()),
+            ..Default::default()
+        };
+        ui.stack.push(Page::Skin);
+        ui.skin.saved = "OldAlias".into();
+        ui.skin.name.set_value("OldAlias");
+        ui.skin.name.focused = true;
+        assert!(!ui.text_focused());
+        assert!(!ui.text_field_at(ui.skin.name.x, ui.skin.name.y));
+        ui.type_text(&atlas, "X");
+        ui.key(
+            &mut settings,
+            &atlas,
+            winit::keyboard::KeyCode::KeyA,
+            Some("X"),
         );
-        lang::scoped(language, || {
-            let mut ui = OptionsUi {
-                split_guest: true,
-                ..Default::default()
-            };
-            ui.show(Page::Sound);
-            for (host, label, tip) in [
-                (true, "Headphones: On", "Spatial"),
-                (false, "Headphones: Off", "Plain"),
-            ] {
-                let s = Settings::parse(&format!("directionalAudio:{}\n", !host));
-                ui.set_split_output("", host);
-                let (widgets, ..) = ui.layout(&s, 480.0, 480.0);
-                let (wd, shown) = widgets
-                    .iter()
-                    .find_map(|wd| match &wd.kind {
-                        WKind::Button {
-                            act: Act::Cycle(Opt::DirectionalAudio),
-                            label,
-                            active: false,
-                        } => Some((wd, label.plain())),
-                        _ => None,
-                    })
-                    .expect("guest's read-only headphone setting");
-                assert_eq!(shown, label);
-                assert_eq!(tooltip_text(&ui, &s, wd).unwrap().plain(), tip);
-                let mut narration = crate::widgets::Narratable::button("", [0.; 4], false);
-                narrate_widget(&ui, &mut narration, &s, wd, true, 0, [480, 480]);
-                assert_eq!(narration.hint.as_deref(), Some(tip));
-                assert_eq!(s.directional_audio(), !host);
+        ui.commit_name();
+        assert_eq!(ui.skin.name.value, "OldAlias");
+        assert!(ui.take_skin_actions().is_empty());
+    }
+
+    #[test]
+    fn dragging_the_wardrobe_preview_keeps_the_pointer_when_it_crosses_the_list() {
+        let atlas = atlas();
+        let mut settings = Settings::default();
+        let mut ui = OptionsUi {
+            skin_page: true,
+            wardrobe_enabled: true,
+            stack: vec![Page::Skin],
+            ..Default::default()
+        };
+        let size = (490.0, 260.0);
+        let [left, top, right, _] = ui.wardrobe_preview_rect(size.0, size.1).unwrap();
+        let start = left + 20.0;
+        let end = right + 40.0;
+        let y = top + 20.0;
+        let click = |ui: &mut OptionsUi, s: &mut Settings, x, drag| {
+            ui.click(s, &atlas, x, y, size, [1470, 780], drag, false)
+        };
+        assert_eq!(ui.wardrobe_rotation(), 22.5);
+        assert!(click(&mut ui, &mut settings, start, false).is_empty());
+        assert!(click(&mut ui, &mut settings, end, true).is_empty());
+        let turned = 22.5 + (-(end - start) * 2.5_f32).rem_euclid(360.0);
+        assert_eq!(ui.wardrobe_rotation(), turned);
+        assert_eq!(ui.scroll, 0.0);
+        ui.release();
+        click(&mut ui, &mut settings, end + 20.0, true);
+        assert_eq!(ui.wardrobe_rotation(), turned);
+        assert!(ui.take_skin_actions().is_empty());
+
+        ui.toggle_wardrobe_auto_rotate();
+        assert!(ui.skin.auto_rotate_since.is_some());
+        ui.toggle_wardrobe_auto_rotate();
+        assert!(ui.skin.auto_rotate_since.is_none());
+    }
+
+    #[test]
+    fn wardrobe_confirms_only_the_last_cloud_choices() {
+        let mut s = Settings::default();
+        let cape = |id: &str, active| AccountCape {
+            id: id.into(),
+            name: id.into(),
+            url: format!("https://textures.minecraft.net/texture/{id}"),
+            active,
+        };
+        let mut ui = OptionsUi {
+            wardrobe_enabled: true,
+            skin_page: true,
+            skin_cloud: crate::own_skin::Cloud::Microsoft(crate::own_skin::Upload::None),
+            wardrobe_account_capes: Some(vec![cape("old", true), cape("new", false)]),
+            stack: vec![Page::Skin],
+            ..Default::default()
+        };
+        ui.skin.choice.file = Some("skin.png".into());
+        ui.select_wardrobe_tab(true);
+        let (widgets, ..) = ui.layout(&s, 490.0, 260.0);
+        assert!(widgets.iter().any(|widget| matches!(
+            &widget.kind,
+            WKind::Button {
+                act: Act::OpenWardrobeFolder,
+                active: true,
+                ..
             }
-        });
+        )));
+        ui.stage_account_cape(Some("new".into()));
+        assert_eq!(ui.pending_account_cape().flatten().unwrap().id, "new");
+        ui.stage_account_cape(Some("old".into()));
+        assert!(ui.pending_account_cape().is_none());
+        ui.stage_account_cape(Some("new".into()));
+        ui.stage_account_cape(None);
+        assert!(matches!(ui.pending_account_cape(), Some(None)));
+        ui.queue_skin_upload();
+        assert!(ui.take_skin_actions().is_empty());
+        ui.done(&mut s);
+        let request = SkinAction::SaveWardrobe {
+            cape: Some(None),
+            skin: Some(ui.skin.choice.clone()),
+        };
+        assert_eq!(ui.take_skin_actions(), vec![request.clone()]);
+        assert_eq!(ui.page(), Page::Skin);
+        assert!(ui.wardrobe_saving());
+        let (widgets, ..) = ui.layout(&s, 490.0, 260.0);
+        let contains = |key| {
+            widgets.iter().any(|widget| {
+                matches!(&widget.kind,
+                    WKind::Text { text, .. } if text == &tr(key)
+                )
+            })
+        };
+        assert!(contains("starling.wardrobe.syncing"));
+        assert!(contains("starling.wardrobe.syncing_cape"));
+        assert!(!widgets.iter().any(|widget| matches!(
+            &widget.kind,
+            WKind::Button {
+                act: Act::ActivateCape(_),
+                ..
+            }
+        )));
+        ui.done(&mut s);
+        ui.back(&mut s);
+        assert_eq!(ui.page(), Page::Skin);
+        assert!(ui.take_skin_actions().is_empty());
+
+        ui.finish_wardrobe_save(&mut s, Err("Network error".into()));
+        assert_eq!(ui.page(), Page::Skin);
+        assert_eq!(ui.skin.warning.as_deref(), Some("Network error"));
+        let (widgets, ..) = ui.layout(&s, 490.0, 260.0);
+        for action in [Act::RetryWardrobeSync, Act::Done] {
+            assert!(widgets.iter().any(|widget| matches!(
+                &widget.kind,
+                WKind::Button { act, active: true, .. } if act == &action
+            )));
+        }
+        ui.start_wardrobe_sync();
+        assert_eq!(ui.take_skin_actions(), vec![request]);
+        ui.wardrobe_cape_saved();
+        ui.finish_wardrobe_save(&mut s, Err("Upload failed".into()));
+        ui.start_wardrobe_sync();
+        assert_eq!(
+            ui.take_skin_actions(),
+            vec![SkinAction::SaveWardrobe {
+                cape: None,
+                skin: Some(ui.skin.choice.clone())
+            }]
+        );
+        ui.finish_wardrobe_save(&mut s, Ok(()));
+        assert_ne!(ui.page(), Page::Skin);
+
+        ui.stack.push(Page::Skin);
+        ui.stage_account_cape(Some("new".into()));
+        ui.queue_skin_upload();
+        ui.done(&mut s);
+        assert_eq!(ui.take_skin_actions().len(), 1);
+        ui.finish_wardrobe_save(&mut s, Err("Network error".into()));
+        ui.done(&mut s);
+        assert_ne!(ui.page(), Page::Skin);
+        assert!(ui.take_skin_actions().is_empty());
+        assert!(ui.pending_account_cape().is_none() && !ui.pending_skin_upload);
+    }
+
+    #[test]
+    fn the_skin_page_takes_a_name_and_selects_saved_skins() {
+        use winit::keyboard::KeyCode;
+        let atlas = atlas();
+        let mut s = Settings::default();
+        // The game's own options; on the stack without `push`, which reads the page from beside
+        // options.txt.
+        let mut ui = OptionsUi {
+            skin_page: true,
+            ..Default::default()
+        };
+        ui.stack.push(Page::Skin);
+        ui.skin.saved = "Player00042".into();
+        ui.skin.name.set_value("Player00042");
+        ui.skin.files = vec!["alex.png".into(), "steve.png".into()];
+        let size = (427.0, 240.0);
+        let click = |ui: &mut OptionsUi, s: &mut Settings, (x, y): (f32, f32)| {
+            ui.click(s, &atlas, x, y, size, [1281, 720], false, false)
+        };
+        let find = |ui: &mut OptionsUi, wanted: Act| {
+            let (widgets, ..) = ui.layout(&Settings::default(), size.0, size.1);
+            widgets
+                .iter()
+                .find_map(|w| match &w.kind {
+                    WKind::Button { act, active, .. } if *act == wanted => {
+                        Some(((w.x + 2.0, w.y + 2.0), *active))
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        // The default skin's model is the default's.
+        assert!(!find(&mut ui, Act::SkinModel).1);
+        // At the box's right end: the cursor after the text.
+        let field = (ui.skin.name.x + 260.0, ui.skin.name.y + 4.0);
+        assert!(click(&mut ui, &mut s, field).is_empty());
+        assert!(ui.text_focused() && ui.text_field_at(field.0, field.1));
+        let retype = |ui: &mut OptionsUi, s: &mut Settings, text: &str| {
+            for _ in 0..16 {
+                ui.key(s, &atlas, KeyCode::Backspace, None);
+            }
+            for c in text.chars() {
+                ui.key(s, &atlas, KeyCode::KeyA, Some(&c.to_string()));
+            }
+            ui.key(s, &atlas, KeyCode::Enter, None)
+        };
+        // Refused: the old name back, a note.
+        retype(&mut ui, &mut s, "no");
+        assert!(ui.take_skin_actions().is_empty());
+        assert_eq!(ui.skin.name.value, "Player00042");
+        assert!(!ui.text_focused());
+        assert!(ui.skin.warning.as_deref().unwrap().contains("Player00042"));
+        click(&mut ui, &mut s, field);
+        retype(&mut ui, &mut s, "Steve_2");
+        assert_eq!(ui.take_skin_actions(), [SkinAction::Name("Steve_2".into())]);
+        assert_eq!(ui.skin.warning, None);
+        // Unchanged, nothing to keep; leaving the box by a press elsewhere keeps a new one.
+        click(&mut ui, &mut s, field);
+        ui.key(&mut s, &atlas, KeyCode::Enter, None);
+        assert!(ui.take_skin_actions().is_empty());
+        click(&mut ui, &mut s, field);
+        ui.type_text(&atlas, "X");
+        click(&mut ui, &mut s, (1.0, 1.0));
+        assert_eq!(
+            ui.take_skin_actions(),
+            [SkinAction::Name("Steve_2X".into())]
+        );
+        // Any saved skin can be chosen directly, and the account's skin can be restored.
+        let steve = find(&mut ui, Act::SelectSkin(Some("steve.png".into()))).0;
+        let alex = find(&mut ui, Act::SelectSkin(Some("alex.png".into()))).0;
+        let default = find(&mut ui, Act::SelectSkin(None)).0;
+        let mut choice_after = |ui: &mut OptionsUi, at: (f32, f32)| {
+            assert!(click(ui, &mut s, at).contains(&Event::ButtonClick));
+            match ui.take_skin_actions().as_slice() {
+                [SkinAction::Choice(choice)] => choice.clone(),
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(
+            choice_after(&mut ui, steve).file.as_deref(),
+            Some("steve.png")
+        );
+        let (model, active) = find(&mut ui, Act::SkinModel);
+        assert!(active);
+        assert!(choice_after(&mut ui, model).slim);
+        assert_eq!(
+            choice_after(&mut ui, alex).file.as_deref(),
+            Some("alex.png")
+        );
+        assert_eq!(choice_after(&mut ui, default).file, None);
+        let (folder, active) = find(&mut ui, Act::OpenSkinFolder);
+        assert!(active);
+        click(&mut ui, &mut s, folder);
+        assert_eq!(ui.take_skin_actions(), [SkinAction::OpenFolder]);
+        // The layers and Main Hand follow the skin.
+        find(&mut ui, Act::Cycle(Opt::MainHand));
+        // The menus before the game open the page too, with only the layers and Main Hand: the
+        // name and skin are the game's own options'.
+        let mut menu = OptionsUi::default();
+        let (main, ..) = menu.layout(&s, size.0, size.1);
+        assert!(main.iter().any(|w| matches!(
+            &w.kind,
+            WKind::Button {
+                act: Act::Push(Page::Skin),
+                active: true,
+                ..
+            }
+        )));
+        menu.stack.push(Page::Skin);
+        let (widgets, ..) = menu.layout(&s, size.0, size.1);
+        let acts: Vec<&Act> = widgets
+            .iter()
+            .filter_map(|w| match &w.kind {
+                WKind::Button { act, .. } => Some(act),
+                _ => None,
+            })
+            .collect();
+        assert!(acts.contains(&&Act::Cycle(Opt::ModelPart(0))));
+        assert!(!acts.contains(&&Act::SelectSkin(None)) && !acts.contains(&&Act::OpenSkinFolder));
+    }
+
+    #[test]
+    fn an_account_profile_sends_its_skin_where_its_account_keeps_it() {
+        use crate::own_skin::{Cloud, SkinChoice, Upload};
+        let atlas = atlas();
+        let mut s = Settings::default();
+        let mut ui = OptionsUi {
+            skin_page: true,
+            profile_name: Some("Notch".into()),
+            skin_cloud: Cloud::Microsoft(Upload::None),
+            ..Default::default()
+        };
+        ui.stack.push(Page::Skin);
+        ui.skin.files = vec!["alex.png".into()];
+        let size = (427.0, 240.0);
+        let buttons = |ui: &mut OptionsUi| {
+            let (widgets, ..) = ui.layout(&Settings::default(), size.0, size.1);
+            widgets
+                .iter()
+                .filter_map(|w| match &w.kind {
+                    WKind::Button { act, active, .. } => {
+                        Some((act.clone(), (w.x + 2.0, w.y + 2.0), *active))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let find = |ui: &mut OptionsUi, wanted: Act| {
+            buttons(ui)
+                .into_iter()
+                .find(|(act, ..)| *act == wanted)
+                .map(|(_, at, active)| (at, active))
+        };
+        // The account's own skin is nothing to upload.
+        assert_eq!(find(&mut ui, Act::UploadSkin).map(|b| b.1), Some(false));
+        ui.skin.choice = SkinChoice {
+            file: Some("alex.png".into()),
+            slim: true,
+        };
+        let (at, active) = find(&mut ui, Act::UploadSkin).unwrap();
+        assert!(active);
+        ui.click(&mut s, &atlas, at.0, at.1, size, [1281, 720], false, false);
+        assert_eq!(
+            ui.take_skin_actions(),
+            [SkinAction::Upload(ui.skin.choice.clone())]
+        );
+        // One upload at a time; a refusal shows in red.
+        ui.skin_cloud = Cloud::Microsoft(Upload::Sending);
+        assert_eq!(find(&mut ui, Act::UploadSkin).map(|b| b.1), Some(false));
+        ui.skin_cloud = Cloud::Microsoft(Upload::Failed("Mojang said no".into()));
+        assert!(
+            ui.list_rows(&s)
+                .iter()
+                .any(|r| matches!(r, Row::Warning(w) if w == "Mojang said no"))
+        );
+        // Ely.by takes no uploads: its page instead.
+        ui.skin_cloud = Cloud::Ely;
+        assert_eq!(find(&mut ui, Act::UploadSkin), None);
+        let (at, active) = find(&mut ui, Act::ElySkinSite).unwrap();
+        assert!(active);
+        ui.click(&mut s, &atlas, at.0, at.1, size, [1281, 720], false, false);
+        assert_eq!(ui.take_skin_actions(), [SkinAction::ElySite]);
+        // An offline profile's skin stays in this game.
+        ui.skin_cloud = Cloud::Local;
+        let acts: Vec<Act> = buttons(&mut ui).into_iter().map(|b| b.0).collect();
+        assert!(!acts.contains(&Act::UploadSkin) && !acts.contains(&Act::ElySkinSite));
     }
 
     #[test]
@@ -9214,33 +11097,6 @@ mod tests {
             rows.iter().any(|r| matches!(r, Row::Big(Opt::SoundDevice))),
             "Sound page should contain Row::Big(Opt::SoundDevice)"
         );
-        // The output is P1's: another splitscreen player's row is greyed.
-        for guest in [false, true] {
-            ui.split_guest = guest;
-            ui.set_split_output("P1's Speakers", true);
-            s.sound_device = "Own Headphones".into();
-            let (widgets, ..) = ui.layout(&s, 480.0, 480.0);
-            let row = widgets.iter().find_map(|widget| match &widget.kind {
-                WKind::Button {
-                    act: Act::Cycle(Opt::SoundDevice),
-                    active,
-                    label,
-                    ..
-                } => Some((*active, format!("{label:?}").contains("P1's Speakers"))),
-                _ => None,
-            });
-            assert_eq!(row, Some((!guest, guest)));
-            let directional = widgets.iter().find_map(|widget| match &widget.kind {
-                WKind::Button {
-                    act: Act::Cycle(Opt::DirectionalAudio),
-                    active,
-                    ..
-                } => Some(*active),
-                _ => None,
-            });
-            assert_eq!(directional, Some(!guest));
-        }
-        s.sound_device.clear();
         assert_eq!(s.sound_device, "");
         let devices = crate::audio::output_devices();
         let count = 1 + devices.len();
@@ -9384,24 +11240,75 @@ mod tests {
     }
 
     #[test]
+    fn a_finger_scrolls_from_a_cycle_button_and_drags_a_slider() {
+        let s = Settings::default();
+        let mut ui = OptionsUi::default();
+        let size = (480.0, 600.0);
+        ui.show(Page::Extras);
+        // The Extras page is upstream's settings shell: its Sort switch is a row there.
+        let on_sort = ui
+            .extras
+            .point_at(&s, size, ExtraRow::Item(crate::extras::Item::Sort));
+        assert!(ui.list_button_at(&s, size, on_sort));
+        ui.show(Page::Sound);
+        let (widgets, _, _, _) = ui.layout(&s, size.0, size.1);
+        let master = widgets
+            .iter()
+            .find(|w| {
+                matches!(
+                    w.kind,
+                    WKind::Slider {
+                        opt: Opt::Volume(0),
+                        ..
+                    }
+                )
+            })
+            .unwrap();
+        let on_master = (master.x + 10.0, master.y + 10.0);
+        assert!(!ui.list_button_at(&s, size, on_master));
+    }
+
+    #[test]
+    fn the_graphics_screens_wheel_scrolls_even_over_a_slider_being_changed() {
+        use crate::graphics_ui::{H, Item};
+        use winit::keyboard::KeyCode as K;
+        let mut s = Settings::default();
+        let mut ui = OptionsUi::default();
+        ui.show(Page::Graphics);
+        ui.graphics.show(crate::graphics_ui::Page::Performance);
+        let size = (640.0, 360.0);
+        s.horizon.chunk_updates = 16;
+        let chunk_updates = Item::Horizon(H::ChunkUpdates);
+        // Tab onto it: the arrows change it.
+        while ui.graphics.focused_row() != Some(chunk_updates) {
+            shell::Hosted::key(&mut ui.graphics, &mut s, K::Tab, None, false, size);
+        }
+        assert!(ui.graphics.changes_value());
+        let before = ui.graphics.scroll_amount();
+        ui.wheel(&mut s, size, (320.0, 150.0), [1920, 1080], -1.0);
+        assert_eq!(s.horizon.chunk_updates, 16);
+        assert!(ui.graphics.scroll_amount() > before);
+    }
+
+    #[test]
     fn horizon_pages_slider_and_wheel_parity() {
         use winit::keyboard::KeyCode as K;
         let atlas = atlas();
         let mut s = Settings::default();
         let mut ui = OptionsUi::default();
 
-        // 1. Extras page: with the wheel extra on, the wheel on the ChatAnimation switch cycles it
+        // 1. Extras page: with the wheel extra on, the wheel on the Sort switch cycles it
         s.extras.wheel_cycles_settings = true;
         ui.show(Page::Extras);
         let size = (480.0, 600.0);
-        let cursor =
-            ui.extras
-                .point_at(&s, size, ExtraRow::Item(crate::extras::Item::ChatAnimation));
-        assert!(!s.extras.chat_animation);
+        let cursor = ui
+            .extras
+            .point_at(&s, size, ExtraRow::Item(crate::extras::Item::Sort));
+        assert!(!s.extras.sort);
         ui.wheel(&mut s, size, cursor, [854, 480], 1.0);
-        assert!(s.extras.chat_animation);
+        assert!(s.extras.sort);
         ui.wheel(&mut s, size, cursor, [854, 480], 1.0);
-        assert!(!s.extras.chat_animation);
+        assert!(!s.extras.sort);
 
         // 2. Horizon Graphics page through OptionsUi:
         // Tab onto ChunkUpdates slider, ArrowRight adjusts value, Space toggles can_change_value
@@ -9581,8 +11488,6 @@ mod tests {
             Opt::PadMoveDeadzone,
             Opt::PadLookDeadzone,
             Opt::PadTriggerThreshold,
-            Opt::PadVibrationStrength,
-            Opt::PadImpulseStrength,
             Opt::SprintWindow,
         ];
         for opt in stepped_opts {
@@ -9687,6 +11592,43 @@ mod tests {
         );
         assert_eq!(events, vec![Event::ButtonClick, Event::BrowseMods]);
         assert_eq!(ui.page(), Page::ModBrowser);
+    }
+
+    /// The game sets the calibration page's buttons once the page is open: a tap on Calibrate
+    /// now reaches the game, not the Done that stood there before them (the first phone test
+    /// went back to the graphics screen instead).
+    #[test]
+    fn a_calibration_button_set_after_the_page_opened_is_the_one_tapped() {
+        let atlas = atlas();
+        let size = (960.0, 540.0);
+        let mut s = Settings::default();
+        let mut ui = OptionsUi::default();
+        ui.show(Page::PerfCalibration);
+        // The layout as the page opened, before the game set its rows.
+        let _ = ui.built_layout(&s, size.0, size.1);
+        ui.set_calibrate(
+            vec!["Not calibrated yet.".into()],
+            vec!["Calibrate now".into()],
+        );
+        let layout = ui.built_layout(&s, size.0, size.1);
+        let (widgets, ..) = layout.parts();
+        let (x, y, w, h) = widgets
+            .iter()
+            .find(|w| matches!(&w.kind, WKind::Button { act, .. } if *act == Act::Calibrate(0)))
+            .map(|w| (w.x, w.y, w.w, w.h))
+            .expect("Calibrate now on the page");
+        let events = ui.click(
+            &mut s,
+            &atlas,
+            x + w / 2.0,
+            y + h / 2.0,
+            size,
+            [854, 480],
+            false,
+            false,
+        );
+        assert!(events.contains(&Event::Calibrate(0)), "{events:?}");
+        assert_eq!(ui.page(), Page::PerfCalibration);
     }
 
     #[test]
@@ -9904,6 +11846,214 @@ mod tests {
         assert_eq!(s.particles, 0);
         ui.shift = false;
     }
+
+    /// The GUI sizes a landscape phone has, across its GUI scales.
+    const PHONE_GUI: [(f32, f32); 5] = [
+        (427.0, 240.0),
+        (533.0, 240.0),
+        (600.0, 270.0),
+        (800.0, 360.0),
+        (1200.0, 540.0),
+    ];
+
+    /// A pack as the pack screen lists it.
+    fn pack_info(id: &str) -> crate::pack_screen::PackInfo {
+        crate::pack_screen::PackInfo {
+            id: id.into(),
+            title: Text::literal(id),
+            description: Text::literal(""),
+            description_style: crate::text::Style::default(),
+            source: crate::pack_screen::Source::Default,
+            compat: crate::pack_screen::Compat::Compatible,
+            icon: None,
+            required: false,
+            position: crate::packs::Position::Top,
+            fixed: false,
+            hidden: false,
+        }
+    }
+
+    /// Starling's Mods page has it in its footer; the shader packs page, upstream's settings shell,
+    /// as a row under Open Folder (`shader_ui::Item::Catalog`).
+    #[test]
+    fn the_mods_page_opens_the_catalog_on_its_own_shelf() {
+        let atlas = atlas();
+        let mut s = Settings::default();
+        for size in PHONE_GUI {
+            for (page, shelf) in [(Page::NativeGame, CatalogShelf::Mods)] {
+                let mut ui = OptionsUi {
+                    catalog_buttons: true,
+                    ..OptionsUi::default()
+                };
+                ui.show(page);
+                let (widgets, ..) = ui.layout(&s, size.0, size.1);
+                let footer: Vec<&Widget> = widgets
+                    .iter()
+                    .filter(|w| !w.list && matches!(w.kind, WKind::Button { .. }))
+                    .collect();
+                assert_eq!(footer.len(), 3, "{page:?} at {size:?}");
+                let catalog = footer
+                    .iter()
+                    .find(|w| {
+                        matches!(&w.kind, WKind::Button { act: Act::OpenCatalog(on), .. } if *on == shelf)
+                    })
+                    .expect("Catalog button");
+                // On the screen, on the footer's row, and clear of its two buttons.
+                assert!(catalog.x >= 0.0, "{page:?} at {size:?}");
+                for other in &footer {
+                    assert_eq!(other.y, size.1 - 27.0);
+                    if std::ptr::eq(*other, *catalog) {
+                        continue;
+                    }
+                    // Open Folder is left of it and Done right of it, with room between.
+                    let clear = if other.x < catalog.x {
+                        other.x + other.w < catalog.x
+                    } else {
+                        catalog.x + catalog.w < other.x
+                    };
+                    assert!(
+                        clear,
+                        "{page:?} at {size:?}: Catalog runs into the button at {}",
+                        other.x
+                    );
+                    if other.x < catalog.x {
+                        // Together they fill the 150 Open Folder had.
+                        assert_eq!(catalog.x + catalog.w - other.x, 150.0);
+                    }
+                }
+                let (x, y) = (catalog.x + catalog.w / 2.0, catalog.y + catalog.h / 2.0);
+                let events = ui.click(&mut s, &atlas, x, y, size, [854, 480], false, false);
+                assert_eq!(events, vec![Event::ButtonClick, Event::OpenCatalog(shelf)]);
+            }
+        }
+    }
+
+    #[test]
+    fn the_resource_packs_page_opens_the_catalog_on_its_shelf() {
+        let atlas = atlas();
+        let mut s = Settings::default();
+        let size = (800.0, 360.0);
+        let mut ui = OptionsUi {
+            catalog_buttons: true,
+            ..OptionsUi::default()
+        };
+        ui.show(Page::Packs);
+        // The right half of Open Folder's slot: the footer starts at (800 - 308) / 2.
+        let events = ui.click(&mut s, &atlas, 330.0, 344.0, size, [854, 480], false, false);
+        assert_eq!(
+            events,
+            vec![
+                Event::ButtonClick,
+                Event::OpenCatalog(CatalogShelf::ResourcePacks)
+            ]
+        );
+        assert_eq!(ui.page(), Page::Packs);
+    }
+
+    #[test]
+    fn without_the_offer_no_page_has_a_catalog_button() {
+        let atlas = atlas();
+        let mut s = Settings::default();
+        let size = (800.0, 360.0);
+        let mut ui = OptionsUi::default();
+        for page in [Page::Mods, Page::ShaderPacks] {
+            ui.show(page);
+            let (widgets, ..) = ui.layout(&s, size.0, size.1);
+            assert!(!widgets.iter().any(|w| matches!(
+                w.kind,
+                WKind::Button {
+                    act: Act::OpenCatalog(_),
+                    ..
+                }
+            )));
+        }
+        ui.show(Page::Packs);
+        // Left of the footer, where the button used to be.
+        let events = ui.click(&mut s, &atlas, 200.0, 344.0, size, [854, 480], false, false);
+        assert_eq!(events, Vec::new());
+    }
+
+    #[test]
+    fn only_a_phone_takes_the_offer_of_the_catalog() {
+        let mut ui = OptionsUi::default();
+        ui.offer_catalog();
+        assert_eq!(ui.catalog_buttons, cfg!(target_os = "android"));
+    }
+
+    #[test]
+    fn create_worlds_data_packs_have_no_catalog_button() {
+        let atlas = atlas();
+        let mut s = Settings::default();
+        let dir = std::env::temp_dir().join(format!("horizon-catalog-{}", std::process::id()));
+        let mut ui = OptionsUi {
+            catalog_buttons: true,
+            ..OptionsUi::default()
+        };
+        ui.open_data_packs(dir.clone(), Vec::new(), dir, Vec::new());
+        let events = ui.click(
+            &mut s,
+            &atlas,
+            192.0,
+            344.0,
+            (800.0, 360.0),
+            [854, 480],
+            false,
+            false,
+        );
+        assert_eq!(events, Vec::new());
+    }
+
+    /// The catalog installs with Options open: from the Mods page there was no reading the folder
+    /// again, as `pack_infos` is read when Options opens and the watcher runs on this page only.
+    #[test]
+    fn a_pack_installed_with_options_open_is_on_the_resource_packs_page() {
+        let atlas = atlas();
+        let mut ui = OptionsUi {
+            pack_infos: vec![pack_info("file/old")],
+            ..OptionsUi::default()
+        };
+        ui.show(Page::Mods);
+        ui.update_pack_infos(vec![pack_info("file/old"), pack_info("file/new")]);
+        ui.show(Page::Packs);
+        let listed = &ui.packs(&atlas, (800.0, 360.0)).model.unselected;
+        assert!(listed.iter().any(|p| p.id == "file/new"));
+    }
+
+    #[test]
+    fn a_pack_installed_over_the_page_keeps_what_was_chosen_on_it() {
+        let atlas = atlas();
+        let size = (800.0, 360.0);
+        let mut ui = OptionsUi {
+            pack_infos: vec![pack_info("file/a"), pack_info("file/b")],
+            ..OptionsUi::default()
+        };
+        ui.show(Page::Packs);
+        let screen = ui.packs(&atlas, size);
+        screen.model.activate(false, 0, true);
+        screen.changed = true;
+        let chosen = screen.commit();
+        assert_eq!(chosen.len(), 1);
+        ui.update_pack_infos(vec![
+            pack_info("file/a"),
+            pack_info("file/b"),
+            pack_info("file/new"),
+        ]);
+        let screen = ui.packs(&atlas, size);
+        assert_eq!(screen.commit(), chosen);
+        assert!(screen.changed, "Done still applies it");
+        assert!(screen.model.unselected.iter().any(|p| p.id == "file/new"));
+    }
+
+    #[test]
+    fn a_resource_pack_installed_leaves_create_worlds_data_packs_alone() {
+        let dir = std::env::temp_dir().join(format!("horizon-catalog-{}", std::process::id()));
+        let mut ui = OptionsUi::default();
+        ui.open_data_packs(dir.clone(), Vec::new(), dir, Vec::new());
+        let listed = ui.pack_infos.len();
+        ui.update_pack_infos(vec![pack_info("file/new")]);
+        assert_eq!(ui.pack_infos.len(), listed);
+        assert!(!ui.pack_infos.iter().any(|p| p.id == "file/new"));
+    }
 }
 
 fn preset_from_slider(v: f32) -> usize {
@@ -9914,4 +12064,4 @@ fn preset_from_slider(v: f32) -> usize {
 #[path = "options_ui_graphics_tests.rs"]
 mod graphics_tests;
 #[path = "options_ui_pages.rs"]
-pub(crate) mod pages;
+mod pages;

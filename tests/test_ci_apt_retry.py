@@ -8,7 +8,6 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 
 
-@unittest.skipIf(os.name == "nt", "apt-get retry script runs on Linux CI runners only")
 class AptRetryTests(unittest.TestCase):
     def run_install(self, failed_command, failures):
         """Return exit status and calls from isolated apt, sudo and timer stubs."""
@@ -51,7 +50,7 @@ fi
             env = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}",
                        LOG=str(root / "log"), STATE=str(root / "state"),
                        FAILED_COMMAND=failed_command, FAILURES=str(failures),
-                       APT_RETRY_TRIES="4", APT_RETRY_PAUSE="5")
+                       DYNA_CI_APT_TRIES="4", DYNA_CI_APT_PAUSE="5")
             result = subprocess.run(
                 ["bash", ROOT / "tools/ci/install_launcher_deps.sh", "libx11-xcb-dev", "libudev-dev"],
                 env=env, text=True, capture_output=True)

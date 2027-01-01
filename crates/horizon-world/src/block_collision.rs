@@ -256,6 +256,15 @@ impl<'r> BlockCollisionRegistry<'r> {
     }
     /// Whether a scan keeps `state` in the cells around its box: a large
     /// collision shape or a moving piston. States outside the registry count.
+    /// The state's shape when neither a context nor the world changes it
+    /// (starling's living-mob queries use it directly).
+    pub fn plain_shape(&self, state: BlockStateId) -> Option<&VoxelShape> {
+        let flags = *self.scan_flags.get(state.0 as usize)?;
+        if flags & 8 != 0 {
+            return None;
+        }
+        self.cached.cached_shape(state).ok().flatten()
+    }
     pub fn reaches_out(&self, state: BlockStateId) -> bool {
         self.scan_flags
             .get(state.0 as usize)

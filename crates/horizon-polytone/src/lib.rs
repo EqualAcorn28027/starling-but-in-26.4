@@ -15,7 +15,6 @@ pub mod expr;
 mod modifiers;
 pub mod pack;
 pub mod particles;
-pub mod shaders;
 pub mod sprites;
 mod target;
 

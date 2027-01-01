@@ -81,46 +81,41 @@ original classes, game shaders, textures or prepared resources are distributed h
 
 ## wgpu-hal
 
-`third_party/wgpu-hal` is [wgpu-hal](https://github.com/gfx-rs/wgpu) 31.0.1 by the gfx-rs
-developers. On NVIDIA with a Wayland surface
-its Vulkan backend waits for each swapchain image on the CPU (an acquire fence), by default in
-every present mode but Immediate, so no frame waits on the GPU for an image the compositor still
-holds (`HORIZON_ACQUIRE_FENCE=0` or `=1` turns it off or on in any mode).
-Its GL backend also reports
+`third_party/wgpu-hal` is [wgpu-hal](https://github.com/gfx-rs/wgpu) 30.0.1 by the gfx-rs
+developers, with upstream fixes applied
+([gfx-rs/wgpu#10124](https://github.com/gfx-rs/wgpu/pull/10124),
+[gfx-rs/wgpu#10714](https://github.com/gfx-rs/wgpu/pull/10714)). Its GL backend also reports
 the context's sampled textures and samplers per shader stage (usually 32 on desktop GL,
 where WebGL2's minimum 16 was reported before), so a pipeline layout the driver accepts is
 not refused. Its GL backend copies depth and stencil textures with a framebuffer blit, where
-`glCopyTexSubImage` read only colour and left the copy empty. Its DirectX 12 backend leaves out
-an adapter that offers neither `IDXGIAdapter4` nor `IDXGIAdapter3`, where an `unwrap` ended the
-program. Its Vulkan backend answers a device poll on a lost device with unfinished work, where
-wgpu panicked on the error. It is licensed under MIT or
+`glCopyTexSubImage` read only colour and left the copy empty. It is licensed under MIT or
 Apache-2.0; both licenses are in that folder
 (`LICENSE.MIT`, `LICENSE.APACHE`).
 
+## android-activity
+
+`third_party/android-activity` is [android-activity](https://github.com/rust-mobile/android-activity)
+0.6.1 by the rust-mobile developers, without its `android-games-sdk` folder (GameActivity's, which
+Starling does not build). On 64-bit Android its NativeActivity thread, the game's, is started with
+the wasm guest stack (`horizon-guest-stack`). It is licensed under MIT or Apache-2.0; both licenses
+are in that folder (`LICENSE-MIT`, `LICENSE-APACHE`).
+
 ## naga
 
-`third_party/naga` is [naga](https://github.com/gfx-rs/wgpu) 31.0.1 by the gfx-rs developers, with
-fixes to its GLSL frontend and dead override branch pruning in its pipeline-constants pass, each applied in the commit that needed it. It is licensed under MIT or Apache-2.0; both licenses
+`third_party/naga` is [naga](https://github.com/gfx-rs/wgpu) 30.0.1 by the gfx-rs developers, with
+fixes to its GLSL frontend that shader packs need, each applied in the commit that needed it. It is licensed under MIT or Apache-2.0; both licenses
 are in that folder (`LICENSE.MIT`, `LICENSE.APACHE`).
 
 The GLSL frontend also resets the common type for each comma-separated declarator so one
 variable's array specifier does not change later variables.
-
-The HLSL backend also avoids emitting a duplicate `SV_GroupIndex` parameter and call argument in
-nested mesh/task shader wrappers when the entry point already declares `@builtin(local_invocation_index)`.
 It also reads a struct member outside a constant expression through a pointer to the member,
 not out of a loaded copy of the whole struct, so a member an atomic function uses can be read.
-It limits recursive parsing and lowering of GLSL after preprocessing and reports a source diagnostic
-when the nesting limit is exceeded.
 The HLSL backend writes an ordinary level-zero texture sample as `SampleLevel(..., 0.0)`, while
 comparison textures keep `SampleCmpLevelZero`; HLSL has no ordinary `SampleLevelZero` method.
 The shared interpolation defaults also compile with `glsl-in` alone, without needing the
 SPIR-V or WGSL frontend to enable them.
 The HLSL backend's texture-sampling offset cast preserves the offset's scalar or vector width,
 including `int` for 1D and `int3` for 3D textures instead of always using `int2`.
-The SPIR-V backend leaves out the counter and exit it adds to every loop (`force_loop_bounding`) where
-`back/bounded_loop.rs`, a module of Horizon's, proves that the loop ends by itself: a local integer
-counter that only the loop's own step changes, compared with a bound it cannot wrap past.
 
 ## DirectX Shader Compiler
 
@@ -129,10 +124,9 @@ The Windows x64 game folder holds `dxcompiler.dll`, Microsoft's DirectX Shader C
 `bin/x64/dxcompiler.dll` of `dxc_2026_09_29.zip` (zip SHA-256
 `ad31b1fc8443175d204f77a611fdb3ef2ec42759bdc2f1167368de24a4a7e7f1`, DLL SHA-256
 `0689e2fee0a1c9df8662a59680469f24e2a3ad7ce6bbbcc9284f7a83172bfc59`, 22,274,872 bytes). The release build downloads
-it and checks both checksums (`tools/ci/fetch_dxc.py`); it is not in this repository. DirectX 12 loads it on
-integrated GPUs, and on a discrete GPU only when ray tracing or mesh shaders ask for Shader Model 6.5
-(`crates/horizon-client-render/src/gfx/dx12_compiler.rs`,
-[#8513](https://github.com/horizon-rust/horizon/issues/8513)); otherwise the GPU compiles with FXC, part of Windows.
+it and checks both checksums (`tools/ci/fetch_dxc.py`); it is not in this repository. DirectX 12 loads it only on
+integrated GPUs (`crates/horizon-client-render/src/gfx/dx12_compiler.rs`,
+[#8513](https://github.com/horizon-rust/horizon/issues/8513)); every other GPU compiles with FXC, part of Windows.
 
 Copyright (c) Microsoft Corporation. It is not covered by Horizon's MIT license. It is distributed under the
 "Microsoft Software License Terms, Microsoft DirectX Shader Compiler" (`LICENSE-MS.txt` of that release). Its
@@ -149,6 +143,18 @@ files ship beside the DLL as `DXC-LICENSE-MS.txt` and `DXC-LICENSE-LLVM.txt`, wi
 - No `dxil.dll`: since DXC 1.8.2505 the compiler signs shaders with its own validator and no longer loads it, and
   wgpu never does.
 
+## libadrenotools and liblinkernsbypass
+
+`third_party/libadrenotools` is [libadrenotools](https://github.com/bylaws/libadrenotools) by Billy
+Laws at `8fae8ce`, with its `lib/linkernsbypass` submodule
+([liblinkernsbypass](https://github.com/bylaws/liblinkernsbypass)) at `aa39759`, both under the
+BSD-2-Clause license (`LICENSE.adrenotools` and `lib/linkernsbypass/LICENSE` in that folder).
+Only the Vulkan driver-loading hook is vendored (see `README.starling.md` there for what is built
+and what is left out): no changes to the vendored sources. `src/hook/kgsl.h` is a Linux kernel
+UAPI header (GPL-2.0 WITH Linux-syscall-note, The Linux Foundation and Qualcomm Innovation
+Center): it only declares the KGSL ioctl interface the hook talks through, which the syscall
+note permits without affecting the app's license; no kernel code is compiled in.
+
 ## libmimalloc-sys and mimalloc
 
 `third_party/libmimalloc-sys` is [libmimalloc-sys](https://github.com/purpleprotocol/mimalloc_rust)
@@ -157,34 +163,37 @@ bundles (Copyright (c) 2018-2025 Microsoft Corporation, Daan Leijen), both under
 (`LICENSE.txt` and `c_src/mimalloc/v3/LICENSE` in that folder). It holds only the v3 sources. One
 change: `mi_popcount` in `include/mimalloc/bits.h` uses mimalloc's portable bit count on MSVC
 x86/x64 instead of the POPCNT instruction, which CPUs before Nehalem lack (#7264).
+## Create
 
-## KEMAR headphone measurements
+`crates/horizon-client/src/game/kinetic_machines.rs` ports
+[Create](https://github.com/Creators-of-Create/Create) 6.0.10's mechanical drill and crushing
+wheels (BlockBreakingKineticBlockEntity, DrillBlockEntity, CrushingWheelBlock and
+CrushingWheelControllerBlockEntity) and the recipes Create makes as the game loads
+(RuntimeDataGenerator), and `processing.rs`, `basins.rs`, `fans.rs`, `belts.rs`, `saws.rs`,
+`funnels.rs`, `chutes.rs`, `bearings.rs` and `arms.rs` beside it its depot, millstone,
+mechanical press, basin, mechanical mixer, blaze burner, encased fan, mechanical belt,
+mechanical saw, funnels, chute, bearings and mechanical arm (DepotBehaviour,
+MillstoneBlockEntity, PressingBehaviour, BasinRecipe, MechanicalMixerBlockEntity,
+BlazeBurnerBlockEntity, AirCurrent, FanProcessing, BeltInventory, BeltConnectorItem,
+SawBlockEntity, TreeCutter, FunnelBlock, FunnelBlockEntity, BeltFunnelBlock,
+BeltFunnelInteractionHandler, ChuteBlockEntity, MechanicalBearingBlockEntity,
+WindmillBearingBlockEntity, BearingContraption, BlockMovementChecks, ArmBlockEntity,
+ArmInteractionPoint, ArmAngleTarget and their renderers), with `horizon_client::kinetics`'s water wheel
+(WaterWheelBlockEntity) and stress (KineticNetwork), by The Create Team, whose code is under the MIT license
+(`licenses/create-MIT.txt`). Create's assets are All Rights Reserved; none are in this
+repository: a shared port fetches them from Modrinth on the player's device.
 
-`crates/horizon-client-render/src/audio/kemar.mhr` is the unmodified
-[default HRTF from OpenAL Soft 1.25.2](https://github.com/kcat/openal-soft/blob/b2c48f7718ef3fcf67921a8b6534c4914e328970/hrtf/Default%20HRTF.mhr)
-(LGPL-2.0-or-later), derived from Bill Gardner and Keith Martin's
-[KEMAR measurements](https://sound.media.mit.edu/resources/KEMAR.html),
-Copyright 1994 by the MIT Media Laboratory. The data is provided free with no restrictions
-on use, provided the authors are cited when the data is used in any research or commercial
-application. See `kemar.LICENSE` beside the data for attribution, terms and checksum.
+## Iris Features
+
+The shape of the horizon a shader pack's sky draws (`gfx/pack_sky.rs`) comes from
+[Iris Features](https://github.com/FatulDev/Horizon-Iris-Compatibility-Mod), a native mod for
+Horizon, Copyright (c) 2026 Riley-Neeb, under the MIT license (`licenses/iris-features-MIT.txt`).
 
 ## Pixelify Sans
 
 `crates/horizon-theme/fonts/PixelifySans-*.ttf` is [Pixelify Sans](https://github.com/eifetx/Pixelify-Sans)
 by The Pixelify Sans Project Authors, licensed under the SIL Open Font License 1.1
 (`crates/horizon-theme/fonts/OFL-PixelifySans.txt`).
-
-## GreatDocBrown controller glyphs
-
-`crates/horizon-client/assets/horizon/textures/gui/controller/{xb,psx,nx}_*.png` adapt
-[GreatDocBrown's Gamepad UI / Controller Prompts Pack](https://greatdocbrown.itch.io/gamepad-ui),
-released by its author under
-[CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/). Atreus171 directed and
-curated the Horizon variants, including the platform-specific D-pads, shared stick-click glyphs,
-sizing and placement. The controller and platform names identify layouts only; their owners do
-not endorse Horizon. The `gdb-playstation-2.png` reference sheet was modified and supplied by
-Atreus171 from that CC0 pack; its selection, arrangement and crops are the Horizon adaptation,
-not a separate third-party asset or license. See `CREDITS-GreatDocBrown.txt` beside the textures.
 
 ## Pixelarticons
 
@@ -291,6 +300,91 @@ licensed under the MIT license:
 > NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
 > DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 > OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+## BlueMap
+
+`crates/horizon-client-render/src/bluemap.rs` reads the lowres tiles of a server's
+[BlueMap](https://github.com/BlueMap-Minecraft/BlueMap) web map. It follows three of BlueMap's files:
+`core/src/main/java/de/bluecolored/bluemap/core/map/lowres/LowresLayer.java` (`saveTile`) for the
+tiles' pixel layout, `common/webapp/src/js/util/Utils.js` (`pathFromCoords`) for their paths, and
+`core/src/main/java/de/bluecolored/bluemap/core/map/MapSettingsSerializer.java` for a map's
+`settings.json`, at commit
+[96ae320d1d39](https://github.com/BlueMap-Minecraft/BlueMap/tree/96ae320d1d39581c10058d8222f2290f2fcb5333).
+BlueMap is licensed under the MIT license:
+
+> Copyright (c) Blue (Lukas Rieger) <https://bluecolored.de>
+> Copyright (c) contributors
+>
+> Permission is hereby granted, free of charge, to any person obtaining a copy
+> of this software and associated documentation files (the "Software"), to deal
+> in the Software without restriction, including without limitation the rights
+> to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+> copies of the Software, and to permit persons to whom the Software is
+> furnished to do so, subject to the following conditions:
+>
+> The above copyright notice and this permission notice shall be included in
+> all copies or substantial portions of the Software.
+>
+> THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+> IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+> FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+> AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+> LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+> OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+> THE SOFTWARE.
+## OpenJDK for Android (fetched on the phone, not shipped)
+
+To prepare the game files on a phone, Starling downloads OpenJDK 25 built for Android.
+ARM64 and x86_64 use OpenJDK 25.0.5 from
+AngelAuraMC ([angelauramc-openjdk-build](https://github.com/AngelAuraMC/angelauramc-openjdk-build),
+release `download_jre25`). ARM32 uses OpenJDK 25.0.4 from
+[EclipseJRE](https://github.com/SouhardyaMaybe/EclipseJRE/releases/tag/jres-v1.0.0),
+release `jres-v1.0.0`, archive `jre25-arm-20261009-release.tar.xz`.
+Each archive is checked against the SHA-256 in `crates/starling-account/src/java.rs`;
+Starling runs it for preparation and deletes it after. OpenJDK is licensed under the GNU General Public
+License version 2 with the Classpath Exception; its sources are at
+[openjdk/jdk](https://github.com/openjdk/jdk), with build scripts and patches in the
+respective publisher's repository. Only the published runtimes are executed;
+no JDK source is copied into Starling. Starling's launcher for it
+(`packaging/android/native/java_launcher.c`) is MIT.
+
+## Bedrock's touch buttons (fetched on the phone, not shipped)
+
+The touch controls wear Minecraft: Bedrock Edition's own buttons, which Starling downloads on the
+phone from Mojang's [bedrock-samples](https://github.com/Mojang/bedrock-samples) repository (the
+revision and each file's git blob SHA-1 in `crates/horizon-client/assets/bedrock-touch.json`, which
+`tools/bedrock_touch_manifest.py` writes) into the player's resources, Mojang's `LICENSE.md` beside
+them. They are © Mojang AB, under the Minecraft End User License Agreement the download is subject
+to; Starling carries none of them. Where they are missing, Starling's own buttons
+(`crates/horizon-client/assets/touch`, drawn by `packaging/touch/make.py`) are MIT.
+
+## Horizon Android legacy GLES compatibility
+
+The GLES-only terrain texture selection, RGSS unrolling, varying packing,
+emissive lookup and entity overlay lowering, and HDR texture selection are
+adapted from [Vasysik/horizon-android at fa548eb7abe91c194d3780e4580b9746323cd606](https://github.com/Vasysik/horizon-android/tree/fa548eb7abe91c194d3780e4580b9746323cd606/crates/horizon-client-render/src/gfx).
+The source is MIT, copyright (c) 2026 Ludovic Marie and the Horizon contributors;
+the repository LICENSE retains its license text.
+
+The explicit panorama cube vertex buffer and preservation of GUI sprites while
+fitting a small atlas are adapted from the same revision's `gfx/panorama.rs`,
+`gfx/panorama.wgsl` and `hud.rs`. Starling's lazy panorama loading is retained;
+Android OpenGL panoramas use the fork's 256-pixel box-filtered faces. The small-atlas skyline packing and fitting policy are also ported from that revision.
+
+The adaptation preserves Starling's RGSS tiled-face argument, HDR scene varying
+and all 128 emissive entries. The emissive search uses flat early returns to keep
+shader parser/validator stack depth bounded. Vulkan terrain WGSL remains unchanged.
+
+## Horizon Android diagnostics
+
+The diagnostic session/export, Android exit history, native tombstone summary and
+performance recording code is adapted from [Vasysik/horizon-android at
+fa548eb7abe91c194d3780e4580b9746323cd606](https://github.com/Vasysik/horizon-android/tree/fa548eb7abe91c194d3780e4580b9746323cd606/crates/horizon-client/src/android),
+under the MIT license (the same [LICENSE](LICENSE) as this repository).
+Copyright (c) 2026 Ludovic Marie and the Horizon contributors.
+The port uses Starling's existing logger, crash hook and GPU timers and exposes
+reports through the game's Diagnostics settings and an Android launcher shortcut,
+with a renderer-independent recovery window for interrupted startup.
 
 ## JOML
 
@@ -411,6 +505,65 @@ are adapted from the touch layout and touch helpers of
 (`android` branch), written mostly by Vasysik. Starling is licensed under the same MIT license as
 Horizon (Copyright (c) 2026 Ludovic Marie and the Horizon contributors).
 
+## Horizon Android renderer paths
+
+What only Adreno on Android's Vulkan takes here is adapted from
+[Vasysik/horizon-android at fa548eb7abe91c194d3780e4580b9746323cd606](https://github.com/Vasysik/horizon-android/tree/fa548eb7abe91c194d3780e4580b9746323cd606/crates/horizon-client-render/src),
+under the MIT license (the same [LICENSE](LICENSE) as this repository).
+Copyright (c) 2026 Ludovic Marie and the Horizon contributors. That covers `gfx/adreno.rs`, the sky
+after solid terrain (`gfx/late_sky.rs` and the far-plane vertex entries in `terrain.wgsl`,
+`entity.wgsl` and `gfx/stars.wgsl`; its commit 60211b4e8a), flat draws from 512 sections
+(`gfx/flat.rs`; its commit 1a115395f8) and the cheaper terrain shaders (`gfx/solid_paths.rs`,
+`fs_cutout_static` and `SETTLED_TERRAIN` in `terrain.wgsl`; its commits 202c962884, 3c9856cc93 and
+9771fbce2b).
+
+The fork takes them on every Android Vulkan GPU it allows; here they follow `splits_solid`, which
+holds on Adreno, but for the sky after solid terrain, which every GPU behind Android's Vulkan takes
+(`late_sky::wanted`), as in the fork. Starling's sunrise fan is geometry, so it has a far-plane
+entry of its own. The
+fork's two specialization constants are one here, which also leaves out the distant tiles' sampling,
+and its terrain shaders also cover flat frames. The indirect offset fix in 1a115395f8 doesn't apply:
+Starling's solid passes don't rebase the indirect buffer.
+
+Drawing each section with a call of its own on Android, rather than with indirect multi-draws
+(`indirect_draws_wanted` in `gfx.rs`), follows the same revision's commit 77b9e17f76, which turned
+indirect multi-draws off on every Android GPU.
+
+## Horizon Android documents provider
+
+The game folder's place in Android's Files app (`packaging/android/java/io/github/juanluci/starling/GameFolderProvider.java`
+and `GameFolder.java`) is adapted from the documents provider in [Vasysik/horizon-android at
+fa548eb7abe91c194d3780e4580b9746323cd606](https://github.com/Vasysik/horizon-android/tree/fa548eb7abe91c194d3780e4580b9746323cd606/packaging/android/java/dev/horizon/android)
+and its `crates/horizon-client/src/android/document_store.rs`, under the MIT license (the same
+[LICENSE](LICENSE) as this repository). Copyright (c) 2026 Ludovic Marie and the Horizon contributors.
+The port is plain Java over Starling's one game folder, in place of the fork's Rust store of
+profiles and fixed folders that its launcher screens share.
+
+## Horizon Android control system and editor
+
+The Android control engine, MCPE/GoyControl layouts and presets, visual editor,
+control hub, virtual pointer and auxiliary keyboard are adapted from
+[Vasysik/horizon-android at fa548eb7abe91c194d3780e4580b9746323cd606](https://github.com/Vasysik/horizon-android/tree/fa548eb7abe91c194d3780e4580b9746323cd606),
+MIT, copyright (c) 2026 Ludovic Marie and the Horizon contributors (see [LICENSE](LICENSE)).
+Source: `crates/horizon-client-render/src/touch.rs`, `touch/{layout,editor,custom}.rs`,
+`crates/horizon-client/src/{touch_ui,ui_theme,osk,ui_text}.rs`, and Android input
+integration in `game/android_input.rs`, `game/pad.rs` and `game.rs`. The
+physical D-pad/keypad profile is from `horizon-client-render/src/keypad.rs`
+and its editable bindings in `options_ui.rs`.
+
+The port uses Starling's input, IME, inventory, controller and renderer interfaces.
+Its UI rasterization shares Starling's existing runtime atlas allocator; it does
+not add a second font texture. Starling's chat shortcuts and slot gestures are
+retained. No Minecraft textures or prepared resources are included by this port.
+
+## Horizon Android account profiles and Ely.by
+
+Provider-aware profile selection and Ely.by authentication, refresh, 2FA and session routing are adapted from [Vasysik/horizon-android at fa548eb7abe91c194d3780e4580b9746323cd606](https://github.com/Vasysik/horizon-android/tree/fa548eb7abe91c194d3780e4580b9746323cd606), specifically `launcher/src/account.rs`, `launcher/src/account/ely.rs`, `crates/horizon-client/src/android/login.rs` (behavior reference) and `crates/horizon-client-render/src/auth.rs`. MIT, copyright (c) 2026 Ludovic Marie and the Horizon contributors; the repository LICENSE retains the license text. The integration preserves Starling's Microsoft public client and sealed secret store, adds provider-separated keys and offline profile metadata, and uses Starling's existing title widgets rather than the Android launcher's panel.
+## Horizon Android wardrobe
+
+Per-account skin selection and the Microsoft profile skin upload are adapted from [Vasysik/horizon-android at fa548eb7abe91c194d3780e4580b9746323cd606](https://github.com/Vasysik/horizon-android/tree/fa548eb7abe91c194d3780e4580b9746323cd606), specifically `launcher/src/skins.rs`, `launcher/src/skins/library.rs`, `launcher/src/skins/cloud.rs` and `crates/horizon-client/src/android/wardrobe.rs` (behavior reference). MIT, copyright (c) 2026 Ludovic Marie and the Horizon contributors; the repository LICENSE retains the license text. Starling keeps its `skins/` folder and Skin Customization page in place of the wardrobe's image store and launcher panel, keys each choice by the profile, uploads through its own sealed session, and sends Ely.by accounts to ely.by as Horizon Android does.
+
+The mobile attack gauge side and offhand spacing in `crates/horizon-client-render/src/hud_layout.rs` are adapted from the same Horizon Android commit fa548eb7abe91c194d3780e4580b9746323cd606 under MIT.
 `crates/horizon-client-render/src/keypad.rs` is adapted from Starling's keypad profile
 (`crates/horizon-client-render/src/keypad.rs`) at the same commit.
 
@@ -420,9 +573,6 @@ Horizon (Copyright (c) 2026 Ludovic Marie and the Horizon contributors).
 
 `crates/horizon-client-render/src/touch.rs` and `touch/tests/` are adapted from the touch input
 state of Starling's `crates/horizon-client-render/src/touch.rs` at the same commit.
-
-`crates/horizon-client-render/src/touch/custom.rs` is adapted from the custom buttons of Starling's
-`crates/horizon-client-render/src/touch.rs` at the same commit.
 
 `crates/horizon-client-render/src/touch/draw.rs` is adapted from the touch control drawing in
 Starling's `crates/horizon-client-render/src/touch.rs` at the same commit.
@@ -455,3 +605,22 @@ NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FO
 OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
+
+## Horizon Android performance work
+
+Adapted from [Vasysik/horizon-android at fa548eb7abe91c194d3780e4580b9746323cd606](https://github.com/Vasysik/horizon-android/tree/fa548eb7abe91c194d3780e4580b9746323cd606/crates),
+under the MIT license (the same [LICENSE](LICENSE) as this repository).
+Copyright (c) 2026 Ludovic Marie and the Horizon contributors.
+
+- The blurred backdrop a paused menu keeps and draws again in place of the world and the blur
+  (`menu_blur.rs` `keep` and `draw_kept`, `Renderer::draw_kept_menu`, `Game::menu_blur_cache`),
+  from its commit 77b9e17f76 (`menu_blur_cache`, `blit_cached`). Here only a paused single-player
+  game keeps it, and a changed setting forgets it.
+- Terrain arena pages that stop growing at 32 MiB on 64-bit Android, one emptied page kept as a
+  spare and the first page made while the level loads (`gfx/arena.rs` `page_ceiling`, `prewarm`,
+  `keep_spare`), from its commits acfb2bae43 and 8c08d71508 (`growth_limit`, `prewarm`, `spare`).
+- Fifo for a new swapchain on Android until the settings apply (`first_present_mode` in `gfx.rs`),
+  from its `Renderer::new_with_context`, and the title menu held to 60 FPS on Android while resources
+  load (`loading_frame_due` in `game/runtime/loading_screen.rs`), from its commit f5cf0231bc.
+- Shadow maps of at most 4096 on Android (`shadow_side_limit` in `gfx/pack_shadow.rs`), from
+  `max_shadow` in its `gfx/pack_shadow.rs` and `gfx/native_shadow.rs`.

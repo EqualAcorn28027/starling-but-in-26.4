@@ -43,9 +43,11 @@ fn dfa_baseline_quick_move() {
 // Vanilla 26.3 ServerPlaceRecipe.placeRecipe stages one set; ResultSlot.onTake
 // consumes one item per occupied grid cell, once, when the result is taken.
 #[test]
-#[ignore = "daily"]
+#[ignore = "requires prepared resources"]
 fn dfa_baseline_recipe_placement() {
+    let mut ran = false;
     with_menu(Kind::Crafting, |env, menu| {
+        ran = true;
         menu.creative = false;
         menu.set_player_item(0, stack("stone", 2));
         assert_eq!(menu.slot(0), None);
@@ -65,6 +67,10 @@ fn dfa_baseline_recipe_placement() {
         assert_eq!(menu.carried, stack("stone_pressure_plate", 1));
         assert_eq!(menu.player_item(0), None);
     });
+    assert!(
+        ran,
+        "requires prepared resources in HORIZON_TEST_RESOURCES or .local/horizon-client/26.3"
+    );
 }
 
 // Stage 2 acceptance row, two items per cell: ResultSlot.onTake removes one
@@ -73,9 +79,11 @@ fn dfa_baseline_recipe_placement() {
 // the result leaves one stone per cell, and the grid offers the plate again
 // (CraftingMenu.slotChangedCraftingGrid).
 #[test]
-#[ignore = "daily"]
+#[ignore = "requires prepared resources"]
 fn dfa_baseline_recipe_take_consumes_one_per_cell() {
+    let mut ran = false;
     with_menu(Kind::Crafting, |env, menu| {
+        ran = true;
         menu.creative = false;
         menu.set_player_item(0, stack("stone", 4));
         menu.place_recipe(env, "minecraft:stone_pressure_plate", true, false, None);
@@ -98,4 +106,8 @@ fn dfa_baseline_recipe_take_consumes_one_per_cell() {
         );
         assert_eq!(menu.slot(0), stack("stone_pressure_plate", 1).as_ref());
     });
+    assert!(
+        ran,
+        "requires prepared resources in HORIZON_TEST_RESOURCES or .local/horizon-client/26.3"
+    );
 }

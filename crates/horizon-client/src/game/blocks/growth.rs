@@ -58,10 +58,14 @@ impl Game<'_> {
         });
         // A canceled `BonemealEvent` that succeeded uses none of the meal.
         let consumed = used && ask.crop != Some(true);
-        // BoneMealItem.useOn checks use effects after shrinking, even in
-        // creative: an emptied stack exposes no components.
-        if used && held.count > u32::from(consumed) {
-            self.use_vibration(&held, "minecraft:item_interact_finish");
+        // ItemStack.causeUseVibration at the player, after the meal is used
+        // up (shrunk even in creative): an emptied stack has no use effects.
+        if used
+            && held.count > u32::from(consumed)
+            && let Some(p) = self.player.as_ref().map(|p| p.position)
+        {
+            let ctx = self.player_context(None);
+            self.post_game_event("minecraft:item_interact_finish", [p.x, p.y, p.z], ctx);
         }
         self.process_level_events()?;
         if used {
@@ -80,7 +84,7 @@ impl Game<'_> {
     /// `block.growing_plant.crop`, the level hears a `block_change`, and the
     /// shears wear by one. True when it cropped (SUCCESS).
     pub(super) fn shears_crop(&mut self, pos: [i32; 3], stack: &ItemStack) -> Result<bool> {
-        if !self.stack_shears(stack, super::item_abilities::ability::SHEARS_TRIM) {
+        if &*stack.item != "minecraft:shears" {
             return Ok(false);
         }
         let state = self.world.block(pos[0], pos[1], pos[2]);
@@ -206,19 +210,6 @@ pub(super) fn install_live_features(
     }
 }
 
-fn clear_last_built() {
-    *LAST_BUILT
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-}
-
-/// Drop the cached feature registry on world close so its `Arc<LiveFeatures>`
-/// (and the `Arc<GeneratorData>` it holds) is not pinned on the title screen (#19332).
-pub(in crate::game) fn forget_live_features(res: &super::Resources) {
-    clear_last_built();
-    res.behaviours().clear_live_features();
-}
-
 #[cfg(test)]
 mod tests {
     use super::{Arc, Game, build_live_features, install_live_features};
@@ -300,7 +291,7 @@ mod tests {
     /// one fails; an untouched use grows the stack the mod edited. One test,
     /// run in order in a fresh process, since every case reads `HEARD`.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources and an isolated process for native mods"]
     fn a_dispensers_bonemeal_follows_the_cancel_and_the_edited_stack() {
         if super::super::native_entity_refs::tests::run_fresh_cases(
             "game::growth::tests::a_dispensers_bonemeal_follows_the_cancel_and_the_edited_stack",
@@ -352,7 +343,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources and an isolated process for native mods"]
     fn the_hand_keeps_the_mods_stack_and_a_creative_count() {
         let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
             "meal",
@@ -381,7 +372,7 @@ mod tests {
     /// registry when the world's worldgen entries are given, and a vanilla one
     /// stays; without them the pack's feature is unknown and its growth dropped.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn a_data_packs_feature_is_in_the_live_registry() {
         use horizon_world::worldgen::overrides::WorldgenOverrides;
         let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
@@ -414,7 +405,7 @@ mod tests {
     /// keep the first world's registry for the whole process), and re-opening
     /// the same packs reuses the registry built for them.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources and an isolated process for native mods"]
     fn the_live_features_follow_the_world_being_opened() {
         // Other feature fixtures can evict the process-wide last-built cache.
         if super::super::native_entity_refs::tests::run_fresh_cases(
@@ -450,120 +441,6 @@ mod tests {
             ));
             open(game, &WorldgenOverrides::default());
             assert!(!has_tree(game));
-            let weak = Arc::downgrade(&game.res.behaviours().live_features().unwrap());
-            super::forget_live_features(&game.res);
-            assert!(game.res.behaviours().live_features().is_none());
-            assert!(
-                super::LAST_BUILT
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .is_none()
-            );
-            assert!(weak.upgrade().is_none());
         });
-    }
-
-    #[test]
-    fn forget_live_features_clears_last_built() {
-        let dir = tempfile::tempdir().unwrap();
-        let worldgen = dir.path().join("worldgen");
-        std::fs::create_dir_all(&worldgen).unwrap();
-        let blocks = [
-            ("minecraft:air", true),
-            ("minecraft:cave_air", true),
-            ("minecraft:void_air", true),
-            ("minecraft:grass_block", false),
-            ("minecraft:mycelium", false),
-            ("minecraft:dirt", false),
-            ("minecraft:stone", false),
-            ("minecraft:cobblestone", false),
-            ("minecraft:end_stone", false),
-            ("minecraft:obsidian", false),
-        ];
-        let states: Vec<_> = blocks
-            .iter()
-            .map(|&(name, air)| serde_json::json!([name, air, false, null, name]))
-            .collect();
-        let defaults: std::collections::BTreeMap<_, _> = blocks
-            .iter()
-            .enumerate()
-            .map(|(i, &(name, _))| (name, i))
-            .collect();
-        let facts = serde_json::to_vec(&serde_json::json!({
-            "states": states,
-            "defaults": defaults,
-        }))
-        .unwrap();
-        let (registry, flags) =
-            horizon_world::registry::BlockRegistry::from_facts_json_bytes(&facts).unwrap();
-        let registry: &'static horizon_world::registry::BlockRegistry =
-            Box::leak(Box::new(registry));
-        std::fs::write(
-            worldgen.join("block_flags.json"),
-            serde_json::to_string(&flags).unwrap(),
-        )
-        .unwrap();
-        let empty_tag = r#"{"values":[]}"#;
-        let block_tags = serde_json::json!({
-            "minecraft:blocks_motion_in_heightmap": empty_tag,
-            "minecraft:blocks_motion_in_heightmap_no_leaves": empty_tag,
-            "minecraft:uncarvable": empty_tag,
-        });
-        std::fs::write(
-            worldgen.join("block_tags.json"),
-            serde_json::to_string(&block_tags).unwrap(),
-        )
-        .unwrap();
-        std::fs::write(
-            worldgen.join("biomes.json"),
-            r#"{"minecraft:plains":"{\"temperature\":0.8,\"downfall\":0.4,\"has_precipitation\":true,\"carvers\":[]}"}"#,
-        )
-        .unwrap();
-        for bundle in [
-            "biome_tags",
-            "conditions",
-            "carvers",
-            "noises",
-            "densities",
-            "rules",
-            "settings",
-            "world_presets",
-            "features",
-            "placed_features",
-        ] {
-            std::fs::write(worldgen.join(format!("{bundle}.json")), "{}").unwrap();
-        }
-        let data = horizon_world::worldgen::generator::GeneratorData::load(&worldgen, registry)
-            .expect("minimal worldgen data");
-        let features = Arc::new(
-            super::LiveFeatures::new(&data)
-                .expect("live features")
-                .expect("feature bundle"),
-        );
-        let weak = Arc::downgrade(&features);
-        {
-            let mut last = super::LAST_BUILT
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            *last = Some((
-                dir.path().to_path_buf(),
-                horizon_world::worldgen::overrides::WorldgenOverrides::default(),
-                features,
-            ));
-        }
-        assert!(weak.upgrade().is_some());
-
-        super::clear_last_built();
-
-        assert!(
-            super::LAST_BUILT
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .is_none()
-        );
-        assert!(
-            weak.upgrade().is_none(),
-            "Arc<LiveFeatures> strong_count must drop to 0"
-        );
     }
 }

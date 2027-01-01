@@ -1,6 +1,6 @@
 # Writing the modding book
 
-The modding book (`docs/modding`, read as Markdown in this repository; `modding-book.yml` checks that it builds) is the manual for mod
+The modding book (`docs/modding`, published at <https://arismoko.github.io/horizon/>) is the manual for mod
 authors: it describes what the game does on main, nothing else. Designs, proposals, plans, trackers and coverage
 ledgers live in [`docs/design/`](design/) (mod API designs in [`docs/design/mod-api/`](design/mod-api/)), and
 notes for people working on Horizon itself in [`docs/mod-api/`](mod-api/). The book build refuses a page whose
@@ -77,8 +77,9 @@ A reviewer runs your change in game at your head only when a test can't cover on
 - client-server sync: LAN guests, a dedicated server, packets;
 - when or in what order something happens compared with vanilla, such as a hook's firing point.
 
-If your PR changes or removes something mods already use, say so in the PR: mods built against the old API stop
-building. A new item's `///` doc is its reference.
+If your PR changes or removes something mods already use, the reviewer also runs
+[horizon-machine-sample](https://github.com/arismoko/horizon-machine-sample) against it. A new item's `///` doc is its
+reference.
 
 ## A catalog point and the wasm fixture
 
@@ -91,5 +92,6 @@ proves every commit before it. A red is attributed by reading the error, with a 
 need a local build.
 
 To run it yourself, on Linux or Windows, follow the steps of `.github/workflows/wasm-mods.yml` from the repository
-root; the tool installs its pinned toolchain through rustup. To check one change, build only the member that uses
-it and run its test. The build rewrites files in the fixture folders; don't commit them.
+root; the tool installs its pinned toolchain through rustup. One wasm compile of `horizon-mod-points` takes about
+10 GiB of memory, so set `CARGO_BUILD_JOBS=1` on a 16 GiB machine. To check one change, build only the member that
+uses the point and run its test. The build rewrites files in the fixture folders; don't commit them.

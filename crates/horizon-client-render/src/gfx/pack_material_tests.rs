@@ -3,22 +3,17 @@ use super::*;
 use wgpu::util::DeviceExt;
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "requires a host GPU; missing adapter is a failure"]
 fn terrain_material_samplers_preserve_surface_and_encoded_bytes() {
     let _gpu = crate::gfx::test_gpu::lock();
-    let Some(adapter) = crate::gfx::test_gpu::adapter() else {
-        return;
-    };
+    let instance = crate::gfx::test_gpu::instance();
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
     eprintln!("Material transport GPU: {:?}", adapter.get_info());
-    let Some((device, queue)) = crate::gfx::test_gpu::request_device(
-        &adapter,
-        &wgpu::DeviceDescriptor {
-            required_limits: adapter.limits(),
-            ..Default::default()
-        },
-    ) else {
-        return;
-    };
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_limits: adapter.limits(),
+        ..Default::default()
+    }))
+    .unwrap();
     let root = std::env::temp_dir().join(format!("horizon-material-pack-{}", std::process::id()));
     std::fs::create_dir_all(root.join("shaders")).unwrap();
     std::fs::write(
@@ -96,7 +91,6 @@ void main() {
                             usage: wgpu::TextureUsages::TEXTURE_BINDING
                                 | wgpu::TextureUsages::COPY_SRC,
                             view_formats: &[],
-                            texture_binding_view_dimension: None,
                         },
                         wgpu::util::TextureDataOrder::LayerMajor,
                         &pixels,
@@ -133,6 +127,7 @@ void main() {
         material_maps: Some([atlases[1].view.clone(), atlases[0].view.clone()]),
         lightmap: atlases[2].view.clone(),
         terrain: Some(Geometry {
+            prepass: false,
             buffers: &[],
             table: None,
             depth_write: true,
@@ -175,7 +170,7 @@ void main() {
         }
         let maps_expected = case == 0;
         pass.groups.clear();
-        post.resize(&device, &queue, [15, 1]);
+        post.resize(&device, [15, 1]);
         let read = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size: 256,

@@ -17,25 +17,6 @@ impl Game<'_> {
                 self.spawn_protects(radius, self.dim.id(), [pos.x, pos.y, pos.z])
             })
     }
-    /// `Projectile.mayInteract` for a projectile a player owns, applied
-    /// outside that player's turn: `ServerPlayer.mayInteract` of guest `conn`
-    /// (spawn protection, then the world border at `pos`), or of the player
-    /// whose turn it is when the projectile names no guest.
-    pub(super) fn shooter_may_interact_at(&self, guest: Option<u32>, pos: BlockPos) -> bool {
-        let Some(conn) = guest else {
-            return self.may_interact_at(pos);
-        };
-        let protected = self
-            .lan
-            .as_ref()
-            .and_then(|host| host.hub.guests.connection_index(conn))
-            .is_some_and(|gi| self.under_spawn_protection(gi, [pos.x, pos.y, pos.z]));
-        !protected
-            && self
-                .border
-                .geometry()
-                .is_within_bounds(f64::from(pos.x), f64::from(pos.z), 0.0)
-    }
     /// `Entity.applyEffectsFromBlocks` along a server player's moves: the
     /// blocks that put the fire out (`PowderSnowBlock.entityInside`'s
     /// runBefore EXTINGUISH, `LayeredCauldronBlock.entityInside`) change
@@ -106,13 +87,6 @@ impl Game<'_> {
             level(&new_state),
             "extinguishing",
         ) {
-            return;
-        }
-        // The hook had `&mut self`: the block must still be the one it judged.
-        let unchanged = registry
-            .state(self.world.block(at[0], at[1], at[2]))
-            .is_some_and(|now| now.name == old.name && now.properties == old.properties);
-        if !unchanged {
             return;
         }
         if self.level_set(at, new).is_ok() {

@@ -119,26 +119,6 @@ pub trait BlockEntitiesBackendMut {
         data: Compound,
     ) -> Result<bool, BlockEntityError>;
     /// Side: server.
-    /// Publishes the outline and collision boxes of the block entity's block, a block whose
-    /// content declares `shapes_from_block_entity` (see [`BlockEntityShapes`] for the box rules).
-    /// The server's later queries read them at once, in the same tick; a client reads them when
-    /// the block entity's update reaches it. They are saved with the block entity, sent with it
-    /// to clients, and gone when it is removed or its block changes. `None` goes back to the
-    /// shapes the block declares, which also stand until the first publish. An entity the new
-    /// collision overlaps is not pushed out, as for a block appearing inside it. Ok(false) when
-    /// nothing changed; a change or a clear updates the neighbours at once. Inside a transaction
-    /// an abort puts the old shapes back quietly, as every storage restore here does: the
-    /// neighbours are not told again. From the block entity's own server tick, through a handle it
-    /// kept (it is out of the world for the call), the shapes land on it when the tick puts it
-    /// back, with the same effects then; an abort inside the tick undoes them, and a tick that
-    /// leaves a transaction open, or ends without the entity, publishes nothing.
-    #[access(WorldOnly)]
-    fn block_entity_set_shapes(
-        &mut self,
-        entity: BlockEntityRef,
-        shapes: Option<BlockEntityShapes>,
-    ) -> Result<bool, BlockEntityShapesError>;
-    /// Side: server.
     /// Replaces the saved payload, retaining identity and position metadata.
     /// Uses the same transactional load and client update path as `merge_data`.
     /// Ok(false) for unsupported data or no change; Stale for an invalidated handle.
@@ -149,59 +129,9 @@ pub trait BlockEntitiesBackendMut {
         data: Compound,
     ) -> Result<bool, BlockEntityError>;
     /// Side: server.
-    /// Merges `data` into the block entity's saved data and loads it like `merge_data`,
-    /// running `BlockEntity.setChanged` (marking the chunk unsaved and notifying comparators
-    /// and hoppers) without calling `Level.sendBlockUpdated` to queue a client update.
-    /// Call `block_entity_sync` when clients should receive the update. A block entity whose
-    /// own `setChanged` sends (such as a shelf) still sends as in vanilla.
-    #[access(WorldOnly)]
-    fn block_entity_merge_data_quiet(
-        &mut self,
-        entity: BlockEntityRef,
-        data: Compound,
-    ) -> Result<bool, BlockEntityError>;
-    /// Side: server.
-    /// Replaces the saved payload like `replace_data`, running `BlockEntity.setChanged`
-    /// (marking the chunk unsaved and notifying comparators and hoppers) without calling
-    /// `Level.sendBlockUpdated` to queue a client update. Call `block_entity_sync` when
-    /// clients should receive the update. A block entity whose own `setChanged` sends
-    /// (such as a shelf) still sends as in vanilla.
-    #[access(WorldOnly)]
-    fn block_entity_replace_data_quiet(
-        &mut self,
-        entity: BlockEntityRef,
-        data: Compound,
-    ) -> Result<bool, BlockEntityError>;
-    /// Side: server.
-    /// `RandomizableContainer.setLootTable(ResourceKey<LootTable>, long)` for a mod block
-    /// entity whose block declares container slots. `table` is normalized as an identifier
-    /// (`chests/x` is `minecraft:chests/x`), and seed `0` means no explicit seed.
-    /// Returns `Ok(false)` for a block entity with no declared container slots, an invalid
-    /// table identifier, or when the container already waits with the same table and seed.
-    /// Returns `BlockEntityError::Stale` for an invalidated or unwritable handle.
-    /// Inside a transaction an abort restores the previous pending loot table.
-    #[access(WorldOnly)]
-    fn block_entity_set_loot_table(
-        &mut self,
-        entity: BlockEntityRef,
-        table: &str,
-        seed: i64,
-    ) -> Result<bool, BlockEntityError>;
-    /// Side: server.
-    /// `RandomizableContainer.unpackLootTable(null)`: if the block entity still waits with a
-    /// pending loot table, rolls and places its loot into the container's empty slots now
-    /// (with no opener player) and clears the waiting table.
-    /// Returns `Ok(true)` if a pending table was unpacked, `Ok(false)` if none was waiting,
-    /// and `BlockEntityError::Stale` for an invalidated or unwritable handle.
-    #[access(WorldOnly)]
-    fn block_entity_unpack_loot_table(
-        &mut self,
-        entity: BlockEntityRef,
-    ) -> Result<bool, BlockEntityError>;
-    /// Side: server.
-    /// `BlockEntity.setChanged`: mark the chunk and notify comparators immediately, even
-    /// inside a transaction and for equal contents. Aborting storage does not undo an issued
-    /// notification. Returns Stale for an invalidated handle or a level not writable here.
+    /// `BlockEntity.setChanged`: the chunk is saved again and comparators re-read the
+    /// container (`updateNeighbourForOutputSignal`). Inside a transaction it runs once at the
+    /// root commit. Returns Stale for an invalidated handle or a level not writable here.
     #[access(WorldOnly)]
     fn block_entity_set_changed(
         &mut self,
@@ -219,9 +149,9 @@ pub trait BlockEntitiesBackendMut {
         name: Option<&str>,
     ) -> Result<bool, BlockEntityError>;
     /// Side: server.
-    /// Set a mod block entity's menu data slot in place, joining the current transaction.
-    /// This raw storage write issues no notification; call set_changed explicitly if needed.
-    /// Ok(false) for a vanilla entity, invalid slot or no change. Does not resize slots.
+    /// Set a mod block entity's menu data slot in place, joining the current transaction
+    /// and its setChanged notice. Ok(false) for a vanilla entity, an invalid slot or
+    /// no change; Stale for an invalidated or unwritable handle. Does not resize slots.
     #[access(WorldOnly)]
     fn block_entity_set_data_slot(
         &mut self,
@@ -230,8 +160,8 @@ pub trait BlockEntitiesBackendMut {
         value: i32,
     ) -> Result<bool, BlockEntityError>;
     /// Side: server.
-    /// Sizes a mod block entity's menu data explicitly, using the same silent storage write
-    /// and journal as scalar data-slot writes.
+    /// Sizes a mod block entity's menu data explicitly, using the same write
+    /// target, journal and Changed notice as scalar data-slot writes.
     /// Removed, replaced or reloaded holders return BlockEntityDataError::Stale.
     #[access(WorldOnly)]
     fn block_entity_set_data_slots(
@@ -240,8 +170,8 @@ pub trait BlockEntitiesBackendMut {
         values: Vec<i32>,
     ) -> Result<bool, BlockEntityDataError>;
     /// Side: server.
-    /// Replace internal storage silently under the existing transaction; ITEMS routing is
-    /// separate. Removed, replaced or reloaded holders return BlockEntityItemError::Stale.
+    /// Replace internal storage under the existing transaction; external ITEMS routing is separate.
+    /// Removed, replaced or reloaded holders return BlockEntityItemError::Stale.
     #[access(WorldOnly)]
     fn block_entity_set_item_slot(
         &mut self,

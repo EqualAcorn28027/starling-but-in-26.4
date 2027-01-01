@@ -13,9 +13,7 @@ impl Game<'_> {
     /// `LivingEntity.isPushable` reads onClimbable live; a mob's cached one is only refreshed by its
     /// own push step, so one that has not ticked yet (the first tick after a load, a fresh spawn) or
     /// has moved since would be pushed out of a ladder or scaffolding. Refreshed here, from where
-    /// each mob stands now, with `ServerLevel.isPositionEntityTicking` of the same
-    /// position, which `isPushable` refuses on first (mobs never override
-    /// `isAlwaysTicking`); then each mob's entry of the snapshot others push it by goes in
+    /// each mob stands now; then each mob's entry of the snapshot others push it by goes in
     /// `snapshot`.
     pub(super) fn prepare_mobs(&mut self, player: Option<[i32; 4]>, snapshot: &mut Vec<Seen>) {
         let climbing: Vec<bool> = {
@@ -26,13 +24,8 @@ impl Game<'_> {
                 out.extend(part.iter().map(|m| m.on_climbable(&w)));
             })
         };
-        let levels = self.tickets.levels();
         for (m, climbing) in self.mobs.iter_mut().zip(climbing) {
             m.on_climbable = climbing;
-            m.entity_ticking = levels.entity_ticking_at(
-                m.position.x.floor() as i32,
-                m.position.z.floor() as i32,
-            );
         }
         let items = self.items();
         snapshot.extend(par_map(&self.mobs, MIN_MOBS, |part, out| {
@@ -84,39 +77,26 @@ pub(crate) fn hookless<'w>(base: &MobWorld<'w>) -> impl Fn() -> MobWorld<'w> + S
     // Every field but the two hooks, named, so that a field added to `MobWorld` is decided here.
     let MobWorld {
         mob_maps,
-        section_writer: _,
-        professions,
-        loop_context,
         world,
         registry,
         facts,
         fluid_tables,
-        attributes,
         movement,
-        climbing,
         collision,
         suffocation,
         data,
         player,
-        player_identity,
-        player_selection: _,
         controlling_player_movement,
         nearest_player,
         others,
-        live_mobs: _,
         dragon,
-        armor_stands,
         leash_boats,
         others_grid,
         others_index,
-        passenger_objects,
         others_villagers,
-        village: _,
-        species_slots: _,
         others_solid,
         daylight,
         monsters_burn,
-        entity_tags,
         game_time,
         day_time,
         raining,
@@ -125,14 +105,9 @@ pub(crate) fn hookless<'w>(base: &MobWorld<'w>) -> impl Fn() -> MobWorld<'w> + S
         block_tags,
         landing,
         biomes,
-        behaviours,
-        block_registries,
-        enabled_features,
-        api_level,
         mob_griefing,
         universal_anger,
         mob_drops,
-        pvp,
         max_entity_cramming,
         difficulty,
         dimension_type,
@@ -142,51 +117,32 @@ pub(crate) fn hookless<'w>(base: &MobWorld<'w>) -> impl Fn() -> MobWorld<'w> + S
         items,
         lid_openers,
         mod_effects: _,
-        mob_hooks: _,
-        goal_host: _,
-        asks_animal_tame: _,
-        asks_living_destroy_block: _,
-        asks_baby_spawn: _,
-        asks_is_ladder: _,
         who_lookup: _,
         foreign: _,
         border,
     } = base.clone();
     move || MobWorld {
         mob_maps,
-        section_writer: None,
-        professions,
-        loop_context,
         world,
         registry,
         facts,
         fluid_tables,
-        attributes,
         movement,
-        climbing,
         collision,
         suffocation,
         data,
         player: player.clone(),
-        player_identity,
-        player_selection: None,
         controlling_player_movement,
         nearest_player,
         others,
-        live_mobs: None,
         dragon,
-        armor_stands,
         leash_boats,
         others_grid,
         others_index,
-        passenger_objects,
         others_villagers,
-        village: None,
-        species_slots: None,
         others_solid,
         daylight,
         monsters_burn,
-        entity_tags,
         game_time,
         day_time,
         raining,
@@ -195,14 +151,9 @@ pub(crate) fn hookless<'w>(base: &MobWorld<'w>) -> impl Fn() -> MobWorld<'w> + S
         block_tags,
         landing,
         biomes,
-        behaviours,
-        block_registries,
-        enabled_features,
-        api_level,
         mob_griefing,
         universal_anger,
         mob_drops,
-        pvp,
         max_entity_cramming,
         difficulty,
         dimension_type,
@@ -212,14 +163,6 @@ pub(crate) fn hookless<'w>(base: &MobWorld<'w>) -> impl Fn() -> MobWorld<'w> + S
         items,
         lid_openers,
         mod_effects: None,
-        mob_hooks: None,
-        goal_host: None,
-        asks_animal_tame: false,
-        asks_living_destroy_block: false,
-        asks_baby_spawn: false,
-        // Parallel preparation stays disabled whenever any native mod is loaded
-        // (`mob_islands.rs`), so no `IsLadder` block hook can be registered here.
-        asks_is_ladder: false,
         who_lookup: None,
         foreign: None,
         border,
@@ -233,10 +176,9 @@ mod tests {
     use horizon_core::geometry::Aabb;
 
     #[test]
-    #[ignore = "needs the upstream-parallel-mobs feature and prepared resources"]
+    #[ignore = "needs prepared resources and scratch homes/cwd"]
     fn preparation_refreshes_climbing_and_nearest_after_a_move() {
-        let mut resources = None;
-        let mut game = super::super::super::native_machines::tests::server_game(&mut resources);
+        let mut game = super::super::super::native_machines::tests::server_game();
         game.build_registries();
         game.set_allow_commands(true);
         for command in [
@@ -249,13 +191,15 @@ mod tests {
         }
         assert_eq!(game.mobs.len(), 2);
         let examples = game.mobs.clone();
-        game.mobs.clear();
-        for i in 0..MIN_MOBS + 37 {
-            let mut mob = examples[i % 2].clone();
-            mob.id = 10_000 + i as u32;
-            mob.on_climbable = i % 2 != 0; // deliberately stale in both cases
-            game.mobs.push(mob);
-        }
+        game.mobs = (0..MIN_MOBS + 37)
+            .map(|i| {
+                let mut mob = examples[i % 2].clone();
+                mob.id = 10_000 + i as u32;
+                mob.on_climbable = i % 2 != 0; // deliberately stale in both cases
+                mob
+            })
+            .collect::<Vec<_>>()
+            .into();
         let mut snapshot = Vec::new();
         game.prepare_mobs(None, &mut snapshot);
         assert_eq!(snapshot.len(), game.mobs.len());

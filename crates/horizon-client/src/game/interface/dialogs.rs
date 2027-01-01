@@ -10,7 +10,7 @@ use horizon_client::{
     clipboard::EditShortcut,
     confirm_screen::Confirm,
     dialog::{AfterAction, Body, Click, Control, Dialog, InputValue, Kind},
-    dialog_screen::{BOX, Layout, LayoutCache, Part, WARNING_SPRITES, text_height, waiting_button},
+    dialog_screen::{BOX, Layout, Part, WARNING_SPRITES, text_height, waiting_button},
     font::Font,
     hud::{HudBatch, rgba},
     multiline_edit::MultiLineEdit,
@@ -30,12 +30,13 @@ struct Open {
     fields: Vec<Option<Field>>,
     focus: Option<usize>,
     scroll: ui::Scroll,
+    /// The game's own (`show_local_dialog`): no "sent by the server" warning, and its
+    /// `starling:` actions stay in the game.
+    local: bool,
     /// The number range input whose slider is held.
     dragging: Option<usize>,
     /// The multiline input the pointer is selecting in.
     selecting: Option<usize>,
-    /// Where its parts go, laid out once for each screen size.
-    layout: LayoutCache,
 }
 
 /// A dialog a clicked command closed, kept for its confirmation's no.
@@ -82,6 +83,20 @@ impl Field {
     }
 }
 
+/// The focused text input, as the keyboard's editor on Android mirrors it
+/// (touch/text_mirror.rs).
+pub(super) struct TypedInput {
+    /// Which of the dialog's inputs.
+    pub(super) index: usize,
+    pub(super) value: String,
+    /// The cursor and the selection's other end, in characters; None for a
+    /// multiline box, which the editor types into at its end.
+    pub(super) selection: Option<(usize, usize)>,
+    /// The most characters it takes.
+    pub(super) max: usize,
+    pub(super) multiline: bool,
+}
+
 /// The dialog screens a server can open.
 #[derive(Default)]
 pub(super) struct DialogState {
@@ -93,11 +108,6 @@ pub(super) struct DialogState {
 }
 
 impl DialogState {
-    /// The open dialog, for the mod API read.
-    pub(super) fn open_dialog(&self) -> Option<&Dialog> {
-        self.open.as_ref().map(|open| &open.dialog)
-    }
-
     /// `Minecraft.pause` over these screens: `DialogScreen.isPauseScreen` is
     /// the dialog's own `pause` (`CommonDialogData.pause`, true by default),
     /// `WaitingForResponseScreen` overrides it false, and the warning above
@@ -179,6 +189,73 @@ impl Game<'_> {
                     .and_then(|f| o.fields.get(f))
                     .is_some_and(Option::is_some)
             })
+    }
+
+    /// The text input that has the focus, for the keyboard's editor.
+    pub(super) fn dialog_input(&self) -> Option<TypedInput> {
+        if !self.dialog_typing() {
+            return None;
+        }
+        let open = self.dialogs.open.as_ref()?;
+        let index = open.focus?;
+        Some(match open.fields.get(index)?.as_ref()? {
+            Field::Line(edit) => TypedInput {
+                index,
+                value: edit.value.clone(),
+                selection: Some((edit.cursor, edit.highlight)),
+                max: edit.max_length,
+                multiline: false,
+            },
+            Field::Multi(edit) => {
+                let Control::Text { max_length, .. } = &open.dialog.inputs.get(index)?.control
+                else {
+                    return None;
+                };
+                TypedInput {
+                    index,
+                    value: edit.value(),
+                    selection: None,
+                    max: (*max_length).max(0) as usize,
+                    multiline: true,
+                }
+            }
+        })
+    }
+
+    /// The focused text input's box when it takes one line.
+    pub(super) fn dialog_input_box(&mut self) -> Option<&mut ui::EditBox> {
+        let open = self.dialogs.open.as_mut()?;
+        match open.fields.get_mut(open.focus?)? {
+            Some(Field::Line(edit)) => Some(edit),
+            _ => None,
+        }
+    }
+
+    /// The keyboard's editor's text on the focused multiline input, which it
+    /// types into at its end: back to where the two texts part, then the
+    /// rest typed, through the box's own filter and limits.
+    pub(super) fn dialog_multiline_set(&mut self, text: &str) {
+        let font = &self.gui.atlas.font;
+        let Some(open) = self.dialogs.open.as_mut() else {
+            return;
+        };
+        let Some(Some(Field::Multi(edit))) = open.focus.and_then(|f| open.fields.get_mut(f)) else {
+            return;
+        };
+        let value = edit.value();
+        let same = value
+            .chars()
+            .zip(text.chars())
+            .take_while(|(a, b)| a == b)
+            .count();
+        // Ctrl+End: the cursor at the end, nothing selected.
+        edit.key(font, KeyCode::End, true, false);
+        let gone = value.chars().count() - same;
+        if gone > 0 {
+            edit.delete_text(font, -(gone as isize));
+        }
+        let rest: String = text.chars().skip(same).collect();
+        edit.insert_text(font, &rest);
     }
 
     /// `showDialog`: the dialog replaces an open one (and a waiting screen);
@@ -274,9 +351,9 @@ impl Game<'_> {
                 fields,
                 focus: None,
                 scroll: ui::Scroll::default(),
+                local: false,
                 dragging: None,
                 selecting: None,
-                layout: LayoutCache::default(),
             });
             game.dialogs.waiting = None;
             game.keys.clear();
@@ -285,6 +362,14 @@ impl Game<'_> {
             game.right = false;
             game.capture(false);
         });
+    }
+
+    /// A dialog the game itself shows, in the server dialogs' look.
+    pub(super) fn show_local_dialog(&mut self, tag: &Tag) {
+        self.show_dialog(tag);
+        if let Some(open) = self.dialogs.open.as_mut() {
+            open.local = true;
+        }
     }
 
     /// `clearDialog`: the dialog closes (under the warning screen, Back then
@@ -296,24 +381,12 @@ impl Game<'_> {
     }
 
     /// Every dialog screen goes (a disconnect, or the level loading screen).
-    pub(in crate::game) fn close_dialogs(&mut self) {
+    pub(super) fn close_dialogs(&mut self) {
         self.dialogs = DialogState::default();
     }
 
     fn dialog_closed(&mut self) {
-        if self.player.is_some()
-            && self.screen == super::Screen::Playing
-            && self.title.is_none()
-            && !self.screen_over_playing()
-        {
-            // `DialogScreen` closes to its previous screen: null here, so
-            // `Gui.setScreen(null)`'s resume and grab both apply. A dialog
-            // opened from a book leaves the book up (`close_book`'s guard):
-            // resuming here would unpause the world under it, and the next
-            // sound tick would not pause again (`pause`/`sound_paused` are
-            // already true). The book's own close resumes instead.
-            self.audio.resume();
-            self.sound_paused = self.pause;
+        if self.player.is_some() && self.screen == super::Screen::Playing && self.title.is_none() {
             self.capture(true);
         }
     }
@@ -366,6 +439,9 @@ impl Game<'_> {
             }
         }
         match click {
+            Some(Click::Custom { id, payload }) if id.starts_with("starling:") => {
+                self.starling_dialog_click(&id, payload.as_ref());
+            }
             Some(Click::Custom { id, payload }) => {
                 if let Some(r) = &self.remote {
                     r.session.send_custom_click(&id, payload);
@@ -416,6 +492,15 @@ impl Game<'_> {
         Ok(())
     }
 
+    /// The platform's browser on `url`; without one (the desktop opens no links) it is copied.
+    pub(super) fn open_link(&mut self, url: &str) {
+        if horizon_client::platform::open_link(url) != Some(true) {
+            use horizon_client::clipboard::Clipboard;
+            self.clipboard.set(url);
+            log::info!("Horizon: no browser here; {url} copied");
+        }
+    }
+
     /// A `show_dialog` click event's dialog: a registry id or the dialog itself.
     pub(super) fn show_dialog_ref(&mut self, dialog: &Tag) {
         match dialog {
@@ -460,15 +545,13 @@ impl Game<'_> {
         }
     }
 
-    /// The open dialog's layout, from its `LayoutCache`: the body is wrapped
-    /// once per screen size, and the copy only shares each line's text, so a
-    /// frame neither wraps it again nor copies its spans (#19102). Mods hook
-    /// this, so draw, click, scroll and drag all ask it.
     fn dialog_layout(&self) -> Option<Layout> {
         let open = self.dialogs.open.as_ref()?;
-        let font = &self.gui.atlas.font;
-        let kept = open.layout.get(&open.dialog, font, self.gui_size());
-        Some(Layout::clone(&kept))
+        Some(Layout::new(
+            &open.dialog,
+            &self.gui.atlas.font,
+            self.gui_size(),
+        ))
     }
 
     pub(super) fn draw_dialog(&mut self, batch: &mut HudBatch) {
@@ -477,7 +560,7 @@ impl Game<'_> {
         }
         widgets::cover_frame();
         let (w, h) = (batch.width, batch.height);
-        let cursor = self.cursor.pixel();
+        let cursor = self.cursor;
         let atlas = &self.gui.atlas;
         draw_background(batch, atlas, self.player.is_some());
         if self.dialogs.warning {
@@ -558,37 +641,39 @@ impl Game<'_> {
             true,
         );
         let [wx, wy, ww, wh] = layout.warning;
-        let warn_hover = ui::hovered(cursor, wx, wy, ww, wh);
-        horizon_client::widgets::record("warning", layout.warning, true);
-        // The warning ImageButton: its narration message and tooltip, first
-        // in tab order (group -10).
-        widgets::narratable(|| {
-            let t = |key: &str| Text::translate(key, &[]).plain();
-            widgets::Narratable::button(
-                t("menu.custom_screen_info.button_narration"),
-                layout.warning,
-                true,
-            )
-            .hovered(warn_hover)
-            .hint(t("menu.custom_screen_info.tooltip"))
-            .order(-10)
-        });
-        batch.sprite_scaled(
-            atlas,
-            WARNING_SPRITES[if warn_hover { 2 } else { 0 }],
-            wx,
-            wy,
-            ww,
-            wh,
-            u32::MAX,
-        );
+        // The game's own dialogs have no warning button.
+        let warn_hover = !open.local && ui::hovered(cursor, wx, wy, ww, wh);
+        if !open.local {
+            horizon_client::widgets::record("warning", layout.warning, true);
+            // The warning ImageButton: its narration message and tooltip, first
+            // in tab order (group -10).
+            widgets::narratable(|| {
+                let t = |key: &str| Text::translate(key, &[]).plain();
+                widgets::Narratable::button(
+                    t("menu.custom_screen_info.button_narration"),
+                    layout.warning,
+                    true,
+                )
+                .hovered(warn_hover)
+                .hint(t("menu.custom_screen_info.tooltip"))
+                .order(-10)
+            });
+            batch.sprite_scaled(
+                atlas,
+                WARNING_SPRITES[if warn_hover { 2 } else { 0 }],
+                wx,
+                wy,
+                ww,
+                wh,
+                u32::MAX,
+            );
+        }
         let buttons = open.dialog.buttons();
         let in_area = |y: f32| y >= ay && y < ay + ah;
         let mut tooltip = None;
         let mut item_tip = None;
-        // The hovered text's style and clickable state, applied last as
-        // `GuiGraphicsExtractor.extractDeferredElements` does.
-        let mut text_hover = horizon_client::dialog_screen::TextHover::default();
+        // The hovered text's style, drawn last as componentHoverEffect draws it.
+        let mut hovered = None;
         let mut start = None;
         let mut mark = None;
         for (part, clipped) in layout.placed(open.scroll.amount) {
@@ -604,11 +689,23 @@ impl Game<'_> {
             match part {
                 Part::Line(text, x, y) => {
                     batch.text_styled(atlas, &text, x, y, u32::MAX, true);
-                    // AbstractStringWidget: only a clickable glyph under the
-                    // pointer requests a hand, and only a hoverable glyph sets
-                    // the tooltip (`GuiGraphicsExtractor.RenderingTextCollector.accept`).
-                    if !clipped || in_area(cursor.1) {
-                        text_hover.visit_line(&atlas.font, &text, x, y, cursor);
+                    // AbstractStringWidget: only the styled glyph under the
+                    // pointer requests a hand, not the whole message widget.
+                    let under = |wanted: fn(&horizon_client::text::Style) -> bool| {
+                        horizon_client::dialog_screen::line_style_at(
+                            &atlas.font,
+                            &text,
+                            x,
+                            y,
+                            cursor,
+                            wanted,
+                        )
+                    };
+                    if (!clipped || in_area(cursor.1))
+                        && let Some(style) = under(|_| true)
+                    {
+                        widgets::widget_cursor(style.click.is_some(), true);
+                        hovered = Some(style);
                     }
                 }
                 Part::Field { input, rect } => {
@@ -625,14 +722,12 @@ impl Game<'_> {
                             if widgets::narrating() {
                                 edit.message = label;
                             }
-                            let hovered = edit.hovered_at(cursor) && in_area(cursor.1);
-                            edit.draw_hovered(batch, atlas, None, hovered);
+                            edit.draw(batch, atlas, None);
                         }
                         Some(Some(Field::Multi(edit))) => {
                             [edit.x, edit.y, edit.width, edit.height] = rect;
                             edit.set_focused(focused);
-                            let hovered = edit.hovered(cursor) && in_area(cursor.1);
-                            edit.draw_hovered(batch, atlas, hovered);
+                            edit.draw(batch, atlas);
                             // MultiLineEditBox.updateWidgetNarration: as an EditBox.
                             widgets::narratable(|| {
                                 widgets::Narratable::edit_box(label, edit.value(), rect)
@@ -804,17 +899,14 @@ impl Game<'_> {
         if let Some(stack) = item_tip {
             self.draw_stack_tooltip(batch, &stack, cursor.0, cursor.1);
         }
-        if text_hover.clickable {
-            widgets::widget_cursor(true, true);
-        }
-        if let Some(style) = text_hover.hovered {
+        if let Some(style) = hovered {
             self.component_hover_effect(batch, &style, cursor);
         }
     }
 
     /// A left click on a dialog screen.
     pub(super) fn dialog_click(&mut self) -> Result<()> {
-        let cursor = self.cursor.input();
+        let cursor = self.cursor;
         if self.dialogs.warning {
             let (title, message, _) = warning_texts();
             let answer = Confirm::new(&self.gui.atlas.font, self.gui_size(), &title, &message)
@@ -823,7 +915,7 @@ impl Game<'_> {
                 Some(true) => {
                     self.audio.play_button_click();
                     let reason = Text::translate("menu.custom_screen_info.disconnect", &[]);
-                    return self.leave_server(Some(reason));
+                    return self.leave_server(Some(reason.plain()));
                 }
                 Some(false) => {
                     self.audio.play_button_click();
@@ -854,7 +946,8 @@ impl Game<'_> {
             return Ok(());
         };
         let [wx, wy, ww, wh] = layout.warning;
-        if ui::hovered(cursor, wx, wy, ww, wh) {
+        let local = self.dialogs.open.as_ref().is_some_and(|o| o.local);
+        if !local && ui::hovered(cursor, wx, wy, ww, wh) {
             self.audio.play_button_click();
             self.dialogs.warning = true;
             return Ok(());
@@ -937,10 +1030,9 @@ impl Game<'_> {
                     action = Some(Some(index));
                 }
                 // AbstractStringWidget.setComponentClickHandler: the click event
-                // of the last clickable glyph under the cursor
-                // (`ActiveTextCollector.ClickableStyleFinder`).
-                Part::Line(line, x, y) => {
-                    if let Some(click) = horizon_client::dialog_screen::line_style_at(
+                // of the styled text under a centred message line.
+                Part::Line(line, x, y) if text_click.is_none() => {
+                    text_click = horizon_client::dialog_screen::line_style_at(
                         &self.gui.atlas.font,
                         &line,
                         x,
@@ -948,10 +1040,7 @@ impl Game<'_> {
                         cursor,
                         |style| style.click.is_some(),
                     )
-                    .and_then(|style| style.click)
-                    {
-                        text_click = Some(click);
-                    }
+                    .and_then(|style| style.click);
                 }
                 _ => {}
             }
@@ -999,7 +1088,7 @@ impl Game<'_> {
         let Some(layout) = self.dialog_layout() else {
             return;
         };
-        let cursor = self.cursor.input();
+        let cursor = self.cursor;
         let stick_scroll = self.pad_stick_scroll();
         // A focus step past the body's edge scrolls the body, not a box it's leaving.
         let step_scroll = self.pad_step_scroll();
@@ -1055,8 +1144,7 @@ impl Game<'_> {
 
     /// The pointer moved with a slider held (`AbstractSliderButton.onDrag`).
     pub(super) fn dialog_drag(&mut self) {
-        let cursor = self.cursor.input();
-        let (cursor, shift) = (cursor, self.modifiers.shift_key());
+        let (cursor, shift) = (self.cursor, self.modifiers.shift_key());
         if let Some(open) = self.dialogs.open.as_mut()
             && let Some(Some(Field::Multi(edit))) =
                 open.selecting.and_then(|i| open.fields.get_mut(i))
@@ -1070,7 +1158,7 @@ impl Game<'_> {
         let Some(layout) = self.dialog_layout() else {
             return;
         };
-        let x = cursor.0;
+        let x = self.cursor.0;
         let Some(open) = self.dialogs.open.as_mut() else {
             return;
         };
@@ -1124,9 +1212,7 @@ impl Game<'_> {
             }
             return Ok(());
         }
-        // `EditBox`/`MultiLineEditBox.keyPressed` on the text inputs: the
-        // word modifier is `hasControlDownWithQuirk`.
-        let ctrl = self.has_control_down_with_quirk();
+        let ctrl = self.modifiers.control_key() || self.modifiers.super_key();
         let shift = self.modifiers.shift_key();
         let Some(open) = self.dialogs.open.as_mut() else {
             return Ok(());
@@ -1343,9 +1429,9 @@ mod pause_tests {
                 fields: Vec::new(),
                 focus: None,
                 scroll: ui::Scroll::default(),
+                local: false,
                 dragging: None,
                 selecting: None,
-                layout: LayoutCache::default(),
             }),
             waiting: None,
             warning: false,
@@ -1369,250 +1455,5 @@ mod pause_tests {
         let mut waiting = state(true);
         waiting.waiting = Some(Instant::now());
         assert!(!waiting.pauses_world());
-    }
-}
-#[cfg(test)]
-mod covered_screen_tests {
-    use crate::game::{Game, Screen, native_entity_refs::tests::with_client_game};
-    use horizon_client::motion::PlayerMotion;
-    use horizon_core::{geometry::Vec3, nbt::Tag};
-
-    /// `DialogScreen` keeps the screen it replaced for closing, but
-    /// `Gui.extractRenderState` draws only the active screen: an inventory
-    /// under a dialog draws nothing until the dialog closes.
-    #[test]
-    #[ignore = "daily"]
-    fn a_dialog_hides_the_inventory_it_covers_until_it_closes() {
-        with_client_game(|game| {
-            game.title = None;
-            // In a world: a dialog without a player replaces the whole HUD.
-            game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
-            game.ui.hide_gui = true;
-            game.craft_size = 2;
-            game.level.recipe_book.open = [false; 4];
-            let frame = |game: &mut Game<'_>, screen| {
-                game.screen = screen;
-                game.hud([320, 240]).vertices.len()
-            };
-            let inventory = frame(game, Screen::Inventory);
-            let s = |value: &str| Tag::String(value.into());
-            game.show_dialog(&Tag::compound([("type", s("notice")), ("title", s("Hi"))]));
-            assert!(game.dialog_open());
-            let dialog_alone = frame(game, Screen::Playing);
-            assert_eq!(
-                frame(game, Screen::Inventory),
-                dialog_alone,
-                "the covered inventory draws nothing"
-            );
-            game.close_dialogs();
-            assert_eq!(frame(game, Screen::Inventory), inventory);
-        });
-    }
-}
-#[cfg(test)]
-mod hover_tests {
-    use super::*;
-    use crate::game::{Screen, native_entity_refs::tests::with_client_game};
-    use horizon_client::{
-        component,
-        hud::Rect,
-        widgets::{self, Cursor},
-    };
-
-    /// `GuiGraphicsExtractor.RenderingTextCollector.accept`: plain glyphs or
-    /// empty padding lines drawn over a hoverable/clickable custom bitmap strip
-    /// must not clear its tooltip or pointing-hand cursor.
-    #[test]
-    #[ignore = "daily"]
-    fn a_dialog_keeps_hover_tooltip_and_hand_cursor_under_overlaid_plain_text() {
-        with_client_game(|game| {
-            let root = std::env::temp_dir()
-                .join(format!("horizon-dialog-draw-hover-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&root);
-            let mut png_bytes = Vec::new();
-            {
-                let mut encoder = png::Encoder::new(&mut png_bytes, 16, 9);
-                encoder.set_color(png::ColorType::Rgba);
-                encoder.set_depth(png::BitDepth::Eight);
-                encoder
-                    .write_header()
-                    .unwrap()
-                    .write_image_data(&vec![255; 16 * 9 * 4])
-                    .unwrap();
-            }
-            let font_json = br#"{
-                "providers": [
-                    {"type":"bitmap","file":"custom:font/row.png","height":9,"ascent":8,"chars":["a"]},
-                    {"type":"space","advances":{"\uE001":-17.0,"\uE002":17.0}}
-                ]
-            }"#;
-            for (path, bytes) in [
-                ("assets/custom/font/strip.json", font_json.as_slice()),
-                ("assets/custom/textures/font/row.png", png_bytes.as_slice()),
-            ] {
-                let path = root.join(path);
-                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-                std::fs::write(path, bytes).unwrap();
-            }
-            let prev_font = std::mem::replace(
-                &mut game.gui.atlas.font,
-                Font::load(
-                    &horizon_assets::resource_source::ResourceSource::directory(root.clone()),
-                    &std::collections::HashMap::new(),
-                    &[],
-                    (4096, 1024),
-                    (512, 512),
-                    Rect {
-                        u0: 0.0,
-                        v0: 0.0,
-                        u1: 0.0,
-                        v1: 0.0,
-                        w: 1,
-                        h: 1,
-                    },
-                ),
-            );
-            let _ = std::fs::remove_dir_all(&root);
-
-            let line = component::to_text(
-                &serde_json::json!([
-                    "",
-                    {
-                        "text": "a\u{E001}",
-                        "font": "custom:strip",
-                        "shadow_color": 0,
-                        "click_event": {"action": "custom", "id": "test:row"},
-                        "hover_event": {"action": "show_text", "value": "Row tooltip"}
-                    },
-                    {"text": "a", "font": "custom:strip", "shadow_color": 0}
-                ]),
-                &mut |_| Text::empty(),
-            );
-            assert_eq!(line.spans.last().unwrap().style.hover, None);
-            assert_eq!(line.spans.last().unwrap().style.click, None);
-            let s = |value: &str| Tag::String(value.into());
-            let tag = Tag::compound([("type", s("notice")), ("title", s("Hi"))]);
-            let mut dialog = Dialog::parse(&tag).unwrap();
-            dialog.body = vec![Body::Message {
-                contents: line,
-                width: 100,
-            }];
-            game.title = None;
-            game.screen = Screen::Playing;
-            game.dialogs.open = Some(Open {
-                dialog,
-                values: Vec::new(),
-                fields: Vec::new(),
-                focus: None,
-                scroll: ui::Scroll::default(),
-                dragging: None,
-                selecting: None,
-                layout: LayoutCache::default(),
-            });
-
-            // Locate the placed body line so the cursor hits the overlaid plain text
-            // in the middle of the strip (y + 4), not only the 1px top band (y - 1..y).
-            let layout = game.dialog_layout().unwrap();
-            let (line_x, line_y) = layout
-                .placed(0.0)
-                .find_map(|(part, _)| match part {
-                    Part::Line(_, x, y) => Some((x, y)),
-                    _ => None,
-                })
-                .expect("dialog body has a text line");
-
-            game.cursor = (0.0, 0.0).into();
-            let _ = widgets::take_cursor();
-            let baseline = game.hud([640, 480]).vertices.len();
-            assert_eq!(widgets::take_cursor(), Cursor::Arrow);
-
-            game.cursor = (line_x + 8.0, line_y + 4.0).into();
-            let hovered_verts = game.hud([640, 480]).vertices.len();
-            let cursor_after = widgets::take_cursor();
-
-            game.close_dialogs();
-            game.gui.atlas.font = prev_font;
-
-            assert_eq!(
-                cursor_after,
-                Cursor::PointingHand,
-                "overlaid plain text must not clear the underlying strip's hand cursor"
-            );
-            assert!(
-                hovered_verts > baseline,
-                "overlaid plain text must not suppress the underlying strip's hover tooltip \
-                 (hovered_verts={hovered_verts}, baseline={baseline})"
-            );
-        });
-    }
-}
-
-#[cfg(test)]
-mod quirk_tests {
-    use super::{Field, Game};
-    use horizon_client::{
-        dialog::{Button, Input},
-        text::Text,
-    };
-    use std::sync::Arc;
-    use winit::keyboard::KeyCode;
-
-    fn test_game(resources: &mut Option<Arc<crate::game::Resources>>) -> Option<Game<'_>> {
-        std::env::var_os("HORIZON_TEST_RESOURCES")?;
-        Some(crate::game::game_tests::tests::server_game(resources))
-    }
-
-    /// `EditBox`/`MultiLineEditBox.keyPressed` on a dialog's text input
-    /// word-steps on `hasControlDownWithQuirk`, so a physically held edit
-    /// modifier (no modifiers word bit) deletes the word, where plain Ctrl
-    /// would delete one character.
-    #[test]
-    fn a_word_modifier_backspace_deletes_the_word_on_a_dialog_input() {
-        let mut resources = None;
-        let Some(mut game) = test_game(&mut resources) else {
-            return;
-        };
-        game.open_dialog(super::Dialog {
-            kind: super::Kind::Notice(Button {
-                label: Text::empty(),
-                tooltip: None,
-                width: 100,
-                action: None,
-            }),
-            title: Text::empty(),
-            external_title: None,
-            can_close_with_escape: true,
-            pause: false,
-            after_action: super::AfterAction::Close,
-            body: Vec::new(),
-            inputs: vec![Input {
-                key: "name".to_owned(),
-                control: super::Control::Text {
-                    width: 200,
-                    label: Text::empty(),
-                    label_visible: false,
-                    initial: "hello world".to_owned(),
-                    max_length: 50,
-                    multiline: None,
-                },
-            }],
-        });
-        game.modifiers = winit::keyboard::ModifiersState::empty();
-        if cfg!(target_os = "macos") {
-            game.physical_keys.insert(KeyCode::SuperLeft);
-        } else {
-            game.physical_keys.insert(KeyCode::ControlLeft);
-        }
-        let open = game.dialogs.open.as_mut().expect("the dialog opened");
-        open.focus = Some(0);
-        if let Some(Some(Field::Line(edit))) = open.fields.get_mut(0) {
-            edit.set_value("hello world");
-        }
-        game.dialog_key(KeyCode::Backspace, None, None).unwrap();
-        let open = game.dialogs.open.as_mut().expect("the dialog stayed open");
-        let Some(Some(Field::Line(edit))) = open.fields.first() else {
-            panic!("the text field is gone");
-        };
-        assert_eq!(edit.value, "hello ");
     }
 }

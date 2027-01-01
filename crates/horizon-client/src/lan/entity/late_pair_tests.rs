@@ -8,7 +8,6 @@ fn trident() -> EntityState {
         kind: "minecraft:trident".into(),
         position: [0.5, 65.5, 0.5],
         velocity: [0.25, 0.0, 0.0],
-        acceleration_power: None,
         ..EntityState::default()
     }
 }
@@ -30,8 +29,6 @@ fn late_pairing_does_not_duplicate_or_spend_the_next_arrow_update() {
         spectator: false,
         permission: 0,
         horizon: true,
-        head_sync: false,
-        general_entity: false,
         moved: false,
         position: [0.5, 64.0, 0.5],
         view_distance: 10,
@@ -50,7 +47,8 @@ fn late_pairing_does_not_duplicate_or_spend_the_next_arrow_update() {
     assert_eq!(level.states.get(&37).unwrap().tick, 0);
     assert!(viewers[0].tracker.is_tracking(37));
     assert_eq!(
-        crate::lan::Body::flatten(viewers[0].out)
+        viewers[0]
+            .out
             .iter()
             .filter(|b| matches!(decode(b), play::Clientbound::AddEntity(_)))
             .count(),
@@ -70,12 +68,14 @@ fn late_pairing_does_not_duplicate_or_spend_the_next_arrow_update() {
     assert_eq!(level.tick, 2);
     assert_eq!(level.states.get(&37).unwrap().tick, 1);
     assert!(
-        !crate::lan::Body::flatten(viewers[0].out)
+        !viewers[0]
+            .out
             .iter()
             .any(|b| matches!(decode(b), play::Clientbound::AddEntity(_)))
     );
     assert!(
-        crate::lan::Body::flatten(viewers[0].out)
+        viewers[0]
+            .out
             .iter()
             .any(|b| matches!(decode(b), play::Clientbound::SetEntityData(p)
         if p.id == 37 && p.values.contains(&(10, serializer::BOOLEAN, Value::Bool(true)))))
@@ -108,8 +108,6 @@ fn late_pairing_keeps_chunk_range_and_own_entity_filters() {
             spectator: false,
             permission: 0,
             horizon: true,
-            head_sync: false,
-            general_entity: false,
             moved: false,
             position: [x, 64.0, 0.5],
             view_distance: 10,
@@ -127,7 +125,8 @@ fn late_pairing_keeps_chunk_range_and_own_entity_filters() {
             "x={x} chunk={held} own={own} scale={scale}"
         );
         assert_eq!(
-            crate::lan::Body::flatten(viewers[0].out)
+            viewers[0]
+                .out
                 .iter()
                 .any(|b| matches!(decode(b), play::Clientbound::AddEntity(_))),
             expected
@@ -155,8 +154,6 @@ fn a_vehicle_uses_a_later_passengers_range_in_the_same_late_batch() {
             spectator: false,
             permission: 0,
             horizon: true,
-            head_sync: false,
-            general_entity: false,
             moved: false,
             position: [144.5, 64.0, 0.5],
             view_distance: 10,

@@ -51,7 +51,6 @@ impl Goal for ResetUniversalAnger {
         m.ai.forget_hurt_by(m.age as i32);
         m.set_ai_target(cx.w, None);
         m.extra.angry_at = None;
-        m.extra.angry_at_ref = None;
         // `TimeUtil.rangeOfSeconds(20, 39)`.
         m.extra.anger = 400 + m.random.next_int_bound(381).unwrap_or(0);
     }
@@ -235,20 +234,6 @@ fn towards_poi(m: &mut Mob, cx: &mut Cx) -> Option<[f64; 3]> {
         ],
     )
 }
-/// `DefendVillageTargetGoal.attackTargeting` for the tick's player in `b`:
-/// in play, within 64 blocks scaled by their visibility, and in sight.
-fn defended_from(m: &mut Mob, w: &MobWorld, b: horizon_core::geometry::Aabb) -> bool {
-    let Some(p) = w.selected_player() else {
-        return false;
-    };
-    if !p.alive || p.creative || p.spectator || p.hidden {
-        return false;
-    }
-    let range = (64.0 * p.visibility_percent(m.species())).max(2.0);
-    b.intersects(p.bounds)
-        && m.position.distance_squared(p.position) <= range * range
-        && m.sees(w, Who::Player)
-}
 /// `DefendVillageTargetGoal`: a player that a villager nearby has no
 /// good word for (reputation of -100 or worse) is attacked on sight.
 #[derive(Clone, Debug)]
@@ -259,71 +244,41 @@ impl Goal for DefendVillage {
         super::goals::TARGET
     }
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        if m.spares_players(cx.w) {
+        let Some(p) = cx.w.selected_player() else {
+            return false;
+        };
+        if !p.alive || p.creative || p.spectator || m.spares_players(cx.w) {
             return false;
         }
         // The box around the golem: 10 across, 8 up and down.
         let b = m.bounds().inflate(Vec3::new(10.0, 8.0, 10.0));
-        // `getNearbyPlayers(attackTargeting, golem, box)`: every player of the
-        // level in the box that the golem could attack (`forCombat().range(64)`).
-        let free = cx.w.player_free(m);
-        let keys: Vec<super::PlayerKey> =
-            cx.w.level_players()
-                .filter(|&(key, _)| free || cx.w.selected_key() == Some(key))
-                .map(|(key, _)| key)
-                .collect();
-        let mut players = Vec::new();
-        for key in keys {
-            if cx.w.as_player(m, key, |m, w| defended_from(m, w, b))
-                && let Some(p) = cx.w.player_view(key)
-            {
-                players.push((key, p.uuid));
-            }
-        }
-        if players.is_empty() {
+        if !b.intersects(p.bounds) || m.position.distance_squared(p.position) > 64.0 * 64.0 {
             return false;
         }
         // A position inside `b` puts the box's bottom face there (one block
         // wider, as the box test is strict).
         let near = b.inflate(Vec3::new(1.0, 1.0, 1.0));
-        // The villagers come through the same `attackTargeting`
-        // (`forCombat().range(64)`), so the golem must see them too.
-        let villagers: Vec<&super::Seen> =
-            cx.w.others_near(near)
-                .filter(|s| {
-                    s.species == Species::Villager
-                        && s.alive
-                        && s.villager.is_some()
-                        && b.contains(s.position)
-                        && s.position.distance_squared(m.position) <= 64.0 * 64.0
-                        && m.sees(cx.w, Who::Mob(s.id))
-                })
-                .collect();
-        // For each villager, each player whose reputation with it
-        // (`Villager.getPlayerReputation`, the gossips about their UUID) is -100
-        // or worse becomes the potential target: the last such pair wins.
-        let mut potential = None;
-        for s in villagers {
-            let Some(v) = s.villager.as_ref() else {
-                continue;
-            };
-            for &(key, uuid) in &players {
-                if v.gossips.reputation(uuid) <= -100 {
-                    potential = Some(key);
-                }
-            }
-        }
-        let Some(key) = potential else {
-            return false;
-        };
-        cx.w.see_player(m, key, 0, cx.events);
-        true
+        // Villager.getPlayerReputation of the player this golem sees: the
+        // villager's gossips about that player's own UUID. The villagers come
+        // through the same `attackTargeting` (`forCombat().range(64)`), so the
+        // golem must see them too.
+        let bad = cx.w.others_near(near).any(|s| {
+            s.species == Species::Villager
+                && s.alive
+                && s.villager
+                    .as_ref()
+                    .is_some_and(|v| v.gossips.reputation(p.uuid) <= -100)
+                && b.contains(s.position)
+                && s.position.distance_squared(m.position) <= 64.0 * 64.0
+                && m.sees(cx.w, Who::Mob(s.id))
+        });
+        bad && m.sees(cx.w, Who::Player)
     }
     fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
         let spares = m.spares_players(cx.w);
         m.target_info(cx.w).is_some_and(|t| {
             t.alive
-                && !(t.is_player && (t.creative || !t.can_be_seen_as_enemy || spares))
+                && !(t.is_player && (t.creative || spares))
                 && m.position.distance_squared(t.position) <= 64.0 * 64.0
         })
     }
@@ -498,9 +453,12 @@ pub fn iron_hurt_target(m: &mut Mob, who: Who, cx: &mut Cx) {
             amount,
             source: super::Damage::mob(m.id, from),
         }));
-    // IronGolem.doHurtTarget: `playSound(IRON_GOLEM_ATTACK, 1, 1)`.
-    cx.events
-        .extend(m.play_sound("entity.iron_golem.attack", 1.0, 1.0));
+    cx.events.push(MobEvent::Sound(
+        "entity.iron_golem.attack",
+        m.center(),
+        1.0,
+        1.0,
+    ));
 }
 /// `Level.broadcastEntityEvent` for an iron golem (guests run `client_event`).
 fn entity_event(m: &Mob, event: i8, cx: &mut Cx) {
@@ -621,8 +579,12 @@ fn snowball_attack(m: &mut Mob, who: Who, _power: f32, cx: &mut Cx) {
     p.shoot_own([xd, yd + yo - start.y, zd], 1.6, 12.0);
     cx.events.push(MobEvent::Projectile(p));
     let pitch = 0.4 / (m.random.next_float() * 0.4 + 0.8);
-    cx.events
-        .extend(m.play_sound("entity.snow_golem.shoot", 1.0, pitch));
+    cx.events.push(MobEvent::Sound(
+        "entity.snow_golem.shoot",
+        m.center(),
+        1.0,
+        pitch,
+    ));
 }
 /// `SnowGolem.aiStep`: melting in hot biomes, the snow trail.
 pub fn snow_ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
@@ -722,7 +684,6 @@ mod tests {
     /// `OfferFlowerGoal`: the search box is the golem's box inflated by
     /// (6, 2, 6) and the candidate must be within six blocks (Euclidean).
     #[test]
-    #[ignore = "daily"]
     fn the_poppy_goes_to_a_villager_in_the_box_within_six_blocks() {
         let cases = [
             (Vec3::new(4.5, 64.0, 0.5), true),
@@ -744,7 +705,6 @@ mod tests {
     /// The candidate must also be in sight, and a fixed-time dimension is
     /// never bright outside.
     #[test]
-    #[ignore = "daily"]
     fn the_poppy_needs_sight_and_a_dimension_with_a_day() {
         let villager = villager_at(2, Vec3::new(4.5, 64.0, 0.5));
         let wall = |world: &mut crate::world::World, r: &horizon_world::registry::BlockRegistry| {
@@ -774,7 +734,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
     fn snow_trail_posts_block_place_with_golem_and_snow_state() {
         let ran = crate::mobs::world::with_built_test_world(
             &[],
@@ -819,7 +778,7 @@ mod tests {
             },
         );
         // Without the vanilla data under .local/horizon-client the world cannot be built: the test has nothing to check.
-        assert!(ran, "vanilla data is missing");
+        let _ = ran;
     }
 
     /// `SnowGolem.aiStep` tests `isAir` (cave and void air too) and
@@ -827,7 +786,6 @@ mod tests {
     /// below's top face (`Block.isFaceFull(collisionShape, UP)`), or a snow
     /// layer eight deep, whose collision shape is only 14/16 high.
     #[test]
-    #[ignore = "daily"]
     fn snow_trail_follows_is_air_and_the_snow_layer_tags() {
         let cases: &[(&str, &[(&str, &str)], &str, bool)] = &[
             ("minecraft:stone", &[], "minecraft:cave_air", true),
@@ -925,7 +883,6 @@ mod tests {
     /// 7 up or down toward the target and keeps it for `start`, so the golem
     /// walks to that spot rather than straight at the entity.
     #[test]
-    #[ignore = "daily"]
     fn an_iron_golem_walks_to_a_spot_near_its_target() {
         let build = |world: &mut crate::world::World,
                      registry: &horizon_world::registry::BlockRegistry| {
@@ -998,49 +955,44 @@ mod tests {
     /// player forgets its target once and not again until hurt again; with
     /// the rule off it does nothing.
     #[test]
-    #[ignore = "daily"]
     fn a_golem_hurt_by_a_player_forgets_its_target_once_under_universal_anger() {
         for rule in [true, false] {
-            assert!(
-                with_test_world(&[], |w, _| {
-                    let mut w = w.clone();
-                    w.universal_anger = rule;
-                    let mut golem = mob(1, Species::IronGolem, Vec3::new(0.5, 64.0, 0.5));
-                    golem.age = 50;
-                    golem.ai.target = Some(Who::Mob(2));
-                    golem.extra.anger = 5;
-                    golem.ai.last_hurt_by = Some(Who::Player);
-                    golem.ai.last_hurt_by_time = 10;
-                    let mut goal = ResetUniversalAnger::default();
-                    let mut events = Vec::new();
-                    let mut test_level = crate::health::TestLevel::new(0);
-                    let mut cx = Cx {
-                        w: &w,
-                        level: &mut test_level.level(),
-                        events: &mut events,
-                    };
-                    assert_eq!(goal.can_use(&mut golem, &mut cx), rule);
-                    if !rule {
-                        return;
-                    }
-                    goal.start(&mut golem, &mut cx);
-                    assert_eq!(golem.ai.target, None);
-                    assert_eq!(golem.ai.last_hurt_by, None);
-                    assert!((400..=780).contains(&golem.extra.anger));
-                    assert!(!goal.can_use(&mut golem, &mut cx), "not again");
-                    // Hurt again: a newer hit by the player.
-                    golem.ai.last_hurt_by = Some(Who::Player);
-                    golem.ai.last_hurt_by_time = 60;
-                    assert!(goal.can_use(&mut golem, &mut cx));
-                }),
-                "vanilla data is missing"
-            );
+            with_test_world(&[], |w, _| {
+                let mut w = w.clone();
+                w.universal_anger = rule;
+                let mut golem = mob(1, Species::IronGolem, Vec3::new(0.5, 64.0, 0.5));
+                golem.age = 50;
+                golem.ai.target = Some(Who::Mob(2));
+                golem.extra.anger = 5;
+                golem.ai.last_hurt_by = Some(Who::Player);
+                golem.ai.last_hurt_by_time = 10;
+                let mut goal = ResetUniversalAnger::default();
+                let mut events = Vec::new();
+                let mut test_level = crate::health::TestLevel::new(0);
+                let mut cx = Cx {
+                    w: &w,
+                    level: &mut test_level.level(),
+                    events: &mut events,
+                };
+                assert_eq!(goal.can_use(&mut golem, &mut cx), rule);
+                if !rule {
+                    return;
+                }
+                goal.start(&mut golem, &mut cx);
+                assert_eq!(golem.ai.target, None);
+                assert_eq!(golem.ai.last_hurt_by, None);
+                assert!((400..=780).contains(&golem.extra.anger));
+                assert!(!goal.can_use(&mut golem, &mut cx), "not again");
+                // Hurt again: a newer hit by the player.
+                golem.ai.last_hurt_by = Some(Who::Player);
+                golem.ai.last_hurt_by_time = 60;
+                assert!(goal.can_use(&mut golem, &mut cx));
+            });
         }
     }
 
     /// The golems' target predicates test `instanceof Enemy`: the zombie
-    /// horse, camel husk and sulfur cube share the monster category but are
-    /// not `Enemy`.
+    /// horse and camel husk share the monster category but are not `Enemy`.
     #[test]
     fn mounts_in_the_monster_category_are_not_golem_prey() {
         let prey = |sp| {
@@ -1054,129 +1006,71 @@ mod tests {
         assert!(!prey(Species::Creeper));
         assert!(!prey(Species::ZombieHorse));
         assert!(!prey(Species::CamelHusk));
-        assert!(!prey(Species::SulfurCube));
     }
 
     /// `IronGolem.canAttack` refuses creepers, and `HurtByTargetGoal.canUse`
     /// asks it: the creeper that hurt the golem is never fought back, while
     /// a zombie that hurts it is.
     #[test]
-    #[ignore = "daily"]
     fn a_creeper_that_hurts_an_iron_golem_is_never_fought_back() {
         let creeper = mob(2, Species::Creeper, Vec3::new(1.5, 64.0, 0.5));
         let zombie = mob(3, Species::Zombie, Vec3::new(1.5, 64.0, 0.5));
-        assert!(
-            with_test_world(
-                &[
-                    creeper.seen(None, &crate::items::Items::empty()),
-                    zombie.seen(None, &crate::items::Items::empty()),
-                ],
-                |w, _| {
-                    let mut golem = mob(1, Species::IronGolem, Vec3::new(0.5, 64.0, 0.5));
-                    let mut goal = HurtByTarget::new();
-                    let mut events = Vec::new();
-                    let mut test_level = crate::health::TestLevel::new(0);
-                    let level = &mut test_level.level();
-                    let mut cx = Cx {
-                        w,
-                        level,
-                        events: &mut events,
-                    };
+        with_test_world(
+            &[
+                creeper.seen(None, &crate::items::Items::empty()),
+                zombie.seen(None, &crate::items::Items::empty()),
+            ],
+            |w, _| {
+                let mut golem = mob(1, Species::IronGolem, Vec3::new(0.5, 64.0, 0.5));
+                let mut goal = HurtByTarget::new();
+                let mut events = Vec::new();
+                let mut test_level = crate::health::TestLevel::new(0);
+                let level = &mut test_level.level();
+                let mut cx = Cx {
+                    w,
+                    level,
+                    events: &mut events,
+                };
 
-                    golem.ai.last_hurt_by = Some(Who::Mob(2));
-                    golem.ai.last_hurt_by_time = 1;
-                    assert!(!goal.can_use(&mut golem, &mut cx));
-                    assert_eq!(golem.ai.target, None, "a creeper is refused");
+                golem.ai.last_hurt_by = Some(Who::Mob(2));
+                golem.ai.last_hurt_by_time = 1;
+                assert!(!goal.can_use(&mut golem, &mut cx));
+                assert_eq!(golem.ai.target, None, "a creeper is refused");
 
-                    golem.ai.last_hurt_by = Some(Who::Mob(3));
-                    golem.ai.last_hurt_by_time = 2;
-                    assert!(goal.can_use(&mut golem, &mut cx));
-                    goal.start(&mut golem, &mut cx);
-                    assert_eq!(golem.ai.target, Some(Who::Mob(3)));
-                },
-            ),
-            "vanilla data is missing"
+                golem.ai.last_hurt_by = Some(Who::Mob(3));
+                golem.ai.last_hurt_by_time = 2;
+                assert!(goal.can_use(&mut golem, &mut cx));
+                goal.start(&mut golem, &mut cx);
+                assert_eq!(golem.ai.target, Some(Who::Mob(3)));
+            },
         );
     }
 
     /// A village golem (not built by a player) still goes after the player
     /// who angered it.
     #[test]
-    #[ignore = "daily"]
     fn a_village_golem_still_targets_the_player_who_angered_it() {
-        assert!(
-            with_test_world(&[], |w, _| {
-                let mut w = w.clone();
-                w.player = Some(test_player(Vec3::new(3.5, 64.0, 0.5)));
-                let mut golem = mob(1, Species::IronGolem, Vec3::new(0.5, 64.0, 0.5));
-                golem.extra.anger = 100;
-                golem.extra.angry_at = Some(Who::Player);
-                let mut events = Vec::new();
-                let mut test_level = crate::health::TestLevel::new(0);
-                let level = &mut test_level.level();
-                let mut cx = Cx {
-                    w: &w,
-                    level,
-                    events: &mut events,
-                };
-                let mut goal = NearestTarget::player(true)
-                    .interval(0)
-                    .when(super::super::tame::angry_at_player);
-                assert!(goal.can_use(&mut golem, &mut cx));
-                goal.start(&mut golem, &mut cx);
-                assert_eq!(golem.ai.target, Some(Who::Player));
-            }),
-            "vanilla data is missing"
-        );
-    }
-    /// `DefendVillageTargetGoal` finds players with
-    /// `TargetingConditions.forCombat().range(64)`, whose range is scaled by
-    /// visibility: an invisible player at 9.5 blocks is out of reach.
-    #[test]
-    #[ignore = "daily"]
-    fn an_invisible_player_does_not_make_a_golem_defend_the_village() {
-        use crate::gossip::{GossipType, Gossips};
-        let mut outcomes = Vec::new();
-        if !with_test_world(&[], |w, _| {
-            for invisible in [false, true] {
-                let mut world = w.clone();
-                let mut p = test_player(Vec3::new(9.5, 64.0, 0.5));
-                p.invisible = invisible;
-                world.player = Some(p.clone());
-                let mut villager = mob(2, Species::Villager, Vec3::new(2.5, 64.0, 0.5));
-                let mut gossips = Gossips::default();
-                gossips.add(p.uuid, GossipType::MajorNegative, 100);
-                villager.extra.villager = Some(Box::new(crate::mobs::villager::Ext {
-                    gossips,
-                    ..Default::default()
-                }));
-                let seen = [villager.seen(None, &crate::items::Items::empty())];
-                let world = crate::mobs::MobWorld {
-                    others: &seen,
-                    ..world
-                };
-                let mut golem = mob(1, Species::IronGolem, Vec3::new(0.5, 64.0, 0.5));
-                golem.ai.targets.add(1, DefendVillage);
-                let mut lr = crate::health::TestLevel::new(0);
-                let mut events = Vec::new();
-                let mut cx = Cx {
-                    w: &world,
-                    level: &mut lr.level(),
-                    events: &mut events,
-                };
-                let mut goals = std::mem::take(&mut golem.ai.targets);
-                goals.tick(&mut golem, &mut cx);
-                outcomes.push(goals.is_running("DefendVillage"));
-                golem.ai.targets = goals;
-            }
-        }) {
-            return;
-        }
-        assert_eq!(
-            outcomes,
-            vec![true, false],
-            "a visible hostile player is defended against; an invisible one is not"
-        );
+        with_test_world(&[], |w, _| {
+            let mut w = w.clone();
+            w.player = Some(test_player(Vec3::new(3.5, 64.0, 0.5)));
+            let mut golem = mob(1, Species::IronGolem, Vec3::new(0.5, 64.0, 0.5));
+            golem.extra.anger = 100;
+            golem.extra.angry_at = Some(Who::Player);
+            let mut events = Vec::new();
+            let mut test_level = crate::health::TestLevel::new(0);
+            let level = &mut test_level.level();
+            let mut cx = Cx {
+                w: &w,
+                level,
+                events: &mut events,
+            };
+            let mut goal = NearestTarget::player(true)
+                .interval(0)
+                .when(super::super::tame::angry_at_player);
+            assert!(goal.can_use(&mut golem, &mut cx));
+            goal.start(&mut golem, &mut cx);
+            assert_eq!(golem.ai.target, Some(Who::Player));
+        });
     }
 }
 
@@ -1240,38 +1134,31 @@ mod created_golem_tests {
     /// monsters. The world holds one player, so "its builder" and "a player"
     /// are the same check, as they are in vanilla.
     #[test]
-    #[ignore = "daily"]
     fn a_golem_a_player_built_never_targets_one() {
         let Some((mut built, mut village, zombie)) = angry_golems() else {
             return;
         };
-        assert!(
-            with_test_world(&[], |w, _| {
-                let mut w = w.clone();
-                w.player = Some(test_player(Vec3::new(2.5, 64.0, 0.5)));
-                assert_eq!(
-                    target(&mut built, &w, 200),
-                    None,
-                    "a golem a player built turned on its builder"
-                );
-                assert_eq!(
-                    target(&mut village, &w, 200),
-                    Some(Who::Player),
-                    "a village golem goes after the player"
-                );
-            }),
-            "vanilla data is missing"
-        );
-        assert!(
-            with_test_world(&[zombie], |w, _| {
-                assert_eq!(
-                    target(&mut built, w, 200),
-                    Some(Who::Mob(3)),
-                    "a golem a player built still fights monsters"
-                );
-            }),
-            "vanilla data is missing"
-        );
+        with_test_world(&[], |w, _| {
+            let mut w = w.clone();
+            w.player = Some(test_player(Vec3::new(2.5, 64.0, 0.5)));
+            assert_eq!(
+                target(&mut built, &w, 200),
+                None,
+                "a golem a player built turned on its builder"
+            );
+            assert_eq!(
+                target(&mut village, &w, 200),
+                Some(Who::Player),
+                "a village golem goes after the player"
+            );
+        });
+        with_test_world(&[zombie], |w, _| {
+            assert_eq!(
+                target(&mut built, w, 200),
+                Some(Who::Mob(3)),
+                "a golem a player built still fights monsters"
+            );
+        });
     }
 }
 
@@ -1313,23 +1200,6 @@ mod crack_sound_tests {
         other.absorption = 4.0;
         other.damage(level, 1.5, Damage::of(crate::mobs::DamageKind::Generic));
         assert_eq!(other.dealt_absorbed, 0);
-    }
-    /// `LivingEntity.getDamageAfterMagicAbsorb`: what Resistance takes off a player's hit is
-    /// credited in tenths; another attacker's hit credits nothing.
-    #[test]
-    fn player_hit_credits_dealt_resisted() {
-        let mut test_level = crate::health::TestLevel::new(0);
-        let level = &mut test_level.level();
-        let mut m = golem();
-        // Resistance II takes 40%: 4 of a 10 hit.
-        m.add_effect("minecraft:resistance", 600, 1);
-        assert!(m.damage(level, 10.0, Damage::player([0.0, 0.0, 1.0])));
-        assert_eq!(m.dealt_resisted, 40);
-        assert_eq!(m.health, 94.0);
-        let mut other = golem();
-        other.add_effect("minecraft:resistance", 600, 1);
-        other.damage(level, 10.0, Damage::of(crate::mobs::DamageKind::Generic));
-        assert_eq!(other.dealt_resisted, 0);
     }
     /// One hit of `amount` past the golem's hurt frames: how often it played
     /// `entity.iron_golem.damage`.

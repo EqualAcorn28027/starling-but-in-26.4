@@ -12,27 +12,16 @@ use std::{
 };
 use wgpu::util::DeviceExt;
 
-pub use model_reducing::set_mod_namespaces;
-use model_reducing::{full_size_sprites, mod_namespaces, reducible_model_sprites};
+use model_reducing::reducible_model_sprites;
 
 mod animate;
-#[cfg(test)]
-mod atlas_32x_tests;
 pub mod cit_glint;
-mod clip_corner;
-pub mod decode_cache;
-pub mod dynamic_textures;
 mod gui_sprite;
-pub use gui_sprite::gui_id;
-#[cfg(test)]
-mod material_name_tests;
 mod menu_pictures;
 mod model_reducing;
 mod pack_text;
 pub mod pictures;
 pub(crate) mod sprite_modifiers;
-mod tint;
-pub use tint::{multiply_abgr, rgba};
 
 /// A sprite's atlas region, and its size in GUI pixels: the size of the
 /// default resources' texture of that name, whatever the resolution of the
@@ -77,43 +66,11 @@ impl TextureFlags {
         };
         (flags != Self::default()).then_some(flags)
     }
-    /// Strict `TextureMetadataSection` parse for standalone textures: returns `None` when
-    /// the `.mcmeta` is not a JSON object or its `texture` section is malformed.
-    pub fn parse_mcmeta(bytes: &[u8]) -> Option<Self> {
-        let meta: serde_json::Value = crate::packs::first_json(bytes).ok()?;
-        let obj = meta.as_object()?;
-        let Some(section) = obj.get("texture") else {
-            return Some(Self::default());
-        };
-        let section = section.as_object()?;
-        let blur = match section.get("blur") {
-            None => false,
-            Some(v) => v.as_bool()?,
-        };
-        let clamp = match section.get("clamp") {
-            None => false,
-            Some(v) => v.as_bool()?,
-        };
-        Some(Self { blur, clamp })
-    }
-}
-
-/// `MissingTextureAtlasSprite.generateMissingImage` / `TextureContents.createMissing`:
-/// 16x16 RGBA8, magenta and black quarters.
-pub(crate) fn missing_image() -> Vec<u8> {
-    (0..256)
-        .flat_map(|i| match (i / 16 < 8) ^ (i % 16 < 8) {
-            true => [248, 0, 248, 255],
-            false => [0, 0, 0, 255],
-        })
-        .collect()
 }
 pub struct HudAtlas {
     pictures: std::sync::Mutex<pictures::Cache>,
     /// Identity of this packed atlas, used to invalidate cached model UV data
     /// even when a resource reload places sprites at the same coordinates.
-    /// Client mods' dynamic textures (`dynamic_textures`) add and remove
-    /// sprites without changing it.
     pub revision: u64,
     /// RGBA8, `width` by `height`, as built: empty once `pack_pixels` has
     /// compressed them (read them through `pixels()`).
@@ -127,15 +84,6 @@ pub struct HudAtlas {
     pub width: u32,
     pub height: u32,
     pub sprites: HashMap<String, Rect>,
-    /// GUI sprites published by `minecraft:gui` (`assets/minecraft/atlases/gui.json`, including
-    /// mod sprite sources), keyed by canonical GUI id (`container/slot`, `mymod:panel`): `Some`
-    /// for a live sprite, `None` for one removed by a filter/`Remove` or whose origin failed.
-    pub gui_sprites: HashMap<String, Option<Rect>>,
-    /// The controller art filtered to the size a view at GUI scale 1 shows it, by the
-    /// sprite it belongs to: the packed art is twice the
-    /// drawn size, so scale 2 samples it whole while scale 1 would halve it again and
-    /// nearest sampling would drop a pack art's thin strokes.
-    pub at_scale_one: HashMap<String, Rect>,
     /// Resolved player-profile names and UUIDs for inline head components.
     pub object_skins: HashMap<String, String>,
     pub object_skins_revision: u64,
@@ -157,22 +105,12 @@ pub struct HudAtlas {
     /// `misc/enchanted_glint_armor`, the armour layers' `GlintSampler`.
     pub glint_armor: (Vec<u8>, u32, u32),
     pub text_shaders: crate::gfx::core_text::TextShaders,
-    pub(crate) model_shaders: crate::gfx::core_models::ModelShaders,
     /// A resource pack's own `core/rendertype_lines` shader for the block outline, translated;
     /// none draws the outline natively.
     pub lines_shader: Option<std::sync::Arc<crate::core_shader::CoreProgram>>,
     /// The packs' `core/sky` and `core/stars`, when a pack replaces them.
     pub sky_shader: Option<std::sync::Arc<crate::core_shader::CoreProgram>>,
     pub stars_shader: Option<std::sync::Arc<crate::core_shader::CoreProgram>>,
-    /// The packs' `core/position_color` (`RenderPipelines.SUNRISE_SUNSET`).
-    pub sunrise_shader: Option<Arc<crate::core_shader::CoreProgram>>,
-    /// The packs' `core/gui` (`RenderPipelines.GUI` and its blend variants).
-    pub gui_shader: Option<Arc<crate::core_shader::CoreProgram>>,
-    /// The packs' `core/lightmap`, which draws the lightmap texture in place of the CPU
-    /// formula (`RenderPipelines.LIGHTMAP`).
-    pub lightmap_shader: Option<std::sync::Arc<crate::core_shader::CoreProgram>>,
-    /// The packs' `core/position_tex_color` (`RenderPipelines.GUI_TEXTURED`).
-    pub blit_shader: Option<std::sync::Arc<crate::core_shader::CoreProgram>>,
     /// The packs' Polytone screen sprite modifiers.
     pub sprite_modifiers: std::sync::Arc<sprite_modifiers::SpriteModifiers>,
     /// The packs' OptiFine random entity textures, whose variants this atlas packs.
@@ -186,39 +124,50 @@ pub struct HudAtlas {
     pub material_maps: std::sync::Arc<[Option<crate::paged_maps::PagedMap>; 2]>,
     /// The white texel flat fills sample (also `hud_kit::shapes`).
     pub(crate) white: Rect,
-    /// Standalone sprite handles for inline text objects, separate from atlas UVs.
-    pub dynamic_sprites: HashMap<String, u32>,
-    /// Sampled palette of vanilla 26.3's `gui/title/edition` when Horizon
-    /// rebuilt it as "RUST EDITION"; `None` when a resource pack supplied its own.
-    pub edition_palette: Option<crate::title_edition::Palette>,
 }
 /// Atlas rows reserved for glyphs rasterized at run time.
 pub const GLYPH_ROWS: u32 = 512;
 /// The largest atlas side: the 2D texture limit of the GPUs Horizon runs on
 /// (Apple silicon, RADV and Intel allow 16384; NVIDIA 32768).
 pub const MAX_ATLAS_SIZE: u32 = 16384;
-/// The opened device's `max_texture_dimension_2d`, noted by `Renderer::new`
-/// (`gfx.rs`): a resource load runs on its own threads and reads it here, as it
-/// reads the adapter's sprite arrays there. Until a renderer has opened (a
-/// headless test), [`MAX_ATLAS_SIZE`].
-static ATLAS_TEXTURE_LIMIT: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(MAX_ATLAS_SIZE);
-/// `gpu_limit` as an atlas side: at least a texel, at most [`MAX_ATLAS_SIZE`].
-fn clamp_atlas_limit(gpu_limit: u32) -> u32 {
-    gpu_limit.clamp(1, MAX_ATLAS_SIZE)
+/// Below this a texture at half size stops being worth what it costs to look at.
+const SMALLEST_SHRUNK_SIDE: u32 = 32;
+/// The interface's textures shrink only once the others are down to this side.
+const INTERFACE_WAITS_FOR_SIDE: u32 = 64;
+/// A side of a GPU's largest texture, once the renderer has found the GPU; 0 before.
+static GPU_TEXTURE_SIDE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// The renderer's word on what the GPU takes, which the atlas is packed within.
+pub fn set_gpu_texture_side(side: u32) {
+    GPU_TEXTURE_SIDE.store(side, std::sync::atomic::Ordering::Relaxed);
 }
-/// Note the device's texture limit for the atlases built from now on
-/// (`Renderer::new`, before it wakes the loads waiting for its adapter).
-pub(crate) fn note_atlas_limit(gpu_limit: u32) {
-    ATLAS_TEXTURE_LIMIT.store(
-        clamp_atlas_limit(gpu_limit),
-        std::sync::atomic::Ordering::Relaxed,
-    );
+/// The most an atlas may measure a side. On a phone the renderer finds the GPU while the atlas
+/// loads, and the small GPUs are there, so this waits for its word (not for ever: it only asks
+/// the driver); elsewhere a GPU not found yet counts as one that takes the most.
+fn atlas_limit() -> u32 {
+    let side = || GPU_TEXTURE_SIDE.load(std::sync::atomic::Ordering::Relaxed);
+    if cfg!(target_os = "android") {
+        let start = std::time::Instant::now();
+        while side() == 0 && start.elapsed() < std::time::Duration::from_secs(20) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    match side() {
+        0 => MAX_ATLAS_SIZE,
+        side => side.min(MAX_ATLAS_SIZE),
+    }
 }
-/// The largest atlas side a pack may lay out: the GPU's limit, at most
-/// [`MAX_ATLAS_SIZE`].
-pub(crate) fn atlas_limit() -> u32 {
-    clamp_atlas_limit(ATLAS_TEXTURE_LIMIT.load(std::sync::atomic::Ordering::Relaxed))
+/// `image` at half its size, by every other texel: no new colors or alpha, so what was cut out
+/// stays cut out.
+fn halved((name, w, h, data): &PackedImage) -> PackedImage {
+    let (half_w, half_h) = (w.div_ceil(2), h.div_ceil(2));
+    let mut half = Vec::with_capacity((half_w * half_h * 4) as usize);
+    for y in 0..half_h {
+        for x in 0..half_w {
+            let at = ((y * 2 * w + x * 2) * 4) as usize;
+            half.extend_from_slice(&data[at..at + 4]);
+        }
+    }
+    (name.clone(), half_w, half_h, half)
 }
 /// 128x128 atlas slots for map textures. A lobby paints its signs as walls of
 /// framed maps, so the pool holds a wall; too few slots re-upload every map
@@ -250,6 +199,71 @@ pub const WORLD_ICON_SLOTS: usize = 32;
 pub const PACK_ICON_SLOTS: usize = 64;
 /// A pack icon slot's side: vanilla's own icons are 128x128.
 pub const PACK_ICON_SIZE: u32 = 128;
+// Bake the settings glyph into its plate: drawing a translucent glyph over
+// a translucent plate changes its effective alpha and darkens it twice.
+fn android_utility_sprites(images: &[PackedImage]) -> Vec<PackedImage> {
+    const GEAR: [&str; 13] = [
+        ".....###.....",
+        "..##.###.##..",
+        ".###########.",
+        ".###########.",
+        "..###...###..",
+        "####.....####",
+        "####.....####",
+        "####.....####",
+        "..###...###..",
+        ".###########.",
+        ".###########.",
+        "..##.###.##..",
+        ".....###.....",
+    ];
+    let mut out = Vec::new();
+    for name in ["pause", "inventory", "settings"] {
+        for pressed in [false, true] {
+            let suffix = if pressed { "_pressed" } else { "" };
+            let source = if name == "settings" {
+                "custom_blank"
+            } else {
+                name
+            };
+            let key = format!("starling:gui/sprites/touch/{source}{suffix}");
+            let Some((_, w, h, pixels)) = images.iter().find(|i| i.0 == key).or_else(|| {
+                images
+                    .iter()
+                    .find(|i| i.0 == format!("starling:gui/sprites/touch/{source}"))
+            }) else {
+                continue;
+            };
+            let mut pixels = pixels.clone();
+            if name == "settings" && *w >= 13 && *h >= 13 {
+                let ox = (*w - 13) / 2;
+                let oy = (*h - 13) / 2;
+                for (y, row) in GEAR.iter().enumerate() {
+                    for (x, pixel) in row.bytes().enumerate() {
+                        if pixel == b'#' {
+                            let index = (((oy + y as u32) * w + ox + x as u32) * 4) as usize;
+                            let ink = if pressed { 230 } else { 0 };
+                            pixels[index..index + 3].fill(ink);
+                        }
+                    }
+                }
+            }
+            if name != "inventory" {
+                for pixel in pixels.as_chunks_mut::<4>().0 {
+                    pixel[3] = (u16::from(pixel[3]) * 204 / 255) as u8;
+                }
+            }
+            out.push((
+                format!("starling:android-controls/{name}{suffix}"),
+                *w,
+                *h,
+                pixels,
+            ));
+        }
+    }
+    out
+}
+
 /// Atlas slots for armour trim textures made at run time (`trims`), each the
 /// size of the largest trim texture.
 pub const TRIM_SLOTS: usize = 32;
@@ -378,10 +392,17 @@ pub fn decode_image_bytes(data: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
 
 /// A PNG in memory as RGBA pixels.
 pub fn decode_bytes(data: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
-    let (mut reader, mut bytes) = read_png(data)?;
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(data));
+    decoder.ignore_checksums(true);
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    // As Minecraft's NativeImage (STB) reads them: a protected pack's PNGs carry wrong
+    // checksums on purpose (PikaNetwork's ItemsAdder icons and font sheets).
+    decoder.ignore_checksums(true);
+    let mut reader = decoder.read_info()?;
+    let mut bytes = vec![0; reader.output_buffer_size().ok_or("image too large")?];
     let info = reader.next_frame(&mut bytes)?;
     let channels = info.color_type.samples();
-    let mut rgba = Vec::with_capacity(info.width as usize * info.height as usize * 4);
+    let mut rgba = Vec::with_capacity((info.width * info.height * 4) as usize);
     for p in bytes[..info.buffer_size()].chunks_exact(channels) {
         rgba.extend(match channels {
             4 => [p[0], p[1], p[2], p[3]],
@@ -392,166 +413,31 @@ pub fn decode_bytes(data: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
     }
     Ok((info.width, info.height, rgba))
 }
-/// The most texels of OptiFine random entity variants and custom entity models' textures the
-/// entity atlas packs: 2048 rows of its 4096, which keeps the default atlas (4096x5120) under
-/// the 8192 rows many GPUs take.
+/// The most texels of OptiFine random entity variants the entity atlas packs: 2048 rows of
+/// its 4096, which keeps the default atlas (4096x5120) under the 8192 rows many GPUs take.
 const RANDOM_TEXELS: u64 = 4096 * 2048;
-/// The images beside the textures the atlas walks (random variants, custom entity models'
-/// textures) and their `overlays` the atlas packs: random variants first, then the custom
-/// entity models' textures (`cem`), then every overlay, by name within each, while their sizes
-/// add up to at most `budget` texels. A full budget drops glows before looks, and a model's
-/// texture before a variant that already drew.
+/// The variant images (and `overlays`) the atlas packs: every variant before any overlay, by
+/// name, while their sizes add up to at most `budget` texels. A full budget drops glows before
+/// looks.
 fn budgeted<'a>(
     source: &ResourceSource,
-    shadow: Option<&ResourceSource>,
-    named: &HashMap<String, String>,
     files: impl Iterator<Item = &'a String>,
     overlays: &HashSet<String>,
-    cem: &HashSet<String>,
     budget: u64,
 ) -> HashSet<String> {
     let mut files: Vec<&String> = files.collect();
-    files.sort_by_key(|p| (overlays.contains(*p), cem.contains(*p), *p));
-    within_budget(source, shadow, named, &files, budget)
+    files.sort_by_key(|p| (overlays.contains(*p), *p));
+    within_budget(source, &files, budget)
 }
-/// The CEM folder textures that budget as model textures: every one of `cem` except the
-/// companions paired beside them (`companions`, the blink frames and emissive overlays the
-/// scans found), which budget with the overlays instead and so never push a model's own
-/// texture out. A texture whose name ends in the emissive suffix with no base beside it is
-/// no companion anyone paired, so it stays a model texture.
-fn cem_base_textures(cem: &[(String, String)], companions: &HashSet<String>) -> HashSet<String> {
-    cem.iter()
-        .map(|(path, _)| path.clone())
-        .filter(|path| !companions.contains(path))
-        .collect()
-}
-/// The companion files of the `named` textures `kept` dropped, walked and named alike: each
-/// dropped texture's own file, its blink frames and the emissive overlay of each. A companion
-/// in `kept` leaves with its base, and its own companions leave with it. A named file is an
-/// orphan only when the scans paired it (`companions`): a model texture or variant whose name
-/// merely looks like a companion's stays with the budget's verdict.
-fn orphaned_companions(
-    named: &HashMap<String, String>,
-    companions: &HashSet<String>,
-    kept: &HashSet<String>,
-    suffix: &str,
-) -> HashSet<String> {
-    let png = format!("{suffix}.png");
-    let png = png.as_str();
-    let mut dropped: HashSet<String> = named
-        .keys()
-        .filter(|p| !kept.contains(*p))
-        .cloned()
-        .collect();
-    let mut orphans: HashSet<String> = HashSet::new();
-    loop {
-        let fresh: Vec<String> = dropped
-            .iter()
-            .filter_map(|p| p.strip_suffix(".png"))
-            .flat_map(|stem| {
-                ["", "_blink", "_blink2"]
-                    .into_iter()
-                    .flat_map(move |frame| {
-                        [format!("{stem}{frame}.png"), format!("{stem}{frame}{png}")]
-                    })
-            })
-            .filter(|p| !named.contains_key(p) || companions.contains(p))
-            .filter(|p| orphans.insert(p.clone()))
-            .collect();
-        // A companion the budget kept is dropped now, so its companions are orphans too.
-        // Every kept companion is dropped now, not just the first `.any` reaches: each one's
-        // own companions leave with it in the next round.
-        if fresh
-            .iter()
-            .filter(|p| kept.contains(*p) && dropped.insert((*p).clone()))
-            .count()
-            == 0
-        {
-            return orphans;
-        }
-    }
-}
-/// The widest image `pack` puts in the atlas, but GUI sprites (and fonts, which may be taller).
-const MAX_PACKED_WIDTH: u32 = 1024;
-/// The tallest image `pack` puts in the atlas, but GUI sprites and fonts.
-const MAX_PACKED_HEIGHT: u32 = 512;
-/// Whether `pack` takes an image of this size (but GUI sprites and fonts).
-fn fits_packed(w: u32, h: u32) -> bool {
-    w <= MAX_PACKED_WIDTH && h <= MAX_PACKED_HEIGHT
-}
-/// The size `pack` gives a texture, from its header and `.mcmeta` alone: an animated strip's
-/// first frame (as `first_frame` cuts it), a still image whole; and whether it is animated.
-/// `None` when it can't be read.
-fn packed_size(source: &ResourceSource, path: &str) -> Option<((u32, u32), bool)> {
-    let (w, h) = png_size(source, path)?;
-    let mcmeta = source.read_to_string(&format!("{path}.mcmeta")).ok();
-    let Some(animation) = animation_of(mcmeta.as_deref()) else {
-        return Some(((w, h), false));
-    };
-    Some((
-        strip_frame_size(w, h, Some(&animation)).map_or((w, h), |(fw, fh)| {
-            let side = fw.max(fh);
-            (side, side)
-        }),
-        true,
-    ))
-}
-/// The `files` (in order) whose packed sizes add up to at most `budget` texels. One `pack`
-/// refuses for its size costs nothing, and one that would pass the budget is left out
-/// without charging it, so smaller ones after it still fit. The size gate is `decode_one`'s:
-/// a shadowed default's size (`gui_size`, read from `shadow`, as `decode_one` reads it) when
-/// the file at `named[file]` has one, the packed size otherwise; the charge is the packed size.
-fn within_budget(
-    source: &ResourceSource,
-    shadow: Option<&ResourceSource>,
-    named: &HashMap<String, String>,
-    files: &[&String],
-    budget: u64,
-) -> HashSet<String> {
+/// The `files` (in order) whose sizes add up to at most `budget` texels.
+fn within_budget(source: &ResourceSource, files: &[&String], budget: u64) -> HashSet<String> {
     let mut texels = 0u64;
     files
         .iter()
         .filter(|p| {
-            let ((w, h), animated) = packed_size(source, p).unwrap_or(((0, 0), false));
-            let name = named.get(p.as_str());
-            let particle =
-                name.is_some_and(|n| n.starts_with("particle/") || n.contains(":particle/"));
-            let (gw, gh) = if particle {
-                (0, 0)
-            } else {
-                shadow
-                    .and_then(|s| {
-                        png_size(
-                            s,
-                            &crate::atlas_sources::texture_resource(name?, "textures"),
-                        )
-                    })
-                    .map(|(dw, dh)| {
-                        if animated {
-                            let side = dw.min(dh);
-                            (side, side)
-                        } else {
-                            (dw, dh)
-                        }
-                    })
-                    .filter(|&size| size != (w, h))
-                    .unwrap_or((w, h))
-            };
-            let gui = name.is_some_and(|n| is_gui_sprite(n));
-            let font = name.is_some_and(|n| n.starts_with("font/")) && gw <= MAX_PACKED_WIDTH;
-            if !(gui || font || fits_packed(gw, gh)) {
-                return false;
-            }
-            match texels
-                .checked_add(u64::from(w) * u64::from(h))
-                .filter(|&total| total <= budget)
-            {
-                Some(total) => {
-                    texels = total;
-                    true
-                }
-                None => false,
-            }
+            let (w, h) = png_size(source, p).unwrap_or((0, 0));
+            texels += u64::from(w) * u64::from(h);
+            texels <= budget
         })
         .map(|p| (*p).clone())
         .collect()
@@ -566,92 +452,6 @@ pub fn png_bytes_size(data: &[u8]) -> Option<(u32, u32)> {
     let field = |at: usize| u32::from_be_bytes(header[at..at + 4].try_into().unwrap_or_default());
     Some((field(16), field(20)))
 }
-/// A pack PNG's reader, set to give 8-bit samples, and the zeroed buffer its `next_frame` fills;
-/// an error when the header claims more pixels than any texture it could fill. The PNG reader
-/// trusts the header and leaves this buffer to its caller, so a pack file of a few dozen bytes
-/// could otherwise ask for gigabytes and end the game. The header is checked before `read_info`,
-/// whose own row-size arithmetic trusts it too. Only the pixel count is bounded, by a full
-/// [`MAX_ATLAS_SIZE`] atlas (1 GiB of RGBA): a sheet may be far longer than any texture side
-/// (an animation strip of small frames), so sides are checked on what is cut from it.
-pub(crate) fn read_png<B: AsRef<[u8]>>(
-    bytes: B,
-) -> std::result::Result<(png::Reader<std::io::Cursor<B>>, Vec<u8>), String> {
-    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
-    // As stb_image, which never checks chunk CRCs: packs ship PNGs with wrong ones.
-    decoder.ignore_checksums(true);
-    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-    let (width, height) = decoder
-        .read_header_info()
-        .map_err(|e| e.to_string())?
-        .size();
-    check_png_size(width, height)?;
-    let reader = decoder.read_info().map_err(|e| e.to_string())?;
-    let size = reader
-        .output_buffer_size()
-        .ok_or_else(|| format!("a {width}x{height} PNG exceeds the decoder's limits"))?;
-    Ok((reader, vec![0; size]))
-}
-fn check_png_size(width: u32, height: u32) -> std::result::Result<(), String> {
-    let atlas = u64::from(MAX_ATLAS_SIZE);
-    if u64::from(width) * u64::from(height) > atlas * atlas {
-        return Err(format!(
-            "a {width}x{height} PNG is larger than any texture it could fill"
-        ));
-    }
-    Ok(())
-}
-/// A PNG whose header claims `width` x `height` RGBA pixels and whose image data is empty: a
-/// few dozen bytes that ask a decoder to reserve memory for every claimed pixel.
-#[cfg(test)]
-pub(crate) fn claimed_size_png(width: u32, height: u32) -> Vec<u8> {
-    fn crc32(bytes: &[u8]) -> u32 {
-        let mut crc = !0u32;
-        for &byte in bytes {
-            crc ^= u32::from(byte);
-            for _ in 0..8 {
-                crc = if crc & 1 == 1 {
-                    (crc >> 1) ^ 0xEDB8_8320
-                } else {
-                    crc >> 1
-                };
-            }
-        }
-        !crc
-    }
-    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
-    let mut chunk = |kind: &[u8; 4], data: &[u8]| {
-        png.extend_from_slice(&u32::try_from(data.len()).unwrap().to_be_bytes());
-        let start = png.len();
-        png.extend_from_slice(kind);
-        png.extend_from_slice(data);
-        let crc = crc32(&png[start..]);
-        png.extend_from_slice(&crc.to_be_bytes());
-    };
-    let mut ihdr = [0; 13];
-    ihdr[..4].copy_from_slice(&width.to_be_bytes());
-    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
-    // 8 bits a channel, RGBA, no interlace.
-    ihdr[8] = 8;
-    ihdr[9] = 6;
-    chunk(b"IHDR", &ihdr);
-    // An empty zlib stream.
-    chunk(b"IDAT", &[0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01]);
-    chunk(b"IEND", &[]);
-    png
-}
-/// A real `width` x `height` RGBA PNG, every pixel opaque grey.
-#[cfg(test)]
-pub(crate) fn grey_png(width: u32, height: u32) -> Vec<u8> {
-    let mut encoded = Vec::new();
-    let mut encoder = png::Encoder::new(&mut encoded, width, height);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    let mut writer = encoder.write_header().unwrap();
-    let pixels = [128, 128, 128, 255].repeat(width as usize * height as usize);
-    writer.write_image_data(&pixels).unwrap();
-    writer.finish().unwrap();
-    encoded
-}
 /// A PNG's width and height, from its header alone.
 fn png_size(source: &ResourceSource, path: &str) -> Option<(u32, u32)> {
     png_bytes_size(&source.read_head(path, 24).ok()?)
@@ -665,87 +465,16 @@ fn walk(source: &ResourceSource, directory: &str, out: &mut Vec<String>) {
     );
 }
 fn decode_resource(source: &ResourceSource, name: &str) -> Result<(u32, u32, Vec<u8>)> {
-    decode_cache::decode_cached(&source.read(name)?)
+    decode_bytes(&source.read(name)?)
 }
-fn is_gui_sprite(name: &str) -> bool {
-    name.split_once(':')
-        .map_or(name, |(_, path)| path)
-        .starts_with("gui/")
-}
-
-/// A shelf needs a trailing column and row. Blurred sprites also have a
-/// wrapped texel on each edge, and glyphs occupy the rows after the shelves.
-fn gui_sprite_fits_atlas(w: u32, h: u32, blur: bool) -> bool {
-    let border = if blur { 2 } else { 0 };
-    u64::from(w) + border < u64::from(MAX_ATLAS_SIZE)
-        && u64::from(h) + border + u64::from(GLYPH_ROWS) < u64::from(MAX_ATLAS_SIZE)
-}
-
 /// A packed atlas image: sprite name, size and RGBA pixels.
 type PackedImage = (String, u32, u32, Vec<u8>);
-
-/// `w`x`h` RGBA texels filtered down to `tw`x`th`, each target texel the average of the
-/// source texels whose centres it covers (a 32 texel texture halved averages 2x2 blocks).
-/// Alpha is averaged premultiplied, so a transparent texel does not darken the art's edge.
-pub(crate) fn resample_rgba(pixels: &[u8], w: u32, h: u32, tw: u32, th: u32) -> Vec<u8> {
-    let mut out = Vec::with_capacity((tw * th * 4) as usize);
-    let at = |x: u32, y: u32| {
-        let i = ((y.min(h - 1) * w + x.min(w - 1)) * 4) as usize;
-        [
-            f32::from(pixels[i]),
-            f32::from(pixels[i + 1]),
-            f32::from(pixels[i + 2]),
-            f32::from(pixels[i + 3]),
-        ]
-    };
-    for ty in 0..th {
-        let y0 = ty as f32 * h as f32 / th as f32;
-        let y1 = (ty + 1) as f32 * h as f32 / th as f32;
-        let rows = ((y0.floor() as u32)..(y1.ceil() as u32)).filter(|&y| {
-            let centre = y as f32 + 0.5;
-            centre >= y0 && centre < y1
-        });
-        let rows: Vec<u32> = rows.collect();
-        for tx in 0..tw {
-            let x0 = tx as f32 * w as f32 / tw as f32;
-            let x1 = (tx + 1) as f32 * w as f32 / tw as f32;
-            let (mut sum, mut alpha, mut count) = ([0.0f32; 3], 0.0f32, 0.0f32);
-            for &y in &rows {
-                for x in (x0.floor() as u32)..(x1.ceil() as u32) {
-                    let centre = x as f32 + 0.5;
-                    if centre < x0 || centre >= x1 {
-                        continue;
-                    }
-                    let [r, g, b, a] = at(x, y);
-                    let a = a / 255.0;
-                    sum[0] += r * a;
-                    sum[1] += g * a;
-                    sum[2] += b * a;
-                    alpha += a;
-                    count += 1.0;
-                }
-            }
-            let texel = if alpha > 0.0 {
-                [
-                    (sum[0] / alpha).round() as u8,
-                    (sum[1] / alpha).round() as u8,
-                    (sum[2] / alpha).round() as u8,
-                    (alpha / count.max(1.0) * 255.0).round() as u8,
-                ]
-            } else {
-                [0, 0, 0, 0]
-            };
-            out.extend_from_slice(&texel);
-        }
-    }
-    out
-}
 /// A frame of an animated strip at `x, y`, nearest-resampled to the longer
 /// side of the frame: array layers are square, as `Sprites::load` keeps them
 /// for the world's sprite arrays.
 fn strip_frame(pixels: &[u8], stride: u32, x: u32, y: u32, w: u32, h: u32) -> Vec<u8> {
     let side = w.max(h);
-    let mut out = Vec::with_capacity(side as usize * side as usize * 4);
+    let mut out = Vec::with_capacity((side * side * 4) as usize);
     for row in 0..side {
         let source_row = y + row * h / side;
         for column in 0..side {
@@ -767,33 +496,17 @@ fn first_frame(
     (w, h, pixels): (u32, u32, Vec<u8>),
     animation: Option<&AnimationMetadata>,
 ) -> (u32, u32, Vec<u8>) {
-    match strip_frame_size(w, h, animation) {
-        Some((fw, fh)) => {
-            let side = fw.max(fh);
-            (side, side, strip_frame(&pixels, w, 0, 0, fw, fh))
-        }
-        None => (w, h, pixels),
-    }
-}
-/// The frame `first_frame` cuts from a `w`x`h` strip, or `None` when it keeps the whole image.
-fn strip_frame_size(w: u32, h: u32, animation: Option<&AnimationMetadata>) -> Option<(u32, u32)> {
     let [fw, fh] = animation.map_or([w.min(h) as i32; 2], |meta| {
         meta.frame_size(w as i32, h as i32)
     });
     match (u32::try_from(fw), u32::try_from(fh)) {
-        // A frame whose square no atlas holds keeps the whole image, as frame metadata that
-        // doesn't fit does, rather than ask for gigabytes.
         (Ok(fw), Ok(fh))
-            if fw > 0
-                && fh > 0
-                && w.is_multiple_of(fw)
-                && h.is_multiple_of(fh)
-                && (fw, fh) != (w, h)
-                && crate::sprites::check_frames(fw.max(fh), 1).is_ok() =>
+            if fw > 0 && fh > 0 && w % fw == 0 && h % fh == 0 && (fw, fh) != (w, h) =>
         {
-            Some((fw, fh))
+            let side = fw.max(fh);
+            (side, side, strip_frame(&pixels, w, 0, 0, fw, fh))
         }
-        _ => None,
+        _ => (w, h, pixels),
     }
 }
 /// `image` inside a one-texel border copied from its opposite edges, the
@@ -988,8 +701,426 @@ fn walked_minecraft_texture(name: &str) -> bool {
         .any(|folder| name.starts_with(folder) && name.as_bytes().get(folder.len()) == Some(&b'/'))
 }
 
+/// Sprites the atlas definitions (`atlases/*.json`) add beyond the texture
+/// files already packed: generated ones (`paletted_permutations` such as the
+/// armour trim sprites, `unstitch` regions) and files listed under another id,
+/// such as other namespaces' item textures; and the animated ones' names.
+fn atlas_sprites(root: &ResourceSource, packed: &[PackedImage]) -> (Vec<PackedImage>, Vec<String>) {
+    use crate::atlas_sources::{self, SpriteOrigin, unasked};
+    let have: std::collections::HashSet<&str> = packed.iter().map(|i| i.0.as_str()).collect();
+    let textures = atlas_sources::list_textures(root);
+    // Each new name with its origins in the atlases' order: the first that
+    // loads is the sprite. They load at once (a content pack's atlases list
+    // tens of thousands of files), and come out in the order a load of one
+    // after another would give.
+    let mut names: Vec<(String, Vec<(usize, SpriteOrigin)>)> = Vec::new();
+    let mut slots = std::collections::HashMap::new();
+    let mut order = 0;
+    for (atlas, sources) in atlas_sources::atlases(root) {
+        // The other atlases' renamed files (GUI sprites, particles...) are
+        // looked up by their texture paths here.
+        let item_models = atlas == "minecraft:blocks" || atlas == "minecraft:items";
+        for (id, origin) in atlas_sources::list(&sources, &textures, &mut unasked) {
+            if !item_models && matches!(origin, SpriteOrigin::File(_)) {
+                continue;
+            }
+            let name = id.strip_prefix("minecraft:").unwrap_or(&id).to_owned();
+            if have.contains(name.as_str()) {
+                continue;
+            }
+            // A file under a walked folder is packed under its own name already:
+            // only a renamed one is new. Other namespaces' files (content mods)
+            // are never in those folders, nor are extra directories a pack adds
+            // to the blocks atlas (`custom/...`).
+            if let SpriteOrigin::File(texture) = &origin
+                && texture.strip_prefix("minecraft:") == Some(name.as_str())
+                && walked_minecraft_texture(name.as_str())
+            {
+                continue;
+            }
+            let slot = *slots.entry(name.clone()).or_insert_with(|| {
+                names.push((name, Vec::new()));
+                names.len() - 1
+            });
+            names[slot].1.push((order, origin));
+            order += 1;
+        }
+    }
+    let load = |texture: &str, directory: &str| {
+        decode_resource(root, &atlas_sources::texture_resource(texture, directory)).ok()
+    };
+    let first = |(name, origins): &(String, Vec<(usize, SpriteOrigin)>)| {
+        origins.iter().find_map(|(order, origin)| {
+            let mut animated = false;
+            let image = match origin {
+                SpriteOrigin::File(texture) => {
+                    // Its path under `textures/` in any namespace (a server
+                    // pack's `lobby:item/...` as well as vanilla's).
+                    let path = texture.split_once(':').map_or(texture.as_str(), |(_, p)| p);
+                    let file = atlas_sources::texture_resource(texture, "textures");
+                    decode_resource(root, &file).ok().map(|image| {
+                        // Animated strips keep their first frame and animate, like the
+                        // packed files, under any folder: vanilla animates every sprite of
+                        // these atlases (a server pack's `wynn/...` as well as `item/...`).
+                        let mcmeta = root.read_to_string(&format!("{file}.mcmeta")).ok();
+                        let animation = animation_of(mcmeta.as_deref());
+                        animated = animation.is_some();
+                        if animated || path.starts_with("block/") || path.starts_with("item/") {
+                            first_frame(image, animation.as_ref())
+                        } else {
+                            image
+                        }
+                    })
+                }
+                generated => atlas_sources::generate(generated, &load),
+            };
+            image.map(|(w, h, pixels)| (*order, (name.clone(), w, h, pixels), animated))
+        })
+    };
+    let mut out: Vec<_> = crate::par::par_map(&names, first)
+        .into_iter()
+        .flatten()
+        .collect();
+    out.sort_unstable_by_key(|(order, ..)| *order);
+    let animated = out
+        .iter()
+        .filter(|(.., animated)| *animated)
+        .map(|(_, image, _)| image.0.clone())
+        .collect();
+    (
+        out.into_iter().map(|(_, image, _)| image).collect(),
+        animated,
+    )
+}
+/// Starling's own touch controls (packaging/touch/make.py draws them): a button's sprite and its
+/// `_pressed`, the D-pad's cells and the stick's, as `starling:touch/<name>`.
+const TOUCH_SPRITES: &[(&str, &[u8])] = &[
+    (
+        "custom_blank",
+        include_bytes!("../../horizon-client/assets/touch/custom_blank.png"),
+    ),
+    (
+        "custom_star",
+        include_bytes!("../../horizon-client/assets/touch/custom_star.png"),
+    ),
+    (
+        "custom_star_pressed",
+        include_bytes!("../../horizon-client/assets/touch/custom_star_pressed.png"),
+    ),
+    (
+        "custom_heart",
+        include_bytes!("../../horizon-client/assets/touch/custom_heart.png"),
+    ),
+    (
+        "custom_heart_pressed",
+        include_bytes!("../../horizon-client/assets/touch/custom_heart_pressed.png"),
+    ),
+    (
+        "custom_shield",
+        include_bytes!("../../horizon-client/assets/touch/custom_shield.png"),
+    ),
+    (
+        "custom_shield_pressed",
+        include_bytes!("../../horizon-client/assets/touch/custom_shield_pressed.png"),
+    ),
+    (
+        "custom_pickaxe",
+        include_bytes!("../../horizon-client/assets/touch/custom_pickaxe.png"),
+    ),
+    (
+        "custom_pickaxe_pressed",
+        include_bytes!("../../horizon-client/assets/touch/custom_pickaxe_pressed.png"),
+    ),
+    (
+        "custom_potion",
+        include_bytes!("../../horizon-client/assets/touch/custom_potion.png"),
+    ),
+    (
+        "custom_potion_pressed",
+        include_bytes!("../../horizon-client/assets/touch/custom_potion_pressed.png"),
+    ),
+    (
+        "custom_apple",
+        include_bytes!("../../horizon-client/assets/touch/custom_apple.png"),
+    ),
+    (
+        "custom_apple_pressed",
+        include_bytes!("../../horizon-client/assets/touch/custom_apple_pressed.png"),
+    ),
+    (
+        "custom_home",
+        include_bytes!("../../horizon-client/assets/touch/custom_home.png"),
+    ),
+    (
+        "custom_home_pressed",
+        include_bytes!("../../horizon-client/assets/touch/custom_home_pressed.png"),
+    ),
+    (
+        "custom_flag",
+        include_bytes!("../../horizon-client/assets/touch/custom_flag.png"),
+    ),
+    (
+        "custom_flag_pressed",
+        include_bytes!("../../horizon-client/assets/touch/custom_flag_pressed.png"),
+    ),
+    (
+        "custom_fire",
+        include_bytes!("../../horizon-client/assets/touch/custom_fire.png"),
+    ),
+    (
+        "custom_fire_pressed",
+        include_bytes!("../../horizon-client/assets/touch/custom_fire_pressed.png"),
+    ),
+    (
+        "custom_skull",
+        include_bytes!("../../horizon-client/assets/touch/custom_skull.png"),
+    ),
+    (
+        "custom_skull_pressed",
+        include_bytes!("../../horizon-client/assets/touch/custom_skull_pressed.png"),
+    ),
+    (
+        "custom_crown",
+        include_bytes!("../../horizon-client/assets/touch/custom_crown.png"),
+    ),
+    (
+        "custom_crown_pressed",
+        include_bytes!("../../horizon-client/assets/touch/custom_crown_pressed.png"),
+    ),
+    (
+        "custom_plus",
+        include_bytes!("../../horizon-client/assets/touch/custom_plus.png"),
+    ),
+    (
+        "custom_plus_pressed",
+        include_bytes!("../../horizon-client/assets/touch/custom_plus_pressed.png"),
+    ),
+    (
+        "custom_check",
+        include_bytes!("../../horizon-client/assets/touch/custom_check.png"),
+    ),
+    (
+        "custom_check_pressed",
+        include_bytes!("../../horizon-client/assets/touch/custom_check_pressed.png"),
+    ),
+    (
+        "custom_cross",
+        include_bytes!("../../horizon-client/assets/touch/custom_cross.png"),
+    ),
+    (
+        "custom_cross_pressed",
+        include_bytes!("../../horizon-client/assets/touch/custom_cross_pressed.png"),
+    ),
+    (
+        "custom_music",
+        include_bytes!("../../horizon-client/assets/touch/custom_music.png"),
+    ),
+    (
+        "custom_music_pressed",
+        include_bytes!("../../horizon-client/assets/touch/custom_music_pressed.png"),
+    ),
+    (
+        "attack",
+        include_bytes!("../../horizon-client/assets/touch/attack.png"),
+    ),
+    (
+        "attack_pressed",
+        include_bytes!("../../horizon-client/assets/touch/attack_pressed.png"),
+    ),
+    (
+        "camera",
+        include_bytes!("../../horizon-client/assets/touch/camera.png"),
+    ),
+    (
+        "camera_pressed",
+        include_bytes!("../../horizon-client/assets/touch/camera_pressed.png"),
+    ),
+    (
+        "chat",
+        include_bytes!("../../horizon-client/assets/touch/chat.png"),
+    ),
+    (
+        "chat_pressed",
+        include_bytes!("../../horizon-client/assets/touch/chat_pressed.png"),
+    ),
+    (
+        "command",
+        include_bytes!("../../horizon-client/assets/touch/command.png"),
+    ),
+    (
+        "command_pressed",
+        include_bytes!("../../horizon-client/assets/touch/command_pressed.png"),
+    ),
+    (
+        "debug",
+        include_bytes!("../../horizon-client/assets/touch/debug.png"),
+    ),
+    (
+        "debug_pressed",
+        include_bytes!("../../horizon-client/assets/touch/debug_pressed.png"),
+    ),
+    (
+        "dpad_down",
+        include_bytes!("../../horizon-client/assets/touch/dpad_down.png"),
+    ),
+    (
+        "dpad_down_pressed",
+        include_bytes!("../../horizon-client/assets/touch/dpad_down_pressed.png"),
+    ),
+    (
+        "dpad_left",
+        include_bytes!("../../horizon-client/assets/touch/dpad_left.png"),
+    ),
+    (
+        "dpad_left_pressed",
+        include_bytes!("../../horizon-client/assets/touch/dpad_left_pressed.png"),
+    ),
+    (
+        "dpad_middle",
+        include_bytes!("../../horizon-client/assets/touch/dpad_middle.png"),
+    ),
+    (
+        "dpad_right",
+        include_bytes!("../../horizon-client/assets/touch/dpad_right.png"),
+    ),
+    (
+        "dpad_right_pressed",
+        include_bytes!("../../horizon-client/assets/touch/dpad_right_pressed.png"),
+    ),
+    (
+        "dpad_up",
+        include_bytes!("../../horizon-client/assets/touch/dpad_up.png"),
+    ),
+    (
+        "dpad_up_pressed",
+        include_bytes!("../../horizon-client/assets/touch/dpad_up_pressed.png"),
+    ),
+    (
+        "drop",
+        include_bytes!("../../horizon-client/assets/touch/drop.png"),
+    ),
+    (
+        "drop_pressed",
+        include_bytes!("../../horizon-client/assets/touch/drop_pressed.png"),
+    ),
+    (
+        "inventory",
+        include_bytes!("../../horizon-client/assets/touch/inventory.png"),
+    ),
+    (
+        "inventory_pressed",
+        include_bytes!("../../horizon-client/assets/touch/inventory_pressed.png"),
+    ),
+    (
+        "jump",
+        include_bytes!("../../horizon-client/assets/touch/jump.png"),
+    ),
+    (
+        "jump_pressed",
+        include_bytes!("../../horizon-client/assets/touch/jump_pressed.png"),
+    ),
+    (
+        "offhand",
+        include_bytes!("../../horizon-client/assets/touch/offhand.png"),
+    ),
+    (
+        "offhand_pressed",
+        include_bytes!("../../horizon-client/assets/touch/offhand_pressed.png"),
+    ),
+    (
+        "pause",
+        include_bytes!("../../horizon-client/assets/touch/pause.png"),
+    ),
+    (
+        "pause_pressed",
+        include_bytes!("../../horizon-client/assets/touch/pause_pressed.png"),
+    ),
+    (
+        "pick",
+        include_bytes!("../../horizon-client/assets/touch/pick.png"),
+    ),
+    (
+        "pick_pressed",
+        include_bytes!("../../horizon-client/assets/touch/pick_pressed.png"),
+    ),
+    (
+        "players",
+        include_bytes!("../../horizon-client/assets/touch/players.png"),
+    ),
+    (
+        "players_pressed",
+        include_bytes!("../../horizon-client/assets/touch/players_pressed.png"),
+    ),
+    (
+        "sneak",
+        include_bytes!("../../horizon-client/assets/touch/sneak.png"),
+    ),
+    (
+        "sneak_pressed",
+        include_bytes!("../../horizon-client/assets/touch/sneak_pressed.png"),
+    ),
+    (
+        "stick",
+        include_bytes!("../../horizon-client/assets/touch/stick.png"),
+    ),
+    (
+        "stick_knob",
+        include_bytes!("../../horizon-client/assets/touch/stick_knob.png"),
+    ),
+    (
+        "use",
+        include_bytes!("../../horizon-client/assets/touch/use.png"),
+    ),
+    (
+        "use_pressed",
+        include_bytes!("../../horizon-client/assets/touch/use_pressed.png"),
+    ),
+];
+
+/// The names of [`TOUCH_SPRITES`]: every sprite the touch controls draw.
+pub fn touch_sprite_names() -> impl Iterator<Item = &'static str> {
+    TOUCH_SPRITES.iter().map(|(name, _)| *name)
+}
+
+/// [`TOUCH_SPRITES`] a pack has not drawn already (a pack's `starling:touch/jump` wins).
+fn builtin_touch_sprites(images: &[PackedImage]) -> Vec<PackedImage> {
+    TOUCH_SPRITES
+        .iter()
+        .filter_map(|(name, png)| {
+            let key = format!("starling:gui/sprites/touch/{name}");
+            if images.iter().any(|(k, ..)| *k == key) {
+                return None;
+            }
+            let (w, h, mut pixels) = decode_bytes(png).ok()?;
+            if matches!(*name, "pause" | "inventory") {
+                for pixel in pixels.as_chunks_mut::<4>().0 {
+                    if pixel[0] >= 245 && pixel[1] >= 245 && pixel[2] >= 245 {
+                        pixel[..3].copy_from_slice(&[32, 32, 32]);
+                    }
+                }
+            }
+            Some((key, w, h, pixels))
+        })
+        // A slot for each custom button's own images, whichever it has now.
+        .chain(
+            (0..crate::own_buttons::pressed_slot(crate::own_buttons::SLOTS)).map(|id| {
+                let side = crate::own_buttons::SIZE;
+                let blank = || vec![0; (side * side * 4) as usize];
+                let pixels = crate::own_buttons::load(id).unwrap_or_else(blank);
+                (crate::own_buttons::sprite(id), side, side, pixels)
+            }),
+        )
+        .collect()
+}
+
 /// `MissingTextureAtlasSprite`: what a sprite the atlas lacks draws as.
 pub const MISSING_SPRITE: &str = "horizon/missing";
+
+/// One of [`TOUCH_SPRITES`], as RGBA pixels: a place for a custom button's image to start from.
+pub fn touch_sprite(name: &str) -> Option<Vec<u8>> {
+    let (_, png) = TOUCH_SPRITES.iter().find(|(n, _)| *n == name)?;
+    decode_bytes(png).ok().map(|(_, _, pixels)| pixels)
+}
 
 /// The used width of each Standard Galactic letter (A-Z, a-z) in the
 /// `font/ascii_sga` sheet: one past its last column with a texel that isn't
@@ -1004,7 +1135,7 @@ fn galactic_widths(
     let Some(sheet) = sprites.get("font/ascii_sga") else {
         return widths;
     };
-    let cell = sheet.texels((width, height)).0 / 16;
+    let cell = sheet.w / 16;
     let (px, py) = (
         (sheet.u0 * width as f32) as u32,
         (sheet.v0 * height as f32) as u32,
@@ -1068,19 +1199,6 @@ pub fn dump_atlas(
     }
     fs::write(dir.join(format!("{name}.txt")), list)?;
     Ok(png_path)
-}
-
-/// Whether `name` (`gui/icon_n`) is a LabPBR map of a texture beside it (`gui/icon`) that is
-/// read as one (`read_maps`): the world's sprites own it, so the atlas does not draw it again.
-/// With the maps not read it is an ordinary image like any other.
-fn is_companion_map(root: &ResourceSource, name: &str, read_maps: bool) -> bool {
-    read_maps
-        && name
-            .strip_suffix("_n")
-            .or_else(|| name.strip_suffix("_s"))
-            .is_some_and(|base| {
-                root.contains(&crate::atlas_sources::texture_resource(base, "textures"))
-            })
 }
 
 impl HudAtlas {
@@ -1185,24 +1303,17 @@ impl HudAtlas {
     pub fn build_over(root: &ResourceSource, defaults: &ResourceSource) -> Result<Self> {
         Self::build_over_with_image(root, defaults, false)
     }
-    /// The atlas above, with a slot for a client mod's own image
-    /// Packs the shared HUD atlas, reserving the single-slot `MOD_IMAGE_SPRITE` (`horizon/modimage`)
-    /// only when `mod_image` says a client mod is loaded, native or wasm.
+    /// The atlas above, with a slot for a native mod's own image
+    /// (`horizon/modimage`) only when `mod_image` says a mod is loaded that
+    /// draws one: the slot costs 4 MiB of pixels, so a game without native
+    /// mods holds none of them.
     pub fn build_over_with_image(
         root: &ResourceSource,
         defaults: &ResourceSource,
         mod_image: bool,
     ) -> Result<Self> {
-        let mut atlas = Self::pack(
-            root,
-            defaults,
-            WALKED_TEXTURE_FOLDERS,
-            true,
-            mod_image,
-            None,
-        )?;
+        let mut atlas = Self::pack(root, defaults, WALKED_TEXTURE_FOLDERS, true, mod_image)?;
         pack_text::load_shaders(&mut atlas, root, defaults);
-        atlas.model_shaders = crate::gfx::core_models::ModelShaders::load(root, defaults);
         atlas.sprite_modifiers = std::sync::Arc::new(sprite_modifiers::SpriteModifiers::read(
             root,
             atlas.sprites.keys(),
@@ -1226,7 +1337,7 @@ impl HudAtlas {
             crate::minimap::SIZE as u32,
             Vec::new(),
         ));
-        // A mod's own image (`mod_image`), only when a client mod is loaded.
+        // A mod's own image (native `mod_image`), only when a mod is loaded.
         if mod_image {
             images.push((
                 MOD_IMAGE_SPRITE.into(),
@@ -1278,8 +1389,6 @@ impl HudAtlas {
             width: 1,
             height: 1,
             sprites: HashMap::new(),
-            gui_sprites: HashMap::new(),
-            at_scale_one: HashMap::new(),
             object_skins: HashMap::new(),
             object_skins_revision: Self::next_revision(),
             translucent: HashSet::new(),
@@ -1289,21 +1398,14 @@ impl HudAtlas {
             glint: (Vec::new(), 1, 1),
             glint_armor: (Vec::new(), 1, 1),
             text_shaders: Default::default(),
-            model_shaders: Default::default(),
             lines_shader: None,
             sky_shader: None,
             stars_shader: None,
-            sunrise_shader: None,
-            lightmap_shader: None,
-            blit_shader: None,
-            gui_shader: None,
             sprite_modifiers: Default::default(),
             random_textures: Default::default(),
             emissive: Arc::default(),
             blinks: Default::default(),
             white,
-            dynamic_sprites: HashMap::new(),
-            edition_palette: None,
         })
     }
     /// The boot screen's atlas, before any pack loads: the theme's run-time
@@ -1356,8 +1458,6 @@ impl HudAtlas {
             width,
             height,
             sprites,
-            gui_sprites: HashMap::new(),
-            at_scale_one: HashMap::new(),
             translucent: HashSet::new(),
             flags: HashMap::new(),
             object_skins: HashMap::new(),
@@ -1367,20 +1467,211 @@ impl HudAtlas {
             glint_armor: (vec![0; 4], 1, 1),
             white,
             text_shaders: Default::default(),
-            model_shaders: Default::default(),
             lines_shader: None,
             sky_shader: None,
             stars_shader: None,
-            sunrise_shader: None,
-            lightmap_shader: None,
-            blit_shader: None,
-            gui_shader: None,
             sprite_modifiers: Default::default(),
             random_textures: Default::default(),
             emissive: Default::default(),
             blinks: Default::default(),
-            dynamic_sprites: HashMap::new(),
-            edition_palette: None,
+        }
+    }
+    /// Pack against a skyline so space below shorter neighbours stays usable.
+    /// Pixel UI must not be reduced merely because tall shelves leave gaps.
+    #[cfg(any(target_os = "android", test))]
+    fn mobile_layout(images: &[PackedImage], maximum: u32) -> Result<(u32, Vec<(u32, u32)>, u32)> {
+        let width = maximum.min(4096);
+        // [x, occupied height, segment width]. Segments cover the complete width.
+        let mut skyline = vec![[0u32, 0, width]];
+        let mut placements = Vec::with_capacity(images.len());
+        let mut bottom = 0;
+        for (_, w, h, _) in images {
+            let (rw, rh) = (w + 1, h + 1);
+            let mut best: Option<(u32, u32, usize, u32)> = None;
+            for (i, node) in skyline.iter().enumerate() {
+                let x = node[0];
+                if x + rw > width {
+                    continue;
+                }
+                let (mut left, mut y, mut j) = (rw, 0, i);
+                while left > 0 {
+                    y = y.max(skyline[j][1]);
+                    left = left.saturating_sub(skyline[j][2]);
+                    j += 1;
+                }
+                let candidate = (y + rh, x, i, y);
+                if best.is_none_or(|previous| candidate < previous) {
+                    best = Some(candidate);
+                }
+            }
+            let Some((top, x, index, y)) = best else {
+                return Err("A GUI texture exceeds the mobile atlas width".into());
+            };
+            if top + GLYPH_ROWS > maximum {
+                return Err(format!(
+                    "GUI atlas needs {} rows; adapter permits {maximum}",
+                    top + GLYPH_ROWS
+                )
+                .into());
+            }
+            placements.push((x, y));
+            bottom = bottom.max(top);
+            let end = x + rw;
+            skyline.insert(index, [x, top, rw]);
+            let j = index + 1;
+            while j < skyline.len() && skyline[j][0] < end {
+                let covered = end - skyline[j][0];
+                if covered < skyline[j][2] {
+                    skyline[j][0] += covered;
+                    skyline[j][2] -= covered;
+                    break;
+                }
+                skyline.remove(j);
+            }
+            let mut j = 0;
+            while j + 1 < skyline.len() {
+                if skyline[j][1] == skyline[j + 1][1] {
+                    skyline[j][2] += skyline[j + 1][2];
+                    skyline.remove(j + 1);
+                } else {
+                    j += 1;
+                }
+            }
+        }
+        Ok((width, placements, bottom))
+    }
+    /// Fit static sprites to a small adapter without shrinking pixel icons, glyphs or dynamic
+    /// map/skin/GUI slots. Terrain uses separate texture arrays and is unchanged.
+    #[cfg(any(target_os = "android", test))]
+    fn fit_mobile_atlas(
+        images: &mut [PackedImage],
+        gui_sizes: &mut HashMap<String, (u32, u32)>,
+        flags: &HashMap<String, TextureFlags>,
+        limit: u32,
+    ) -> Result<()> {
+        loop {
+            let mut dimensions: Vec<PackedImage> = images
+                .iter()
+                .map(|(name, w, h, _)| {
+                    let border = if flags.get(name).is_some_and(|f| f.blur) {
+                        2
+                    } else {
+                        0
+                    };
+                    (name.clone(), w + border, h + border, Vec::new())
+                })
+                .collect();
+            dimensions.sort_by(|a, b| b.2.cmp(&a.2).then(b.1.cmp(&a.1)));
+            match Self::layout(&dimensions, limit) {
+                Ok(_) => return Ok(()),
+                Err(error) => {
+                    // The interface's own textures wait until the rest is as small as it goes:
+                    // a phone whose GPU takes 4096 and whose default resources need 4108 rows
+                    // (the PowerVR GE8322) then fits them, instead of losing its packs.
+                    let mut changed = false;
+                    for interface in [false, true] {
+                        for (name, w, h, rgba) in images.iter_mut() {
+                            // Never the glyphs, and never the slots written at run time
+                            // (`slots`, all under `horizon/`), whose size is their own.
+                            if name.contains("font/")
+                                || name.starts_with("horizon/")
+                                || (*w).max(*h) <= SMALLEST_SHRUNK_SIDE
+                                || rgba.len() < (*w as usize * *h as usize * 4)
+                            {
+                                continue;
+                            }
+                            if (name.starts_with("gui/") || name.starts_with("ui/")) != interface {
+                                continue;
+                            }
+                            // Keep original GUI units and normalized UVs. Runtime patches
+                            // retain their full-size slots, so no coordinate remapping occurs.
+                            gui_sizes.entry(name.clone()).or_insert((*w, *h));
+                            let (old_w, old_h) = (*w, *h);
+                            *w = (*w / 2).max(1);
+                            *h = (*h / 2).max(1);
+                            let mut smaller = Vec::with_capacity((*w * *h * 4) as usize);
+                            for y in 0..*h {
+                                for x in 0..*w {
+                                    let at =
+                                        ((y * old_h / *h * old_w + x * old_w / *w) * 4) as usize;
+                                    smaller.extend_from_slice(&rgba[at..at + 4]);
+                                }
+                            }
+                            *rgba = smaller;
+                            changed = true;
+                        }
+                        if changed {
+                            log::info!(
+                                "Reduced {} atlas sprites to fit the adapter's {limit}px texture limit",
+                                if interface { "interface" } else { "non-UI" }
+                            );
+                            break;
+                        }
+                    }
+                    if !changed {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+    }
+
+    /// `layout_leaving_out`, but when the images still don't fit (a small GPU: the PowerVR GE8320
+    /// takes 4096x4096 and the default resources need 4096x5120), with the largest at half size,
+    /// then the largest of what is left, until they do. A sprite's `Rect` keeps its size in
+    /// `full_sizes` and draws the same, with fewer texels. What is written or read by the texel
+    /// keeps its size: the run-time slots, the fonts, and the sprites with a wrapped border.
+    fn layout_within(
+        images: &mut Vec<PackedImage>,
+        animated: &mut Vec<String>,
+        extras: &HashSet<String>,
+        bordered: &HashSet<String>,
+        max: u32,
+        full_sizes: &mut HashMap<String, (u32, u32)>,
+    ) -> Result<(u32, Vec<(u32, u32)>, u32)> {
+        let shrinks = |name: &str| {
+            !name.starts_with("horizon/")
+                && !name.contains("font/")
+                && name != MISSING_SPRITE
+                && !bordered.contains(name)
+        };
+        loop {
+            let error = match Self::layout_leaving_out(images, animated, extras, max) {
+                Ok(layout) => return Ok(layout),
+                Err(error) => error,
+            };
+            let largest = |gui: bool| {
+                images
+                    .iter()
+                    .filter(|i| shrinks(&i.0) && i.0.contains("gui/") == gui)
+                    .map(|i| i.1.max(i.2))
+                    .max()
+                    .unwrap_or(0)
+            };
+            // The interface last, once the rest is down to this: the logo shows it the most.
+            let world = largest(false);
+            let world_first = world > INTERFACE_WAITS_FOR_SIDE;
+            let side = if world_first {
+                world
+            } else {
+                world.max(largest(true))
+            };
+            if side < SMALLEST_SHRUNK_SIDE {
+                return Err(error);
+            }
+            for image in images.iter_mut() {
+                if shrinks(&image.0)
+                    && image.1.max(image.2) == side
+                    && !(world_first && image.0.contains("gui/"))
+                {
+                    full_sizes
+                        .entry(image.0.clone())
+                        .or_insert((image.1, image.2));
+                    *image = halved(image);
+                }
+            }
+            images.sort_by(|a, b| b.2.cmp(&a.2).then(b.1.cmp(&a.1)));
+            log::warn!("the atlas does not fit {max}x{max}: {side} px textures at half size");
         }
     }
     /// Shelf placements of `images` (tallest first) in the narrowest atlas
@@ -1394,6 +1685,10 @@ impl HudAtlas {
     /// room: a pack of thousands of mixed sizes (server packs with custom
     /// items) fits where the shelves' ragged ends would not.
     fn layout(images: &[PackedImage], max: u32) -> Result<(u32, Vec<(u32, u32)>, u32)> {
+        #[cfg(target_os = "android")]
+        if max <= 4096 {
+            return Self::mobile_layout(images, max);
+        }
         let mut width = 4096.min(max);
         loop {
             let wide_enough = images.iter().all(|i| i.1 < width);
@@ -1444,18 +1739,13 @@ impl HudAtlas {
         (placements, glyph_region)
     }
     /// Pack the textures under these folders of `textures/`, and for the
-    /// `full` atlas the generated sprites and the run-time slots too, within
-    /// `atlas_limit_override` texels a side when one is given (a test's
-    /// explicit limit), otherwise the GPU's texture limit, at most
-    /// [`MAX_ATLAS_SIZE`]: the device is awaited only once the threaded
-    /// decoding below is done, so decoding runs beside the GPU opening.
+    /// `full` atlas the generated sprites and the run-time slots too.
     fn pack(
         root: &ResourceSource,
         defaults: &ResourceSource,
         folders: &[&str],
         full: bool,
         mod_image: bool,
-        atlas_limit_override: Option<u32>,
     ) -> Result<Self> {
         let textures = "assets/minecraft/textures";
         let mut files = Vec::new();
@@ -1476,10 +1766,9 @@ impl HudAtlas {
             .into_iter()
             .filter(|namespace| namespace != "minecraft")
         {
-            for folder in ["entity", "mob_effect", "particle", "gui", "painting"] {
+            for folder in ["entity", "mob_effect", "particle", "gui"] {
                 if ((folder == "entity" || folder == "mob_effect") && folders.contains(&folder))
                     || (folder == "particle" && folders.contains(&"particle"))
-                    || (folder == "painting" && folders.contains(&"painting"))
                     || (folder == "gui" && full)
                 {
                     walk(
@@ -1491,48 +1780,21 @@ impl HudAtlas {
             }
         }
         files.retain(|p| !menu_pictures::menu_picture_only(p));
-        // OptiFine random entity variants and custom entity models' textures, under the names
-        // their scans give them (those outside `textures/` are `<ns>:optifine/...`). Every
-        // extra base texture comes first, so a companion beside any of them pairs the same
-        // way: a CEM texture's `_e` and `_blink` beside it, and its blink frames' own `_e`.
+        // OptiFine random entity variants, under the names their scan gives them (those
+        // outside `textures/` are `<ns>:optifine/random/...`).
         let random_textures = if folders.contains(&"entity") {
             horizon_optifine::random_textures::RandomTextures::scan(root)
         } else {
             Default::default()
         };
-        // The PNGs beside a `.jem` under `optifine/cem/` or `emf/cem/`: no `textures/` walk
-        // reaches them, and a model's own texture is one the atlas has to pack.
-        let cem_files: Vec<(String, String)> = if folders.contains(&"entity") {
-            horizon_optifine::cem::files::texture_files(root)
-        } else {
-            Vec::new()
-        };
-        let extra_bases: Vec<(String, String)> = random_textures
-            .files()
-            .map(|(file, name)| (file.to_owned(), name.to_owned()))
-            .chain(cem_files.iter().cloned())
-            .collect();
-        let mut blinks = if folders.contains(&"entity") {
+        let blinks = if folders.contains(&"entity") {
             horizon_optifine::blink::Blinks::scan(root, &random_textures)
         } else {
             Default::default()
         };
-        if folders.contains(&"entity") {
-            blinks.pair_beside(
-                root,
-                extra_bases
-                    .iter()
-                    .map(|(file, name)| (file.as_str(), name.as_str())),
-            );
-        }
         let emissive = std::sync::Arc::new(if folders.contains(&"entity") {
             let mut e = horizon_optifine::emissive::Emissive::scan(root, &random_textures);
-            let paired: Vec<(&str, &str)> = extra_bases
-                .iter()
-                .map(|(file, name)| (file.as_str(), name.as_str()))
-                .chain(blinks.files())
-                .collect();
-            e.pair_beside(root, paired.into_iter());
+            e.pair_beside(root, blinks.files());
             e
         } else {
             Default::default()
@@ -1540,55 +1802,45 @@ impl HudAtlas {
         let mut named: HashMap<String, String> = HashMap::new();
         let extra = random_textures
             .files()
-            .chain(
-                cem_files
-                    .iter()
-                    .map(|(file, name)| (file.as_str(), name.as_str())),
-            )
             .chain(emissive.files())
             .chain(blinks.files());
         for (file, name) in extra {
             named.insert(file.to_owned(), name.to_owned());
         }
-        // A companion the scans paired budgets with the overlays, never as a model texture.
-        let companions: HashSet<String> = emissive
-            .files()
-            .chain(blinks.files())
-            .map(|(file, _)| file.to_owned())
-            .collect();
-        let cem_textures = cem_base_textures(&cem_files, &companions);
-        // The layer `root` resolves over: `decode_one` reads a shadowed texture's
-        // default size there, and the budget gate reads the same one.
-        let shadow = if defaults.same_generation(root) {
-            root.underlay()
-        } else {
-            Some(defaults)
-        };
         if !named.is_empty() {
-            // A pack's variants and model textures can't grow the shared atlas past what a GPU
-            // takes: every one (those beside their texture too) counts, the random variants
-            // before the model textures and both before overlays and blink frames, by name
-            // within each; those past the budget stay out (their mobs wear the texture itself),
-            // not the whole pack.
-            let mut kept = budgeted(
-                root,
-                shadow,
-                &named,
-                named.keys(),
-                &companions,
-                &cem_textures,
-                RANDOM_TEXELS,
-            );
-            // A dropped texture takes its companions with it, walked and named alike: nothing
-            // would draw an overlay or a blink frame of a texture the atlas left out.
-            let orphans = orphaned_companions(&named, &companions, &kept, &emissive.suffix);
-            kept.retain(|p| !orphans.contains(p));
+            // A pack's variants can't grow the shared atlas past what a GPU takes: every variant
+            // (those beside their texture too) counts, in name order, and those past the budget
+            // stay out (their mobs wear the texture itself), not the whole pack.
+            // Overlays and blink frames only after every variant.
+            let overlays: HashSet<String> = emissive
+                .files()
+                .chain(blinks.files())
+                .map(|(f, _)| f.to_owned())
+                .collect();
+            let kept = budgeted(root, named.keys(), &overlays, RANDOM_TEXELS);
             if kept.len() < named.len() {
                 log::warn!(
-                    "{} entity textures left out of the atlas: too big, or past its budget",
+                    "{} random entity textures left out of the atlas: past its budget",
                     named.len() - kept.len()
                 );
             }
+            // A dropped variant beside its texture takes its walked overlay and blink frames
+            // (and theirs) with it: nothing would draw them.
+            let png = format!("{}.png", emissive.suffix);
+            let png = png.as_str();
+            let orphans: HashSet<String> = named
+                .keys()
+                .filter(|p| !kept.contains(*p))
+                .filter_map(|p| p.strip_suffix(".png").map(str::to_owned))
+                .flat_map(|stem| {
+                    ["", "_blink", "_blink2"]
+                        .into_iter()
+                        .flat_map(move |frame| {
+                            [format!("{stem}{frame}.png"), format!("{stem}{frame}{png}")]
+                        })
+                })
+                .filter(|p| !named.contains_key(p))
+                .collect();
             files.retain(|p| (!named.contains_key(p) || kept.contains(p)) && !orphans.contains(p));
             // Those beside their texture are walked already.
             let walked: HashSet<&String> = files.iter().collect();
@@ -1609,7 +1861,6 @@ impl HudAtlas {
             Option<(u32, u32)>,
             bool,
             Option<Box<Maps>>,
-            bool,
         );
         let decode_one = |path: &String| -> Option<Decoded> {
             let name = if let Some(name) = named.get(path) {
@@ -1625,68 +1876,27 @@ impl HudAtlas {
                 }
             };
             // LabPBR's maps beside a texture are the world's (sprites.rs), not images to draw.
-            // Only while they are read: otherwise the names are ordinary images.
-            if is_companion_map(root, &name, read_maps) {
+            if let Some(base) = name.strip_suffix("_n").or_else(|| name.strip_suffix("_s"))
+                && root.contains(&crate::atlas_sources::texture_resource(base, "textures"))
+            {
                 return None;
             }
-            // A texture the pack cannot decode keeps the default it shadows: the
-            // player skin whose file fails keeps the first-person arm drawable
-            // (#15523), as vanilla draws the default skin there. The default is the
-            // same resource read from `defaults`, and an mcmeta comes with whichever
-            // source the image came from. A caller that layers packs over the game's
-            // own resources passes the resolved overlay as its own `defaults`, as both
-            // production call sites do: the default is then the layer that overlay was
-            // resolved over (`ResourceSource::underlay`), not the broken file again.
-            let gui = is_gui_sprite(&name);
-            let decode = |source: &ResourceSource, path: &str| -> Result<_> {
-                let image = decode_resource(source, path)?;
-                let mcmeta = source.read_to_string(&format!("{path}.mcmeta")).ok();
-                let animation = animation_of(mcmeta.as_deref());
-                // A still sprite keeps its whole image, whatever its folder or shape.
-                let frames = animation.is_some();
-                let (w, h, pixels) = if frames {
-                    first_frame(image, animation.as_ref())
-                } else {
-                    image
-                };
-                let flags = mcmeta.as_deref().and_then(TextureFlags::from_mcmeta);
-                if gui && !gui_sprite_fits_atlas(w, h, flags.as_ref().is_some_and(|f| f.blur)) {
-                    return Err(format!("{w}x{h} cannot fit the shared atlas").into());
-                }
-                Ok(((w, h, pixels), flags, frames, animation.is_some()))
+            let image = decode_resource(root, path)
+                .map_err(|e| log::warn!("skipped GUI texture {}: {e}", path))
+                .ok()?;
+            let mcmeta = root.read_to_string(&format!("{path}.mcmeta")).ok();
+            let animation = animation_of(mcmeta.as_deref());
+            // An animated strip keeps its first frame.
+            let frames =
+                animation.is_some() || name.starts_with("block/") || name.starts_with("item/");
+            let (w, h, pixels) = if frames {
+                first_frame(image, animation.as_ref())
+            } else {
+                image
             };
-            let (source, path, decoded, defaulted) = match decode(root, path) {
-                Ok(decoded) => (root, path.clone(), decoded, false),
-                Err(e) => {
-                    let shadowed = crate::atlas_sources::texture_resource(&name, "textures");
-                    match shadow
-                        .and_then(|source| decode(source, &shadowed).ok().map(|d| (source, d)))
-                    {
-                        Some((source, decoded)) => {
-                            log::warn!("GUI texture {path}: {e}; used the default's {name}");
-                            (source, shadowed, decoded, true)
-                        }
-                        None => {
-                            log::warn!("skipped GUI texture {path}: {e}");
-                            return None;
-                        }
-                    }
-                }
-            };
-            let ((w, h, pixels), flags, frames, animated) = decoded;
-            // The default texture's size, when a pack's differs from it. A sprite
-            // that fell back to the default is at that size already: the broken
-            // file's header must not give it another one. Read the layer the
-            // pack resolved over (`shadow`, as the decode fallback does): the
-            // callers pass the resolved overlay itself as `defaults`, so
-            // `defaults` would answer a replaced texture with the pack's own
-            // file and a hi-res pack would draw its pixel size everywhere.
+            // The default texture's size, when a pack's differs from it.
             let gui_size = png_size(
-                if defaulted {
-                    source
-                } else {
-                    shadow.unwrap_or(defaults)
-                },
+                defaults,
                 &crate::atlas_sources::texture_resource(&name, "textures"),
             )
             .map(|(dw, dh)| {
@@ -1694,6 +1904,8 @@ impl HudAtlas {
                 if frames { (side, side) } else { (dw, dh) }
             })
             .filter(|&size| size != (w, h));
+            let flags = mcmeta.as_deref().and_then(TextureFlags::from_mcmeta);
+            let animated = frames && animation.is_some();
             // Vanilla particle atlases accept sprites of any size.
             let particle = name.starts_with("particle/") || name.contains(":particle/");
             let (gw, gh) = if particle {
@@ -1709,15 +1921,17 @@ impl HudAtlas {
                     maps.iter().any(Option::is_some).then(|| Box::new(maps))
                 })
                 .flatten();
-            let font = name.starts_with("font/") && gw <= MAX_PACKED_WIDTH;
-            (gui || font || fits_packed(gw, gh)).then_some((
-                (name, w, h, pixels),
-                flags,
-                gui_size,
-                animated,
-                maps,
-                gui && defaulted,
-            ))
+            (gw <= 1024
+                && (gh <= 512
+                    || matches!(
+                        name.as_str(),
+                        "gui/title/background/panorama_0"
+                            | "gui/title/background/panorama_2"
+                            | "gui/title/background/panorama_3"
+                            | "gui/presets/isles"
+                    )
+                    || name.starts_with("font/")))
+            .then_some(((name, w, h, pixels), flags, gui_size, animated, maps))
         };
         let threads = std::thread::available_parallelism().map_or(2, |n| n.get());
         let chunk = files.len().div_ceil(threads).max(1);
@@ -1736,11 +1950,9 @@ impl HudAtlas {
         let mut flags = HashMap::new();
         let mut gui_sizes = HashMap::new();
         let mut animated: Vec<String> = Vec::new();
-        let mut animated_sources: HashMap<String, String> = HashMap::new();
         let mut images: Vec<PackedImage> = Vec::with_capacity(decoded.len());
         let mut maps: HashMap<String, Box<Maps>> = HashMap::new();
-        let mut default_gui_animations = HashSet::new();
-        for (image, image_flags, gui_size, is_animated, image_maps, default_gui) in decoded {
+        for (image, image_flags, gui_size, is_animated, image_maps) in decoded {
             if let Some(m) = image_maps {
                 maps.insert(image.0.clone(), m);
             }
@@ -1751,38 +1963,15 @@ impl HudAtlas {
                 gui_sizes.insert(image.0.clone(), size);
             }
             if is_animated {
-                if default_gui {
-                    default_gui_animations.insert(image.0.clone());
-                }
                 animated.push(image.0.clone());
             }
             images.push(image);
         }
         let mut cit_names = HashSet::new();
-        let mut gui_sprite_keys = HashMap::new();
         if full {
-            let more = gui_sprite::atlas_sprites(root, &images, true);
-            images.extend(more.images);
-            animated.extend(more.animated);
-            animated_sources = more.animated_sources;
-            gui_sprite_keys = more.gui_sprites;
-            // A generated sprite keeps the generation the pack resolved over as
-            // its logical size, as a walked file's gui_size does: the pack's
-            // own hi-res source (a paletted permutation's palette, a renamed
-            // texture) is no logical size. The defaults' own generation names
-            // every sprite they generate; a sprite only the pack generates
-            // keeps its own size.
-            let generation = if defaults.same_generation(root) {
-                root.underlay()
-            } else {
-                Some(defaults)
-            };
-            if let Some(generation) = generation {
-                let default_generated = gui_sprite::atlas_sprites(generation, &[], false);
-                for (name, w, h, _) in default_generated.images {
-                    gui_sizes.entry(name).or_insert((w, h));
-                }
-            }
+            let (more, more_animated) = atlas_sprites(root, &images);
+            images.extend(more);
+            animated.extend(more_animated);
             for (image, image_flags, is_animated) in cit_sprites(root, &images) {
                 cit_names.insert(image.0.clone());
                 if let Some(f) = image_flags {
@@ -1794,36 +1983,79 @@ impl HudAtlas {
                 images.push(image);
             }
         }
+        // Downloaded Android controls can arrive after horizon-data.bin was built.
+        // Read this small overlay from disk too, without walking every prepared asset.
+        if full {
+            let mut existing: HashSet<String> = images.iter().map(|i| i.0.clone()).collect();
+            for (base, folder, prefix) in [
+                (root, "assets/minecraft/textures/gui/bedrock", "gui/bedrock"),
+                (
+                    root,
+                    "assets/starling/textures/gui/sprites/touch",
+                    "starling:gui/sprites/touch",
+                ),
+                (
+                    defaults,
+                    "assets/minecraft/textures/gui/bedrock",
+                    "gui/bedrock",
+                ),
+                (
+                    defaults,
+                    "assets/starling/textures/gui/sprites/touch",
+                    "starling:gui/sprites/touch",
+                ),
+            ] {
+                let dir = format!("{folder}/");
+                for file in base.list(&dir) {
+                    let Some(stem) = file
+                        .strip_prefix(&dir)
+                        .and_then(|relative| relative.strip_suffix(".png"))
+                    else {
+                        continue;
+                    };
+                    let name = format!("{prefix}/{stem}");
+                    // From the disk: downloaded after the folder's data file was written.
+                    if !existing.contains(&name)
+                        && let Ok(bytes) = base.read_loose(&file)
+                        && let Ok((w, h, pixels)) = decode_bytes(&bytes)
+                    {
+                        existing.insert(name.clone());
+                        images.push((name, w, h, pixels));
+                    }
+                }
+            }
+        }
+        #[cfg(target_os = "android")]
+        if full {
+            log::info!(
+                "Android control atlas: {} original textures (root {:?}, defaults {:?})",
+                images
+                    .iter()
+                    .filter(|i| i.0.starts_with("gui/bedrock/"))
+                    .count(),
+                root,
+                defaults
+            );
+        }
+        // The menus' atlas too: the touch layout editor works before a world.
+        let touch = builtin_touch_sprites(&images);
+        images.extend(touch);
+        images.extend(android_utility_sprites(&images));
         // The title screen's "JAVA EDITION" banner reads "RUST EDITION".
-        // Without horizon-extras the original static banner is retained; with it, the
-        // live overlay is also disabled when a pack claims LIVE_SPRITE.
-        let extras_enabled =
-            crate::options_ui::HORIZON_EXTRAS.load(std::sync::atomic::Ordering::Relaxed);
-        let live_edition = extras_enabled
-            && !images
-                .iter()
-                .any(|i| i.0 == crate::title_edition::LIVE_SPRITE);
-        let edition_palette = if extras_enabled
-            && let Some(edition) = images
-                .iter_mut()
-                .find(|i| i.0 == crate::title_edition::SPRITE)
-            && let Some((pixels, palette)) =
-                crate::title_edition::rust_edition_with_palette(edition.1, edition.2, &edition.3)
+        if let Some(edition) = images
+            .iter_mut()
+            .find(|i| i.0 == crate::title_edition::SPRITE)
+            && let Some(pixels) =
+                crate::title_edition::rust_edition(edition.1, edition.2, &edition.3)
         {
             edition.3 = pixels;
-            live_edition.then_some(palette)
-        } else {
-            None
-        };
-        if edition_palette.is_some() {
-            images.push((
-                crate::title_edition::LIVE_SPRITE.into(),
-                crate::title_edition::LIVE_WIDTH as u32,
-                crate::title_edition::LIVE_HEIGHT as u32,
-                Vec::new(),
-            ));
         }
         images.push(("horizon/white".into(), 4, 4, vec![255; 64]));
+        // The main menu's Mods button, unless a pack brought its own icon.
+        let mods_icon = crate::mods_screen::icon_image();
+        if !images.iter().any(|i| i.0 == mods_icon.0) {
+            images.push(mods_icon);
+        }
         // The controller's art, unless a pack brought its own (walked above, as a mod's GUI
         // textures are).
         for image in crate::pad_glyph::images().chain(crate::mark_sprite::image()) {
@@ -1831,11 +2063,6 @@ impl HudAtlas {
                 images.push(image);
             }
         }
-        // The controller art filtered to the size a view at GUI scale 1 draws it (the
-        // sprite a pack replaces included): the packed art is twice that, and nearest
-        // sampling halves it at scale 1, dropping the thin strokes of a pack's art.
-        let (scale_one, scale_one_names) = crate::pad_glyph::scale_one_images(&images, &animated);
-        images.extend(scale_one);
         if full {
             // Official Recipes artwork from Just Enough Items, under MIT.
             for (name, png) in crate::jei_sprites::SPRITES {
@@ -1843,7 +2070,21 @@ impl HudAtlas {
                 images.push((format!("horizon/jei/{name}"), width, height, rgba));
             }
             Self::slots(&mut images, crate::trims::slot_size(root), mod_image);
-            images.push((MISSING_SPRITE.into(), 16, 16, missing_image()));
+            // MissingTextureAtlasSprite.generateMissingImage: 16x16, magenta
+            // and black quarters.
+            let missing = (0..256)
+                .flat_map(|i| match (i / 16 < 8) ^ (i % 16 < 8) {
+                    true => [248, 0, 248, 255],
+                    false => [0, 0, 0, 255],
+                })
+                .collect();
+            images.push((MISSING_SPRITE.into(), 16, 16, missing));
+        }
+        let limit = atlas_limit();
+        let mut full_sizes = HashMap::new();
+        #[cfg(target_os = "android")]
+        if limit < MAX_ATLAS_SIZE {
+            Self::fit_mobile_atlas(&mut images, &mut full_sizes, &flags, limit)?;
         }
         // Blurred sprites are sampled linearly in the atlas (screen.wgsl): a
         // border wrapped from their own edges keeps the filter off their
@@ -1861,85 +2102,28 @@ impl HudAtlas {
             images.push(("horizon/recipes/settings".to_owned(), width, height, rgba));
         }
         images.sort_by(|a, b| b.2.cmp(&a.2).then(b.1.cmp(&a.1)));
-        // Only now, once the threaded decoding above is done, wait for the
-        // device (as block-texture planning does), so the atlas is laid out
-        // for the GPU it will be uploaded to without serializing decoding
-        // behind the GPU opening. An explicit limit (a test's) needs no wait.
-        let atlas_limit = atlas_limit_override.unwrap_or_else(|| {
-            crate::gfx::await_adapter();
-            atlas_limit()
-        });
-        let (width, placements, glyph_region) =
-            Self::layout_leaving_out(&mut images, &mut animated, &cit_names, atlas_limit)
-                .or_else(|error| -> Result<_> {
-                    let models = reducible_model_sprites(root, &images, &bordered);
-                    let reduced = Self::layout_reducing_models(
-                        &mut images,
-                        &mut gui_sizes,
-                        &models,
-                        atlas_limit,
-                    );
-                    let layout = match reduced {
-                        Ok(layout) => layout,
-                        Err(_) => {
-                            let (keep, bitmap_fonts) =
-                                full_size_sprites(root, &images, &bordered);
-                            let capped = Self::layout_capping_mod_textures(
-                                &mut images,
-                                &mut gui_sizes,
-                                &keep,
-                                &mod_namespaces(),
-                                atlas_limit,
-                            );
-                            match capped {
-                                Ok(layout) => {
-                                    log::warn!(
-                                        "reduced the resolution of mods' HUD textures to keep the resource packs: {error}"
-                                    );
-                                    return Ok(layout);
-                                }
-                                Err(_) => {
-                                    match Self::layout_reducing_hires(
-                                        &mut images,
-                                        &gui_sizes,
-                                        atlas_limit,
-                                    ) {
-                                        Ok(layout) => {
-                                            log::warn!(
-                                                "reduced the pack's high-resolution sprites toward their logical sizes to keep the resource pack: {error}"
-                                            );
-                                            return Ok(layout);
-                                        }
-                                        Err(_hires_error) => {
-                                            let layout = Self::layout_halving(
-                                                &mut images,
-                                                &mut gui_sizes,
-                                                &bordered,
-                                                &keep,
-                                                &bitmap_fonts,
-                                                atlas_limit,
-                                            )?;
-                                            log::warn!(
-                                                "halved the larger HUD sprites to fit a {atlas_limit}x{atlas_limit} atlas and keep the resource pack: {error}"
-                                            );
-                                            return Ok(layout);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    };
-                    log::warn!(
-                        "reduced HUD model texture resolution to keep the resource pack: {error}"
-                    );
-                    Ok(layout)
-                })?;
+        let (width, placements, glyph_region) = Self::layout_within(
+            &mut images,
+            &mut animated,
+            &cit_names,
+            &bordered,
+            limit,
+            &mut full_sizes,
+        )
+        .or_else(|error| -> Result<_> {
+            let models = reducible_model_sprites(root, &images, &bordered);
+            let layout =
+                Self::layout_reducing_models(&mut images, &mut gui_sizes, &models, MAX_ATLAS_SIZE)?;
+            log::warn!("reduced HUD model texture resolution to keep the resource pack: {error}");
+            Ok(layout)
+        })?;
         // A multiple of 1024 rather than a power of two: the default resources
         // need 4096x5120 (8192 rows before), Faithful 32x 4096x12288 (16384).
-        let height = (glyph_region + GLYPH_ROWS).next_multiple_of(1024);
+        let height = (glyph_region + GLYPH_ROWS)
+            .next_multiple_of(1024)
+            .min(limit);
         let mut pixels = vec![0u8; (width * height * 4) as usize];
         let mut sprites = HashMap::new();
-        let mut at_scale_one = HashMap::new();
         let mut translucent = HashSet::new();
         for ((name, w, h, data), (px, py)) in images.iter().zip(placements) {
             if data
@@ -1959,29 +2143,27 @@ impl HudAtlas {
             }
             let b = u32::from(bordered.contains(name));
             let (px, py, w, h) = (px + b, py + b, w - 2 * b, h - 2 * b);
-            // A sprite's logical size is its rect's: the region the UVs cover,
-            // past the wrapped border, whatever the default named.
-            let (gw, gh) = gui_sizes.get(name).copied().unwrap_or((w, h));
-            let rect = Rect {
-                u0: px as f32 / width as f32,
-                v0: py as f32 / height as f32,
-                u1: (px + w) as f32 / width as f32,
-                v1: (py + h) as f32 / height as f32,
-                w: gw,
-                h: gh,
-            };
-            // The scale-1 copy is kept apart from `sprites`: only the glyph that draws
-            // it looks it up, and nothing else may take it for a texture of its own.
-            match scale_one_names.get(name) {
-                Some(base) => at_scale_one.insert(base.clone(), rect),
-                None => sprites.insert(name.clone(), rect),
-            };
+            let (gw, gh) = gui_sizes
+                .get(name)
+                .or(full_sizes.get(name))
+                .copied()
+                .unwrap_or((w, h));
+            sprites.insert(
+                name.clone(),
+                Rect {
+                    u0: px as f32 / width as f32,
+                    v0: py as f32 / height as f32,
+                    u1: (px + w) as f32 / width as f32,
+                    v1: (py + h) as f32 / height as f32,
+                    w: gw,
+                    h: gh,
+                },
+            );
         }
         // Every animated sprite animates: the packed strip is the raw first
         // frame, while the mcmeta's frame list may start anywhere, so each
         // animation's frame(0) overwrites its atlas rect before drawing.
         let mut loaded = crate::sprites::Sprites::new(root.clone());
-        let mut default_sprites = None;
         let mut sprite_animations = Vec::new();
         animated.sort();
         for name in animated {
@@ -1989,24 +2171,15 @@ impl HudAtlas {
                 continue;
             };
             // Another namespace's sprite is named with it (`lobby:item/...`).
-            let source_name = animated_sources
-                .get(&name)
-                .map_or(name.as_str(), String::as_str);
-            let id = if source_name.contains(':') {
-                source_name.to_owned()
+            let id = if name.contains(':') {
+                name.clone()
             } else {
-                format!("minecraft:{source_name}")
+                format!("minecraft:{name}")
             };
-            let loader = if default_gui_animations.contains(&name) {
-                let Some(shadow) = shadow else { continue };
-                default_sprites.get_or_insert_with(|| crate::sprites::Sprites::new(shadow.clone()))
-            } else {
-                &mut loaded
-            };
-            let Ok(layer) = loader.insert(&id) else {
+            let Ok(layer) = loaded.insert(&id) else {
                 continue;
             };
-            let Some(animation) = loader.animations.iter().find(|a| a.layer == layer).cloned()
+            let Some(animation) = loaded.animations.iter().find(|a| a.layer == layer).cloned()
             else {
                 continue;
             };
@@ -2042,7 +2215,7 @@ impl HudAtlas {
                     })
                 })
                 .collect();
-            crate::paged_maps::build((width, height), &mapped, atlas_limit)
+            crate::paged_maps::build((width, height), &mapped, MAX_ATLAS_SIZE)
         };
         let white = sprites["horizon/white"];
         let glint = Self::glint_texture(root, defaults, "enchanted_glint_item");
@@ -2056,15 +2229,6 @@ impl HudAtlas {
             (glyph_region, height - glyph_region),
             white,
         );
-        let gui_sprites: HashMap<String, Option<Rect>> = gui_sprite_keys
-            .into_iter()
-            .map(|(gui_id, packed_key)| {
-                (
-                    gui_id,
-                    packed_key.and_then(|key| sprites.get(&key).copied()),
-                )
-            })
-            .collect();
         Ok(Self {
             pictures: std::sync::Mutex::new(pictures::Cache::new(root, defaults)),
             revision: Self::next_revision(),
@@ -2075,8 +2239,6 @@ impl HudAtlas {
             width,
             height,
             sprites,
-            gui_sprites,
-            at_scale_one,
             object_skins: HashMap::new(),
             object_skins_revision: Self::next_revision(),
             translucent,
@@ -2085,22 +2247,15 @@ impl HudAtlas {
             glint,
             glint_armor,
             text_shaders: Default::default(),
-            model_shaders: Default::default(),
             lines_shader: None,
             sky_shader: None,
             stars_shader: None,
-            sunrise_shader: None,
-            lightmap_shader: None,
-            blit_shader: None,
-            gui_shader: None,
             sprite_modifiers: Default::default(),
             random_textures,
             emissive,
             blinks,
             font,
             white,
-            dynamic_sprites: HashMap::new(),
-            edition_palette,
         })
     }
     /// `misc/<name>.png` on its own, or a transparent texel if the resource
@@ -2130,47 +2285,9 @@ pub struct HudVertex {
     /// The `GLINT_TEXTURING` UV into the repeating glint texture, unused
     /// unless `uv.x >= 2`.
     pub glint_uv: [f32; 2],
-    /// Packed ABGR tint for CIT glint vertices (`hud/tint.rs`): the layer's
-    /// texture slot stays in `color`'s red channel and its intensity in alpha,
-    /// so the RGB tint `fs_cit_glint` multiplies by rides here instead.
-    /// `u32::MAX` (opaque white) leaves the layer's colour unchanged.
-    pub cit_tint: u32,
-    /// Zero for ordinary vertices, one for native HUD text, two and up for pack font pages.
-    /// Pack pages use `glint_uv` for their UV and keep `uv` for native drawing.
+    /// 1 for the GUI's text (`RenderPipelines.GUI_TEXT`), which a resource
+    /// pack's text shader draws when it has one.
     pub text: u32,
-}
-
-const NATIVE_HUD_TEXT: u32 = 1;
-
-impl HudVertex {
-    pub(crate) fn set_font_page(&mut self, page: u32) {
-        self.text = page + NATIVE_HUD_TEXT;
-    }
-
-    /// Carry a baked font page through the GUI-to-world quad conversion.
-    /// The entity shaders use only the first two light bytes for text.
-    pub fn world_text_vertex(self, pos: [f32; 3], layer: u32, light: u32) -> crate::mesher::Vertex {
-        let [lo, hi, page_a, page_b] = self.text.saturating_sub(NATIVE_HUD_TEXT).to_le_bytes();
-        crate::mesher::Vertex {
-            pos,
-            uv: self.uv,
-            layer,
-            color: self.color,
-            light: (light & 0xffff) | (u32::from(u16::from_le_bytes([lo, hi])) << 16),
-            normal: [page_a as i8, page_b as i8, 0, 0],
-            glint_uv: self.glint_uv,
-        }
-    }
-}
-
-/// `BakedSheetGlyph.buildEffect`: a decoration uses a different UV corner order than a character.
-fn stamp_text_effect(vertices: &mut [HudVertex], effect: crate::font::PageGlyph) {
-    let r = effect.glyph.rect.unwrap();
-    let uv = [[r.u1, r.v0], [r.u1, r.v1], [r.u0, r.v1], [r.u0, r.v0]];
-    for (i, v) in vertices.iter_mut().enumerate() {
-        v.glint_uv = uv[[0, 1, 2, 0, 2, 3][i % 6]];
-        v.set_font_page(effect.page);
-    }
 }
 /// Sutherland-Hodgman against one half plane, interpolating every attribute.
 fn clip_polygon(poly: &[HudVertex], axis: usize, limit: f32, keep_below: bool) -> Vec<HudVertex> {
@@ -2210,61 +2327,24 @@ fn clip_polygon(poly: &[HudVertex], axis: usize, limit: f32, keep_below: bool) -
     }
     out
 }
+/// Which take of a letter a hand-written font draws at the `i`th character of text at `x, y`:
+/// the same each frame for text that stays put.
+fn take_seed(x: f32, y: f32, i: usize) -> u32 {
+    let mut h = (x.round() as i32 as u32).wrapping_mul(0x9e37_79b9)
+        ^ (y.round() as i32 as u32).wrapping_mul(0x85eb_ca6b)
+        ^ (i as u32).wrapping_mul(0xc2b2_ae35);
+    h ^= h >> 15;
+    h.wrapping_mul(0x2c1b_3c6d) >> 7
+}
 /// Scale inputs for one view, copied from its owner's settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GuiScale {
     pub requested: u32,
     pub unicode: bool,
 }
-
-/// One positioned glyph prepared while drawing HUD text, held in [`HudGlyphScratch`]
-/// so text draws reuse one backing buffer across calls.
-struct PreparedGlyph {
-    x: f32,
-    glyph: crate::font::Glyph,
-    page: Option<crate::font::PageGlyph>,
-    effect: Option<crate::font::PageGlyph>,
-    color: u32,
-    custom_shadow: Option<u32>,
-    bold: bool,
-    italic: bool,
-    underline: bool,
-    strike: bool,
-    first: bool,
-    advance: f32,
-    object: Option<crate::text::InlineObject>,
-}
-
-/// Reusable scratch buffer for prepared glyphs across [`HudBatch`] text draws.
-///
-/// Store one in the HUD owner and pass it to [`HudBatch::text_with_scratch`],
-/// [`HudBatch::text_styled_with_scratch`], or [`crate::hud_layout::paint_with_scratch`]
-/// so text draws reuse one backing allocation while [`HudBatch`] keeps its public fields.
-#[derive(Default)]
-pub struct HudGlyphScratch(Vec<PreparedGlyph>);
-
-impl HudGlyphScratch {
-    /// Create an empty glyph scratch buffer.
-    pub fn new() -> Self {
-        Self(Vec::new())
-    }
-
-    /// Clear any staged glyphs while retaining the backing allocation.
-    pub fn clear(&mut self) {
-        self.0.clear();
-    }
-
-    /// Returns `true` when no prepared glyphs are currently staged.
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    /// Current backing capacity of the reusable glyph buffer.
-    pub fn capacity(&self) -> usize {
-        self.0.capacity()
-    }
-}
-
+/// Starling: the scale inputs of the last batch laid out (`HudBatch::new`), the requested scale in
+/// the low bits and Force Unicode in the top one, for [`HudBatch::new_old`].
+static LAST_GUI_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// One frame of overlay geometry in GUI pixels.
 pub struct HudBatch {
     pub pictures: Vec<Arc<pictures::Picture>>,
@@ -2276,7 +2356,6 @@ pub struct HudBatch {
     pub patches: Vec<crate::font::Patch>,
     /// Vertex ranges with another blend or depth/scissor state, in order.
     pub blends: Vec<(std::ops::Range<u32>, Blend)>,
-    next_scene_pass: u32,
     /// The textures and time of the `Blend::EndPortal` runs.
     pub end_portal: EndPortalFill,
     /// `options.glintStrength` for the glint pass (`GlintAlpha`).
@@ -2286,60 +2365,27 @@ pub struct HudBatch {
     /// A resource pack text shader's `GameTime`: the day's fraction
     /// (`gameTime % 24000` and the partial tick, over 24000).
     pub game_time: f32,
-    pub(crate) text_blocks: Vec<[u8; 256]>,
     /// Screen's first vertex: the preceding HUD is part of its blurred background.
     pub blur_at: u32,
     /// Player object profiles encountered while painting text this frame.
     pub inline_profiles: Vec<std::sync::Arc<serde_json::Value>>,
-    /// The stock HUD's hotbar origin while that layer is drawing and in its post hooks.
-    pub stock_hotbar_origin: Option<[f32; 2]>,
-    /// Queued dynamic-texture mutations to apply into `dynamic_store` before drawing.
-    pub dynamic_commands: Vec<dynamic_textures::DynamicTextureCommand>,
-    /// Shared GPU dynamic-texture store for `Blend::DynamicTexture` and `Blend::DepthDynamicTexture`.
-    pub dynamic_store:
-        Option<std::sync::Arc<std::sync::Mutex<dynamic_textures::DynamicTextureGpuStore>>>,
 }
-
-/// How a GUI scene overlay compares against the scene's opaque depth.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum OverlayDepth {
-    /// Hide pixels behind scene geometry.
-    Tested,
-    /// Draw regardless of scene geometry.
-    ThroughWalls,
-}
-
 /// How a run of HUD vertices blends and tests depth.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Blend {
     Picture(u64),
-    /// A client mod's standalone dynamic GPU texture, keyed by handle.
-    DynamicTexture(u32),
-    /// Alpha blending with an isolated depth buffer, pixel scissor, and a standalone dynamic GPU texture.
-    DepthDynamicTexture([u32; 4], u32, Option<u32>),
     /// `BlendFunction.TRANSLUCENT`.
     Alpha,
     /// `BlendFunction.INVERT` (`RenderPipelines.CROSSHAIR`, `GUI_INVERT`).
     Invert,
     /// `BlendFunction.ADDITIVE` (`RenderPipelines.GUI_TEXT_HIGHLIGHT`).
     Additive,
-    /// `SRC_ALPHA, ONE` for color; leave destination alpha unchanged.
-    AlphaAdd,
-    /// `dst - src * src_alpha` for color; leave destination alpha unchanged.
-    AlphaSubtract,
     /// Alpha blending with an isolated depth buffer and a pixel scissor.
     Depth([u32; 4]),
     /// The glint over the `Depth` run before it with the same scissor, in its
     /// pass: `RenderPipelines.GLINT`'s additive blend, depth tested against the
     /// model and never written.
     DepthGlint([u32; 4]),
-    /// One run in a scene's isolated depth pass. `overlay` is `None` for its
-    /// depth-writing base geometry, or the depth test for a read-only overlay.
-    DepthScene {
-        clip: [u32; 4],
-        pass: u32,
-        overlay: Option<OverlayDepth>,
-    },
     /// `RenderPipelines.VIGNETTE`: the destination darkened by the texture
     /// (`ZERO, ONE_MINUS_SRC_COLOR`).
     Vignette,
@@ -2349,89 +2395,6 @@ pub enum Blend {
     /// An OptiFine CIT glint layer (`cit_glint`), blended as entry `n` of
     /// `GlintTextures::blends` says.
     CitGlint(u8),
-    /// `RenderPipelines.GUI` (or its blend variants), with an optional GUI-space scissor.
-    GuiFill(GuiFill, Option<[u32; 4]>),
-    /// `GuiGraphicsExtractor.blit(GUI_TEXTURED, texture, ...)` as vanilla draws it: one quad
-    /// with the blit's own UVs, which the pack's `position_tex_color` draws with picture `id`
-    /// as `Sampler0` ([`HudBatch::pack_blit`]).
-    PackBlit(u64),
-    PackBlitClipped(u64, [u32; 4]),
-    /// The same blit as the atlas tiles it draws natively, translucent: drawn unless the pack's
-    /// shader draws the `PackBlit` of picture `id` after it.
-    PackBlitNative(u64),
-    /// A baked GUI item material, with `Lighting.Entry.ITEMS_3D` when true
-    /// and `ITEMS_FLAT` when false.
-    ItemModel(bool),
-}
-
-/// The blend selected by `GuiGraphicsExtractor.fill` and `textHighlight`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum GuiFill {
-    Alpha,
-    Invert,
-    Additive,
-}
-
-impl Blend {
-    fn core_scissor(self) -> Option<[u32; 4]> {
-        match self {
-            Self::GuiFill(_, clip) => clip,
-            Self::PackBlitClipped(_, clip) => Some(clip),
-            _ => None,
-        }
-    }
-
-    fn depth_clip(self) -> Option<[u32; 4]> {
-        match self {
-            Self::Depth(clip)
-            | Self::DepthGlint(clip)
-            | Self::DepthDynamicTexture(clip, _, _)
-            | Self::DepthScene { clip, .. } => Some(clip),
-            _ => None,
-        }
-    }
-
-    fn shares_depth_pass(self, next: Self) -> bool {
-        match (self, next) {
-            (
-                Self::Depth(a)
-                | Self::DepthGlint(a)
-                | Self::DepthScene { clip: a, .. }
-                | Self::DepthDynamicTexture(a, _, Some(_)),
-                Self::DepthGlint(b),
-            ) => a == b,
-            (
-                Self::DepthScene {
-                    clip: a, pass: p, ..
-                }
-                | Self::DepthDynamicTexture(a, _, Some(p)),
-                Self::DepthScene {
-                    clip: b, pass: q, ..
-                }
-                | Self::DepthDynamicTexture(b, _, Some(q)),
-            ) => p == q && a == b,
-            _ => false,
-        }
-    }
-
-    /// Keep vanilla's input vertices intact; its scissor runs after the pack's vertex shader.
-    fn scissor_core(&mut self, mut clip: [f32; 4]) {
-        if let Some(old) = self.core_scissor() {
-            let [x0, y0, x1, y1] = old.map(f32::from_bits);
-            clip = [
-                x0.max(clip[0]),
-                y0.max(clip[1]),
-                x1.min(clip[2]),
-                y1.min(clip[3]),
-            ];
-        }
-        let clip = clip.map(f32::to_bits);
-        *self = match *self {
-            Self::GuiFill(mode, _) => Self::GuiFill(mode, Some(clip)),
-            Self::PackBlit(id) | Self::PackBlitClipped(id, _) => Self::PackBlitClipped(id, clip),
-            _ => return,
-        };
-    }
 }
 /// What a `Blend::EndPortal` fill samples: the atlas rects (u0, v0, width,
 /// height) of `end_sky.png` and `end_portal.png`, and the `GameTime` uniform.
@@ -2440,102 +2403,33 @@ pub struct EndPortalFill {
     pub sprites: [[f32; 4]; 2],
     pub game_time: f32,
 }
-
-/// `GuiRenderState.findAppropriateNode`: a wholly scissored rectangle is not extracted.
-fn intersects_scissor(q: &[HudVertex; 6], [x0, y0, x1, y1]: [f32; 4]) -> bool {
-    let mut lo = q[0].pos;
-    let mut hi = lo;
-    for v in [&q[1], &q[2], &q[5]] {
-        for axis in 0..2 {
-            lo[axis] = lo[axis].min(v.pos[axis]);
-            hi[axis] = hi[axis].max(v.pos[axis]);
-        }
-    }
-    lo[0].max(x0) < hi[0].min(x1) && lo[1].max(y0) < hi[1].min(y1)
+pub const fn rgba(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    (a as u32) << 24 | (b as u32) << 16 | (g as u32) << 8 | r as u32
 }
-/// What [`HudBatch::clip_since`] keeps of quad `q` inside `x0, y0, x1, y1`, appended to `out`.
-fn clip_quad(q: [HudVertex; 6], [x0, y0, x1, y1]: [f32; 4], out: &mut Vec<HudVertex>) {
-    // A quad wholly inside keeps all of itself. One wholly outside keeps nothing. Only a quad
-    // across an edge is cut below.
-    let (mut lo, mut hi) = ([f32::INFINITY; 2], [f32::NEG_INFINITY; 2]);
-    for v in &q {
-        for axis in 0..2 {
-            lo[axis] = lo[axis].min(v.pos[axis]);
-            hi[axis] = hi[axis].max(v.pos[axis]);
-        }
-    }
-    if lo[0] >= x0 && hi[0] <= x1 && lo[1] >= y0 && hi[1] <= y1 {
-        out.extend_from_slice(&q);
-        return;
-    }
-    if hi[0] <= x0 || lo[0] >= x1 || hi[1] <= y0 || lo[1] >= y1 {
-        return;
-    }
-    let corners = [q[0], q[1], q[2], q[5]];
-    let (mut x_lo, mut x_hi) = (f32::INFINITY, f32::NEG_INFINITY);
-    let (mut y_lo, mut y_hi) = (f32::INFINITY, f32::NEG_INFINITY);
-    for v in &corners {
-        x_lo = x_lo.min(v.pos[0]);
-        x_hi = x_hi.max(v.pos[0]);
-        y_lo = y_lo.min(v.pos[1]);
-        y_hi = y_hi.max(v.pos[1]);
-    }
-    let find = |x: f32, y: f32| corners.iter().find(|v| v.pos == [x, y]).copied();
-    let rect = (
-        find(x_lo, y_lo),
-        find(x_hi, y_lo),
-        find(x_hi, y_hi),
-        find(x_lo, y_hi),
-    );
-    let (Some(tl), Some(tr), Some(br), Some(bl)) = rect else {
-        for tri in [[q[0], q[1], q[2]], [q[3], q[4], q[5]]] {
-            let area = (tri[1].pos[0] - tri[0].pos[0]) * (tri[2].pos[1] - tri[0].pos[1])
-                - (tri[2].pos[0] - tri[0].pos[0]) * (tri[1].pos[1] - tri[0].pos[1]);
-            if area == 0.0 {
-                continue;
-            }
-            let mut poly = tri.to_vec();
-            for (axis, limit, keep_below) in
-                [(0, x0, false), (0, x1, true), (1, y0, false), (1, y1, true)]
-            {
-                poly = clip_polygon(&poly, axis, limit, keep_below);
-            }
-            for i in 1..poly.len().saturating_sub(1) {
-                let (a, b, c) = (poly[0], poly[i], poly[i + 1]);
-                out.extend_from_slice(&[a, b, c, a, c, c]);
-            }
-        }
-        return;
-    };
-    let (cx0, cy0) = (x_lo.max(x0), y_lo.max(y0));
-    let (cx1, cy1) = (x_hi.min(x1), y_hi.min(y1));
-    if cx0 >= cx1 || cy0 >= cy1 {
-        return;
-    }
-    let t = |p: f32, lo: f32, hi: f32| if hi == lo { 0.0 } else { (p - lo) / (hi - lo) };
-    let corner = |x, y| {
-        clip_corner::clip_corner(
-            [tl, tr, br, bl],
-            [x, y],
-            [t(x, x_lo, x_hi), t(y, y_lo, y_hi)],
-        )
-    };
-    let c = [
-        corner(cx0, cy0),
-        corner(cx1, cy0),
-        corner(cx1, cy1),
-        corner(cx0, cy1),
-    ];
-    out.extend([0, 1, 2, 0, 2, 3].map(|i| c[i]));
-}
-
 impl HudBatch {
     /// Window.calculateScale: the largest scale keeping >= 320x240 GUI pixels,
     /// capped by the GUI Scale option (0 = auto).
     pub fn new(window: [u32; 2], inputs: GuiScale) -> Self {
+        LAST_GUI_SCALE.store(
+            (inputs.requested & 0x7fff_ffff) | (u32::from(inputs.unicode) << 31),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let gui =
             horizon_client_input::window::GuiSize::new(window, inputs.requested, inputs.unicode);
         Self::with_gui_size(gui)
+    }
+    /// Starling: the one-argument constructor native mods made for Horizon before each view had
+    /// its own scale settings, laid out with the last batch's (`HudBatch::new`); auto before any.
+    /// `native_mod_adapt.py` points their `HudBatch::new(size)` here.
+    pub fn new_old(window: [u32; 2]) -> Self {
+        let bits = LAST_GUI_SCALE.load(std::sync::atomic::Ordering::Relaxed);
+        Self::new(
+            window,
+            GuiScale {
+                requested: bits & 0x7fff_ffff,
+                unicode: bits >> 31 == 1,
+            },
+        )
     }
     /// An offscreen or test batch, independent of the active view's settings.
     pub fn scratch(window: [u32; 2]) -> Self {
@@ -2550,68 +2444,13 @@ impl HudBatch {
             height: gui.size[1] as f32,
             patches: Vec::new(),
             blends: Vec::new(),
-            next_scene_pass: 0,
             end_portal: EndPortalFill::default(),
             glint_alpha: 0.75,
             glint_colour: 0,
             game_time: 0.0,
-            text_blocks: Vec::new(),
             blur_at: 0,
             inline_profiles: Vec::new(),
-            stock_hotbar_origin: None,
-            dynamic_commands: Vec::new(),
-            dynamic_store: None,
         }
-    }
-    /// Clear all geometry and per-frame state for reuse with `window` and `inputs`,
-    /// retaining the backing allocations of its buffers.
-    pub fn reset(&mut self, window: [u32; 2], inputs: GuiScale) {
-        let gui =
-            horizon_client_input::window::GuiSize::new(window, inputs.requested, inputs.unicode);
-        self.reset_with_gui_size(gui);
-    }
-    /// Clear all geometry and per-frame state for reuse with `gui`, retaining buffer capacity.
-    pub fn reset_with_gui_size(&mut self, gui: horizon_client_input::window::GuiSize) {
-        self.pictures.clear();
-        self.vertices.clear();
-        self.scale = gui.scale as f32;
-        self.width = gui.size[0] as f32;
-        self.height = gui.size[1] as f32;
-        self.patches.clear();
-        self.blends.clear();
-        self.next_scene_pass = 0;
-        self.end_portal = EndPortalFill::default();
-        self.glint_alpha = 0.75;
-        self.glint_colour = 0;
-        self.game_time = 0.0;
-        self.text_blocks.clear();
-        self.blur_at = 0;
-        self.inline_profiles.clear();
-        self.stock_hotbar_origin = None;
-        self.dynamic_commands.clear();
-        self.dynamic_store = None;
-    }
-    /// Appends `other`'s geometry after this batch's: its vertex ranges are rebased, and its
-    /// scene passes take identities after this batch's own, so two scenes that happen to be
-    /// pass 0 in both batches stay apart.
-    pub fn append(&mut self, other: &mut HudBatch) {
-        let base = self.vertices.len() as u32;
-        let pass = self.next_scene_pass;
-        let mut passes = other.next_scene_pass;
-        for (range, blend) in &mut other.blends {
-            range.start += base;
-            range.end += base;
-            if let Blend::DepthScene { pass: at, .. } = blend {
-                passes = passes.max(*at + 1);
-                *at += pass;
-            }
-        }
-        self.next_scene_pass = pass + passes;
-        self.blends.append(&mut other.blends);
-        self.vertices.append(&mut other.vertices);
-        self.patches.append(&mut other.patches);
-        self.pictures.append(&mut other.pictures);
-        self.inline_profiles.append(&mut other.inline_profiles);
     }
     /// Draw the vertices added since `start` with the inverting blend.
     pub fn invert_since(&mut self, start: usize) {
@@ -2638,14 +2477,13 @@ impl HudBatch {
         invert_text: bool,
     ) {
         if invert_text {
-            self.fill_with(
-                atlas,
-                [x, y, w, h],
-                rgba(255, 255, 255, 255),
-                GuiFill::Invert,
-            );
+            let start = self.vertices.len();
+            self.fill(atlas, x, y, w, h, rgba(255, 255, 255, 255));
+            self.invert_since(start);
         }
-        self.fill_with(atlas, [x, y, w, h], rgba(0, 0, 255, 255), GuiFill::Additive);
+        let start = self.vertices.len();
+        self.fill(atlas, x, y, w, h, rgba(0, 0, 255, 255));
+        self.blend_since(start, Blend::Additive);
     }
     /// The vertex ranges in order, each with its blend.
     pub fn runs(&self) -> Vec<(std::ops::Range<u32>, Blend)> {
@@ -2691,21 +2529,6 @@ impl HudBatch {
         }
         runs
     }
-
-    /// Emit an expanded Java quad in its original corner order.
-    fn core_quad(&mut self, p: [[f32; 2]; 4], uv: [[f32; 2]; 4], color: [u32; 4]) {
-        for i in [0, 1, 2, 0, 2, 3] {
-            self.vertices.push(HudVertex {
-                pos: p[i],
-                uv: uv[i],
-                color: color[i],
-                depth: 0.0,
-                glint_uv: [0.0, 0.0],
-                cit_tint: u32::MAX,
-                text: 0,
-            });
-        }
-    }
     /// `AbstractContainerScreen.init`: center in integer GUI coordinates.
     pub fn centered_origin(&self, width: f32, height: f32) -> (f32, f32) {
         (
@@ -2721,7 +2544,6 @@ impl HudBatch {
                 color,
                 depth: 0.0,
                 glint_uv: [0.0, 0.0],
-                cit_tint: u32::MAX,
                 text: 0,
             });
         }
@@ -2742,7 +2564,6 @@ impl HudBatch {
                 color,
                 depth: 0.0,
                 glint_uv: glint_uv[i],
-                cit_tint: u32::MAX,
                 text: 0,
             });
         }
@@ -2755,30 +2576,9 @@ impl HudBatch {
                 color,
                 depth: p[i][2],
                 glint_uv: [0.0, 0.0],
-                cit_tint: u32::MAX,
                 text: 0,
             });
         }
-    }
-    /// A face of `GuiItemAtlas.drawToSlot`. A non-glint model uses the spare
-    /// glint attribute for its three signed, quantized normal components.
-    pub fn item_model_quad(
-        &mut self,
-        p: [[f32; 3]; 4],
-        uv: [[f32; 2]; 4],
-        normal: [f32; 3],
-        color: u32,
-        block_light: bool,
-    ) {
-        let start = self.vertices.len();
-        self.quad_3d(p, uv, color);
-        let normal = normal.into_iter().enumerate().fold(0u32, |bits, (i, n)| {
-            bits | (((n.clamp(-1.0, 1.0) * 127.0).round() as i32 + 127) as u32) << (i * 8)
-        });
-        for v in &mut self.vertices[start..] {
-            v.glint_uv[0] = normal as f32;
-        }
-        self.blend_since(start, Blend::ItemModel(block_light));
     }
     /// `RenderTypes.armorCutoutNoCullGlint` (and the items' glint types) over a
     /// [`Self::quad_3d`] face: `uv` is the face's atlas UV,
@@ -2800,58 +2600,10 @@ impl HudBatch {
                 color: u32::MAX,
                 depth: p[i][2],
                 glint_uv: glint_uv[i],
-                cit_tint: u32::MAX,
                 text: 0,
             });
         }
     }
-    /// Draw a sorted model with atlas and standalone faces sharing one depth range and pass.
-    pub fn depth_materials_since(
-        &mut self,
-        start: usize,
-        rect: [f32; 4],
-        handles: impl Iterator<Item = Option<u32>>,
-    ) {
-        self.depth_materials_glint_since(start, self.vertices.len(), rect, handles);
-    }
-
-    /// Draw a sorted model with atlas and standalone faces, followed by glint faces from `glint`
-    /// onward, all sharing one depth range and pass.
-    pub fn depth_materials_glint_since(
-        &mut self,
-        start: usize,
-        glint: usize,
-        rect: [f32; 4],
-        handles: impl Iterator<Item = Option<u32>>,
-    ) {
-        let glint = glint.clamp(start, self.vertices.len());
-        let Some(clip) = self.normalize_depth_since(start, self.vertices.len(), 1.0, rect) else {
-            return;
-        };
-        let pass = self.next_scene_pass;
-        self.next_scene_pass += 1;
-        for (i, handle) in handles.enumerate() {
-            let blend = match handle {
-                Some(handle) => Blend::DepthDynamicTexture(clip, handle, Some(pass)),
-                None => Blend::DepthScene {
-                    clip,
-                    pass,
-                    overlay: None,
-                },
-            };
-            let at = (start + i * 6) as u32;
-            match self.blends.last_mut() {
-                Some((range, previous)) if *previous == blend && range.end == at => range.end += 6,
-                _ => self.blends.push((at..at + 6, blend)),
-            }
-        }
-        let end = self.vertices.len();
-        if end > glint {
-            self.blends
-                .push((glint as u32..end as u32, Blend::DepthGlint(clip)));
-        }
-    }
-
     /// Keep per-vertex depth for an orthographic GUI model, with +z toward the viewer.
     pub fn depth_since(&mut self, start: usize, clip: [f32; 4]) {
         self.depth_glint_since(start, self.vertices.len(), clip);
@@ -2861,9 +2613,23 @@ impl HudBatch {
     /// depth buffer, and the glint is drawn over the model in the same pass.
     pub fn depth_glint_since(&mut self, start: usize, glint: usize, clip: [f32; 4]) {
         let glint = glint.clamp(start, self.vertices.len());
-        let Some(clip) = self.normalize_depth_since(start, self.vertices.len(), 1.0, clip) else {
+        let vertices = &mut self.vertices[start..];
+        if vertices.is_empty() {
             return;
-        };
+        }
+        let min = vertices
+            .iter()
+            .map(|v| v.depth)
+            .fold(f32::INFINITY, f32::min);
+        let max = vertices
+            .iter()
+            .map(|v| v.depth)
+            .fold(f32::NEG_INFINITY, f32::max);
+        for v in vertices {
+            v.depth = (max - v.depth) / (max - min).max(f32::EPSILON);
+        }
+        let [x0, y0, x1, y1] = clip.map(|v| (v * self.scale).max(0.0) as u32);
+        let clip = [x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)];
         // Separate previews clear depth independently, even if their scissors match.
         if glint > start {
             self.blends
@@ -2874,105 +2640,6 @@ impl HudBatch {
             self.blends
                 .push((glint as u32..end as u32, Blend::DepthGlint(clip)));
         }
-    }
-
-    /// Draw a GUI scene and the overlays after it in one isolated depth pass.
-    /// `overlay_start` is the first overlay vertex; each run gives an exclusive
-    /// end vertex and a depth mode. The contiguous runs cover all vertices
-    /// from `overlay_start` onward. Overlays never write depth.
-    pub fn depth_overlays_since(
-        &mut self,
-        start: usize,
-        overlay_start: usize,
-        clip: [f32; 4],
-        runs: impl IntoIterator<Item = (usize, OverlayDepth)>,
-    ) {
-        let end = self.vertices.len();
-        debug_assert!((start..=end).contains(&overlay_start));
-        if overlay_start == end {
-            self.depth_since(start, clip);
-            return;
-        }
-        // The base scene keeps its own depth precision: overlays far from it are clamped
-        // instead of widening the range. Its farthest face sits at half depth, so an
-        // overlay clamped behind it still fails the test there.
-        let base_end = if start < overlay_start {
-            overlay_start
-        } else {
-            end
-        };
-        let Some(clip) = self.normalize_depth_since(start, base_end, 0.5, clip) else {
-            return;
-        };
-        // The pass identity stays the same even if CPU clipping removes its
-        // first run. Adjacent scenes may have identical scissors and modes.
-        let pass = self.next_scene_pass;
-        self.next_scene_pass += 1;
-        let first_run = self.blends.len();
-        if start < overlay_start {
-            self.blends.push((
-                start as u32..overlay_start as u32,
-                Blend::DepthScene {
-                    clip,
-                    pass,
-                    overlay: None,
-                },
-            ));
-        }
-        let mut at = overlay_start;
-        for (run_end, mode) in runs {
-            debug_assert!((at..=end).contains(&run_end));
-            if at == run_end {
-                continue;
-            }
-            let blend = Blend::DepthScene {
-                clip,
-                pass,
-                overlay: Some(mode),
-            };
-            match self.blends[first_run..].last_mut() {
-                Some((last, prev)) if *prev == blend => last.end = run_end as u32,
-                _ => self.blends.push((at as u32..run_end as u32, blend)),
-            }
-            at = run_end;
-        }
-        debug_assert_eq!(at, end);
-    }
-
-    /// Maps the depth range of `start..base_end` onto `0..=far` (nearest first) for every
-    /// vertex from `start`, clamping those outside it to `0..=1`.
-    fn normalize_depth_since(
-        &mut self,
-        start: usize,
-        base_end: usize,
-        far: f32,
-        clip: [f32; 4],
-    ) -> Option<[u32; 4]> {
-        if start >= self.vertices.len() {
-            return None;
-        }
-        let (min, max) = self.vertices[start..base_end]
-            .iter()
-            .fold((f32::INFINITY, f32::NEG_INFINITY), |(min, max), v| {
-                (min.min(v.depth), max.max(v.depth))
-            });
-        let vertices = &mut self.vertices[start..];
-        let span = max - min;
-        if span.is_infinite() {
-            // Opposite finite depths can overflow the span before division.
-            let max = max * 0.5;
-            let span = max - min * 0.5;
-            for v in vertices {
-                v.depth = ((max - v.depth * 0.5) / span * far).clamp(0.0, 1.0);
-            }
-        } else {
-            let span = span.max(f32::EPSILON);
-            for v in vertices {
-                v.depth = ((max - v.depth) / span * far).clamp(0.0, 1.0);
-            }
-        }
-        let [x0, y0, x1, y1] = clip.map(|v| (v * self.scale).max(0.0) as u32);
-        Some([x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)])
     }
     pub fn rect_uv(&mut self, x: f32, y: f32, w: f32, h: f32, r: Rect, color: u32) {
         self.quad(
@@ -3020,96 +2687,81 @@ impl HudBatch {
         }
     }
     pub fn clip_since(&mut self, start: usize, x0: f32, y0: f32, x1: f32, y1: f32) {
-        let start_vertex = start as u32;
-        let first = self
-            .blends
-            .partition_point(|(range, _)| range.end <= start_vertex);
-        // A scissor can start in a run coalesced with the fill immediately before it.
-        if let Some((range, blend)) = self.blends.get_mut(first)
-            && range.start < start_vertex
-        {
-            let tail = (start_vertex..range.end, *blend);
-            range.end = start_vertex;
-            self.blends.insert(first + 1, tail);
-        }
-        let bounds = [x0, y0, x1, y1];
-        for (range, blend) in &mut self.blends[first..] {
-            if range.start >= start_vertex {
-                blend.scissor_core(bounds);
+        let quads: Vec<[HudVertex; 6]> = self.vertices[start..].as_chunks::<6>().0.to_vec();
+        self.vertices.truncate(start);
+        // Where each source quad now begins, to move the blend ranges (foil
+        // items are an additive run) along with their vertices.
+        let mut moved = Vec::with_capacity(quads.len() + 1);
+        for q in quads {
+            moved.push(self.vertices.len() as u32);
+            let corners = [q[0], q[1], q[2], q[5]];
+            let (mut x_lo, mut x_hi) = (f32::INFINITY, f32::NEG_INFINITY);
+            let (mut y_lo, mut y_hi) = (f32::INFINITY, f32::NEG_INFINITY);
+            for v in &corners {
+                x_lo = x_lo.min(v.pos[0]);
+                x_hi = x_hi.max(v.pos[0]);
+                y_lo = y_lo.min(v.pos[1]);
+                y_hi = y_hi.max(v.pos[1]);
             }
-        }
-        let mut blends = self.blends[first..].iter().peekable();
-        let mut scissored = |read: usize| {
-            let read = read as u32;
-            while blends.peek().is_some_and(|(range, _)| range.end <= read) {
-                blends.next();
-            }
-            blends.peek().is_some_and(|(range, blend)| {
-                range.contains(&read) && blend.core_scissor().is_some()
-            })
-        };
-        // Cut where the quads are. The kept ones move down over what is gone, rather than taking
-        // all of them out and putting them back. Only when a cut quad grows past what is still
-        // to be read is the rest taken out and put back after it.
-        let count = (self.vertices.len() - start) / 6;
-        let mut moved = Vec::with_capacity(count + 1);
-        let mut cut = Vec::new();
-        let mut write = start;
-        let mut index = 0;
-        let mut appending = false;
-        while index < count {
-            let read = start + index * 6;
-            let q: [HudVertex; 6] = self.vertices[read..read + 6].try_into().expect("six");
-            moved.push(write as u32);
-            index += 1;
-            let inside = if scissored(read) {
-                if !intersects_scissor(&q, bounds) {
-                    continue;
-                }
-                true
-            } else {
-                q.iter()
-                    .all(|v| v.pos[0] >= x0 && v.pos[0] <= x1 && v.pos[1] >= y0 && v.pos[1] <= y1)
-            };
-            if inside {
-                if write != read {
-                    self.vertices.copy_within(read..read + 6, write);
-                }
-                write += 6;
-                continue;
-            }
-            cut.clear();
-            clip_quad(q, bounds, &mut cut);
-            if write + cut.len() <= read + 6 {
-                self.vertices[write..write + cut.len()].copy_from_slice(&cut);
-                write += cut.len();
-                continue;
-            }
-            let rest: Vec<[HudVertex; 6]> = self.vertices[read + 6..start + count * 6]
-                .as_chunks::<6>()
-                .0
-                .to_vec();
-            self.vertices.truncate(write);
-            self.vertices.extend_from_slice(&cut);
-            for (offset, q) in rest.into_iter().enumerate() {
-                moved.push(self.vertices.len() as u32);
-                if scissored(read + (offset + 1) * 6) {
-                    if intersects_scissor(&q, bounds) {
-                        self.vertices.extend_from_slice(&q);
+            // An axis-aligned rectangle, its corners in any order.
+            let find = |x: f32, y: f32| corners.iter().find(|v| v.pos == [x, y]).copied();
+            let rect = (
+                find(x_lo, y_lo),
+                find(x_hi, y_lo),
+                find(x_hi, y_hi),
+                find(x_lo, y_hi),
+            );
+            let (Some(tl), Some(tr), Some(br), Some(bl)) = rect else {
+                // Item geometry arrives as triangles: clip each against the
+                // rectangle and re-emit the fan, so a triangle straddling the
+                // edge keeps its visible part instead of vanishing whole.
+                for tri in [[q[0], q[1], q[2]], [q[3], q[4], q[5]]] {
+                    let area = (tri[1].pos[0] - tri[0].pos[0]) * (tri[2].pos[1] - tri[0].pos[1])
+                        - (tri[2].pos[0] - tri[0].pos[0]) * (tri[1].pos[1] - tri[0].pos[1]);
+                    if area == 0.0 {
+                        continue;
                     }
-                } else {
-                    clip_quad(q, bounds, &mut self.vertices);
+                    let mut poly = tri.to_vec();
+                    for (axis, limit, keep_below) in
+                        [(0, x0, false), (0, x1, true), (1, y0, false), (1, y1, true)]
+                    {
+                        poly = clip_polygon(&poly, axis, limit, keep_below);
+                    }
+                    for i in 1..poly.len().saturating_sub(1) {
+                        // A triangle as the quad `a, b, c, c`.
+                        let (a, b, c) = (poly[0], poly[i], poly[i + 1]);
+                        self.vertices.extend_from_slice(&[a, b, c, a, c, c]);
+                    }
                 }
+                continue;
+            };
+            let (cx0, cy0) = (x_lo.max(x0), y_lo.max(y0));
+            let (cx1, cy1) = (x_hi.min(x1), y_hi.min(y1));
+            if cx0 >= cx1 || cy0 >= cy1 {
+                continue;
             }
-            appending = true;
-            break;
-        }
-        if !appending {
-            self.vertices.truncate(write);
+            let t = |p: f32, lo: f32, hi: f32| if hi == lo { 0.0 } else { (p - lo) / (hi - lo) };
+            let uv = |x: f32, y: f32| {
+                let (s, r) = (t(x, x_lo, x_hi), t(y, y_lo, y_hi));
+                std::array::from_fn(|i| {
+                    let top = tl.uv[i] + (tr.uv[i] - tl.uv[i]) * s;
+                    let bottom = bl.uv[i] + (br.uv[i] - bl.uv[i]) * s;
+                    top + (bottom - top) * r
+                })
+            };
+            self.quad(
+                [[cx0, cy0], [cx1, cy0], [cx1, cy1], [cx0, cy1]],
+                [uv(cx0, cy0), uv(cx1, cy0), uv(cx1, cy1), uv(cx0, cy1)],
+                tl.color,
+            );
+            let end = self.vertices.len();
+            for v in &mut self.vertices[end - 6..] {
+                v.text = tl.text;
+            }
         }
         moved.push(self.vertices.len() as u32);
         let at = |v: u32| moved[((v as usize).saturating_sub(start) / 6).min(moved.len() - 1)];
-        for (range, _) in &mut self.blends[first..] {
+        for (range, _) in &mut self.blends {
             if range.start as usize >= start {
                 *range = at(range.start)..at(range.end);
             }
@@ -3121,88 +2773,24 @@ impl HudBatch {
         &mut self,
         atlas: &HudAtlas,
         name: &str,
-        rect: [f32; 4],
-        tw: f32,
-        th: f32,
-    ) {
-        self.sprite_region_tinted(atlas, name, rect, tw, th, u32::MAX);
-    }
-
-    /// [`Self::sprite_region`] tinted with `color`.
-    pub fn sprite_region_tinted(
-        &mut self,
-        atlas: &HudAtlas,
-        name: &str,
         [x, y, w, h]: [f32; 4],
         tw: f32,
         th: f32,
-        color: u32,
     ) {
         if let Some(mut r) = atlas.sprites.get(name).copied() {
             r.u1 = r.u0 + (r.u1 - r.u0) * w / tw;
             r.v1 = r.v0 + (r.v1 - r.v0) * h / th;
-            self.rect_uv(x, y, w, h, r, color);
+            self.rect_uv(x, y, w, h, r, u32::MAX);
         }
     }
-    /// `GuiGraphicsExtractor.fill`: a solid rectangle on `RenderPipelines.GUI`.
     pub fn fill(&mut self, atlas: &HudAtlas, x: f32, y: f32, w: f32, h: f32, color: u32) {
-        self.fill_with(atlas, [x, y, w, h], color, GuiFill::Alpha);
-    }
-
-    fn fill_with(&mut self, atlas: &HudAtlas, [x, y, w, h]: [f32; 4], color: u32, mode: GuiFill) {
-        let start = self.vertices.len();
-        let r = atlas.white;
-        if atlas.gui_shader.is_some() {
-            // Java's solid fills put the larger coordinate first on both axes.
-            let x1 = x.min(x + w);
-            let y1 = y.min(y + h);
-            let x0 = x.max(x + w);
-            let y0 = y.max(y + h);
-            let uv = [(r.u0 + r.u1) / 2.0, (r.v0 + r.v1) / 2.0];
-            self.core_quad(
-                [[x0, y0], [x0, y1], [x1, y1], [x1, y0]],
-                [uv; 4],
-                [color; 4],
-            );
-            self.blend_since(start, Blend::GuiFill(mode, None));
-        } else {
-            let blend = match mode {
-                GuiFill::Alpha => Blend::Alpha,
-                GuiFill::Invert => Blend::Invert,
-                GuiFill::Additive => Blend::Additive,
-            };
-            self.fill_native(atlas, [x, y, w, h], color, blend);
-        }
-    }
-    /// A solid rectangle drawn natively with `blend`, never with the pack's `core/gui`: for
-    /// fills whose own pipeline replaces `RenderPipelines.GUI` (the End portal, an inverting
-    /// crosshair), so their vertices are recorded under that one blend only.
-    pub fn fill_native(
-        &mut self,
-        atlas: &HudAtlas,
-        [x, y, w, h]: [f32; 4],
-        color: u32,
-        blend: Blend,
-    ) {
-        let start = self.vertices.len();
-        let r = atlas.white;
-        let u = (r.u0 + r.u1) / 2.0;
-        let v = (r.v0 + r.v1) / 2.0;
-        self.rect_uv(
-            x,
-            y,
-            w,
-            h,
-            Rect {
-                u0: u,
-                v0: v,
-                u1: u,
-                v1: v,
-                ..r
-            },
-            color,
-        );
-        self.blend_since(start, blend);
+        let mut r = atlas.white;
+        let (cu, cv) = ((r.u0 + r.u1) / 2.0, (r.v0 + r.v1) / 2.0);
+        r.u0 = cu;
+        r.u1 = cu;
+        r.v0 = cv;
+        r.v1 = cv;
+        self.rect_uv(x, y, w, h, r, color);
     }
     /// Any four-cornered shape in one colour, corners in order round it.
     pub fn fill_quad(&mut self, atlas: &HudAtlas, corners: [[f32; 2]; 4], color: u32) {
@@ -3210,7 +2798,7 @@ impl HudBatch {
         let uv = [(w.u0 + w.u1) / 2.0, (w.v0 + w.v1) / 2.0];
         self.quad(corners, [uv; 4], color);
     }
-    /// `GuiGraphicsExtractor.fillGradient`: `top` to `bottom`, down the rectangle.
+    /// GuiGraphics.fillGradient: `top` to `bottom`, down the rectangle.
     pub fn fill_gradient(
         &mut self,
         atlas: &HudAtlas,
@@ -3220,16 +2808,6 @@ impl HudBatch {
     ) {
         let r = atlas.white;
         let uv = [(r.u0 + r.u1) / 2.0, (r.v0 + r.v1) / 2.0];
-        if atlas.gui_shader.is_some() {
-            let start = self.vertices.len();
-            self.core_quad(
-                [[x, y], [x, y + h], [x + w, y + h], [x + w, y]],
-                [uv; 4],
-                [top, bottom, bottom, top],
-            );
-            self.blend_since(start, Blend::GuiFill(GuiFill::Alpha, None));
-            return;
-        }
         let p = [[x, y], [x + w, y], [x + w, y + h], [x, y + h]];
         let c = [top, top, bottom, bottom];
         for i in [0, 1, 2, 0, 2, 3] {
@@ -3239,7 +2817,6 @@ impl HudBatch {
                 color: c[i],
                 depth: 0.0,
                 glint_uv: [0.0, 0.0],
-                cit_tint: u32::MAX,
                 text: 0,
             });
         }
@@ -3257,40 +2834,12 @@ impl HudBatch {
         color: u32,
         shadow: bool,
     ) -> f32 {
-        let mut scratch = HudGlyphScratch::new();
-        self.text_with_scratch(atlas, text, x, y, color, shadow, &mut scratch)
-    }
-    /// [`Self::text`], reusing `scratch` for staged glyphs across draws.
-    pub fn text_with_scratch(
-        &mut self,
-        atlas: &HudAtlas,
-        text: &str,
-        x: f32,
-        y: f32,
-        color: u32,
-        shadow: bool,
-        scratch: &mut HudGlyphScratch,
-    ) -> f32 {
-        if !crate::lang::bidirectional() && text.is_ascii() {
-            scratch.0.clear();
-            let cursor = prepare_glyphs_plain_ascii(
-                &atlas.font,
-                text,
-                x,
-                color,
-                atlas.text_shaders.has_gui(),
-                &mut scratch.0,
-            );
-            self.emit_prepared_glyphs(atlas, &scratch.0, y, shadow, false, None);
-            scratch.0.clear();
-            return cursor - x;
-        }
         let t = if text.contains('§') {
             crate::text::Text::legacy(text)
         } else {
             crate::text::Text::literal(text)
         };
-        self.text_styled_with_scratch(atlas, &t, x, y, color, shadow, scratch)
+        self.text_styled(atlas, &t, x, y, color, shadow)
     }
     /// Font.drawInternal: styled glyphs, shadows first, with bold, italic,
     /// underline and strikethrough. `color` is the default colour and alpha.
@@ -3303,66 +2852,7 @@ impl HudBatch {
         color: u32,
         shadow: bool,
     ) -> f32 {
-        self.styled_text(
-            atlas,
-            text,
-            x,
-            y,
-            color,
-            shadow,
-            false,
-            None,
-            atlas.text_shaders.has_gui(),
-        )
-    }
-    /// [`Self::text_styled`] scaled by `scale` about `(x, y)`, as a pose scale
-    /// about that point draws it: the glyphs and their shadow grow from the
-    /// line's top left. Returns the drawn width, the unscaled advance times
-    /// `scale`. A scale of 1.0 draws exactly as `text_styled` does; a scale
-    /// that is not finite, zero or negative draws nothing and returns 0.
-    pub fn text_styled_scaled(
-        &mut self,
-        atlas: &HudAtlas,
-        text: &crate::text::Text,
-        x: f32,
-        y: f32,
-        color: u32,
-        shadow: bool,
-        scale: f32,
-    ) -> f32 {
-        if !scale.is_finite() || scale <= 0.0 {
-            return 0.0;
-        }
-        let start = self.vertices.len();
-        let width = self.text_styled(atlas, text, x, y, color, shadow);
-        if scale != 1.0 {
-            self.scale_since(start, x, y, scale, scale);
-        }
-        width * scale
-    }
-    /// [`Self::text_styled`], reusing `scratch` for staged glyphs across draws.
-    pub fn text_styled_with_scratch(
-        &mut self,
-        atlas: &HudAtlas,
-        text: &crate::text::Text,
-        x: f32,
-        y: f32,
-        color: u32,
-        shadow: bool,
-        scratch: &mut HudGlyphScratch,
-    ) -> f32 {
-        self.styled_text_into(
-            atlas,
-            text,
-            x,
-            y,
-            color,
-            shadow,
-            false,
-            None,
-            atlas.text_shaders.has_gui(),
-            scratch,
-        )
+        self.styled_text(atlas, text, x, y, color, shadow, false, None)
     }
     /// `text_styled` for text drawn in the world (`TextRenderable.render`
     /// with `flat` false): each quad's `depth` is its z in text units, the
@@ -3378,19 +2868,9 @@ impl HudBatch {
         color: u32,
         shadow: bool,
     ) -> f32 {
-        self.styled_text(
-            atlas,
-            text,
-            x,
-            y,
-            color,
-            shadow,
-            true,
-            None,
-            atlas.text_shaders.has_world(),
-        )
+        self.styled_text(atlas, text, x, y, color, shadow, true, None)
     }
-    /// `Font.prepare8xTextOutline`: eight glyph offsets in the outline color,
+    /// `Font.drawInBatch8xOutline`: eight glyph offsets in the outline color,
     /// then the original text. Returns (advance, first front-text vertex), so
     /// world rendering can use POLYGON_OFFSET for the front and NORMAL for
     /// its outline. Offsets use each glyph's own shadow offset (unihex: 0.5).
@@ -3403,11 +2883,10 @@ impl HudBatch {
         color: u32,
         outline: u32,
     ) -> (f32, usize) {
-        let mut scratch = HudGlyphScratch::new();
         for dx in -1..=1 {
             for dy in -1..=1 {
                 if dx != 0 || dy != 0 {
-                    self.styled_text_into(
+                    self.styled_text(
                         atlas,
                         text,
                         x,
@@ -3416,26 +2895,13 @@ impl HudBatch {
                         false,
                         true,
                         Some((outline, [dx as f32, dy as f32])),
-                        atlas.text_shaders.has_world(),
-                        &mut scratch,
                     );
                 }
             }
         }
         let front = self.vertices.len();
         (
-            self.styled_text_into(
-                atlas,
-                text,
-                x,
-                y,
-                color,
-                false,
-                true,
-                None,
-                atlas.text_shaders.has_world(),
-                &mut scratch,
-            ),
+            self.styled_text(atlas, text, x, y, color, false, true, None),
             front,
         )
     }
@@ -3450,81 +2916,79 @@ impl HudBatch {
         shadow: bool,
         world: bool,
         outline: Option<(u32, [f32; 2])>,
-        use_pages: bool,
     ) -> f32 {
-        let mut scratch = HudGlyphScratch::new();
-        self.styled_text_into(
-            atlas,
-            text,
-            x,
-            y,
-            color,
-            shadow,
-            world,
-            outline,
-            use_pages,
-            &mut scratch,
-        )
-    }
-    #[allow(clippy::too_many_arguments)]
-    fn styled_text_into(
-        &mut self,
-        atlas: &HudAtlas,
-        text: &crate::text::Text,
-        x: f32,
-        y: f32,
-        color: u32,
-        shadow: bool,
-        world: bool,
-        outline: Option<(u32, [f32; 2])>,
-        use_pages: bool,
-        scratch: &mut HudGlyphScratch,
-    ) -> f32 {
-        scratch.0.clear();
-        let cursor = if is_plain_ltr_ascii(text) {
-            prepare_glyphs_ascii(
-                &atlas.font,
-                text,
-                x,
-                color,
-                world,
-                use_pages,
-                &mut scratch.0,
-            )
-        } else {
-            prepare_glyphs_general(
-                &atlas.font,
-                text,
-                x,
-                color,
-                world,
-                use_pages,
-                &mut scratch.0,
-                &mut self.inline_profiles,
-            )
-        };
-        self.emit_prepared_glyphs(atlas, &scratch.0, y, shadow, world, outline);
-        scratch.0.clear();
-        cursor - x
-    }
-
-    fn emit_prepared_glyphs(
-        &mut self,
-        atlas: &HudAtlas,
-        glyphs: &[PreparedGlyph],
-        y: f32,
-        shadow: bool,
-        world: bool,
-        outline: Option<(u32, [f32; 2])>,
-    ) {
+        // StringDecomposer.iterateFormatted inside Font.drawInternal:
+        // `§` codes inside a span restyle what follows and are not drawn.
+        let text = text.resolved();
+        // Language.getVisualOrder: shaped and reordered for right-to-left text.
+        let text = crate::bidi::visual(&text);
         let font = &atlas.font;
+        let alpha = (color >> 24) as u8;
+        let mut glyphs = Vec::new();
+        let mut cursor = x;
+        let mut previous = None;
+        for (i, (ch, style)) in text.chars().enumerate() {
+            let object = (ch == '\u{fffc}')
+                .then_some(style.inline_object.as_ref())
+                .flatten();
+            if let Some(crate::text::InlineObject::Player { profile, .. }) = object
+                && self.inline_profiles.len() < 256
+                && !self.inline_profiles.contains(profile)
+            {
+                self.inline_profiles.push(profile.clone());
+            }
+            // Font.PreparedTextBuilder.accept: lines start 1 left of a
+            // sequence's first character. Language.getVisualOrder makes a
+            // sequence of each run of one style, which world text has.
+            let first = i == 0 || world && previous != Some(style);
+            previous = Some(style);
+            // The style's font (`Style.getFont`), the default one unless set; a hand-written
+            // skin's take of the letter by where it stands.
+            let mut g = if object.is_some() {
+                crate::font::Glyph {
+                    rect: None,
+                    left: 0.0,
+                    top: 0.0,
+                    right: 0.0,
+                    bottom: 8.0,
+                    advance: 8.0,
+                    offset: 1.0,
+                }
+            } else {
+                font.glyph_varied(ch, style, take_seed(x, y, i))
+            };
+            // Font.StringRenderOutput.accept: obfuscated characters draw a
+            // random glyph of the same width each frame.
+            if object.is_none() && style.obfuscated == Some(true) && ch != ' ' {
+                g = font.random_glyph(style, g.advance);
+            }
+            let c = style.color.map_or(color, |rgb| {
+                rgba((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8, alpha)
+            });
+            let bold = object.is_none() && style.is_bold();
+            let advance = g.advance + if bold { g.offset } else { 0.0 };
+            glyphs.push((
+                cursor,
+                g,
+                c,
+                style.shadow_color,
+                bold,
+                style.is_italic(),
+                style.underlined == Some(true),
+                style.strikethrough == Some(true),
+                first,
+                advance,
+                object.cloned(),
+            ));
+            cursor += advance;
+        }
         self.patches.extend(font.take_patches());
         let white = font.white();
         let has_shadow = outline.is_none()
             && (shadow
                 || glyphs
                     .iter()
-                    .any(|glyph| glyph.custom_shadow.is_some_and(|color| color != 0)));
+                    .any(|glyph| glyph.3.is_some_and(|color| color != 0)));
         let passes: &[bool] = if has_shadow { &[true, false] } else { &[false] };
         // ARGB.scaleRGB(color, 0.25): the default shadow colour.
         let shade = |c: u32| {
@@ -3537,21 +3001,27 @@ impl HudBatch {
             )
         };
         for &is_shadow in passes {
-            for prepared in glyphs {
-                let gx = prepared.x;
-                let native_rect = prepared.glyph.rect;
-                let page = prepared.page;
-                let effect = prepared.effect;
-                let g = page.map_or(prepared.glyph, |p| p.glyph);
-                let c = prepared.color;
-                let custom_shadow = prepared.custom_shadow;
+            for (
+                gx,
+                g,
+                c,
+                custom_shadow,
+                bold,
+                italic,
+                underline,
+                strike,
+                first,
+                advance,
+                object,
+            ) in &glyphs
+            {
                 let shadow_color = if let Some(argb) = custom_shadow {
                     let text_alpha = (c >> 24) as u8 as u16;
                     let shadow_alpha = (argb >> 24) as u8 as u16;
                     let alpha = (shadow_alpha * text_alpha / 255) as u8;
-                    rgba((argb >> 16) as u8, (argb >> 8) as u8, argb as u8, alpha)
+                    rgba((argb >> 16) as u8, (argb >> 8) as u8, *argb as u8, alpha)
                 } else {
-                    shade(c)
+                    shade(*c)
                 };
                 let has_shadow = outline.is_none()
                     && (custom_shadow.is_some_and(|argb| argb != 0)
@@ -3563,14 +3033,14 @@ impl HudBatch {
                 let (dx, col) = if is_shadow {
                     (g.offset, shadow_color)
                 } else {
-                    (0.0, c)
+                    (0.0, *c)
                 };
                 let (px, py, col) = if let Some((color, [dx, dy])) = outline {
-                    (gx + dx * g.offset, y + dy * g.offset, color)
+                    (*gx + dx * g.offset, y + dy * g.offset, color)
                 } else {
-                    (gx + dx, y + dx, col)
+                    (*gx + dx, y + dx, col)
                 };
-                if let Some(object) = &prepared.object {
+                if let Some(object) = object {
                     // `PlainTextRenderable.render`: sprite glyphs use the same
                     // shadow colour and offset as text, with the front at SHADOW_DEPTH.
                     let start = self.vertices.len();
@@ -3582,8 +3052,8 @@ impl HudBatch {
                     }
                     continue;
                 }
-                let shear = |v: f32| if prepared.italic { 1.0 - 0.25 * v } else { 0.0 };
-                let thick = if prepared.bold { 0.1 } else { 0.0 };
+                let shear = |v: f32| if *italic { 1.0 - 0.25 * v } else { 0.0 };
+                let thick = if *bold { 0.1 } else { 0.0 };
                 let draw = |batch: &mut Self, ox: f32| match g.rect {
                     Some(r) => {
                         let (x0, x1, y0, y1) = (
@@ -3602,23 +3072,6 @@ impl HudBatch {
                             [[r.u0, r.v0], [r.u1, r.v0], [r.u1, r.v1], [r.u0, r.v1]],
                             col,
                         );
-                        if let Some(page) = page.filter(|p| p.page != 0) {
-                            let vertices = &mut batch.vertices;
-                            let start = vertices.len() - 6;
-                            let stock = native_rect.unwrap_or(white);
-                            for (v, (u, y)) in vertices[start..].iter_mut().zip([
-                                (stock.u0, stock.v0),
-                                (stock.u1, stock.v0),
-                                (stock.u1, stock.v1),
-                                (stock.u0, stock.v0),
-                                (stock.u1, stock.v1),
-                                (stock.u0, stock.v1),
-                            ]) {
-                                v.glint_uv = v.uv;
-                                v.uv = [u, y];
-                                v.set_font_page(page.page);
-                            }
-                        }
                     }
                     None if g.right > 0.0 => {
                         // SpecialGlyphs.MISSING: a 5x8 outline.
@@ -3642,35 +3095,32 @@ impl HudBatch {
                         }
                     }
                 };
-                let glyph_start = self.vertices.len();
+                let glyph = self.vertices.len();
+                let start = self.vertices.len();
                 draw(self, 0.0);
-                lift(self, glyph_start, base);
-                if prepared.bold {
+                lift(self, start, base);
+                if *bold {
                     let start = self.vertices.len();
                     draw(self, g.offset);
                     lift(self, start, base + 0.001);
                 }
-                let x0 = if prepared.first { px - 1.0 } else { px };
+                let x0 = if *first { px - 1.0 } else { px };
                 let start = self.vertices.len();
-                if prepared.strike {
-                    self.rect_uv(x0, py + 3.5, px + prepared.advance - x0, 1.0, white, col);
+                if *strike {
+                    self.rect_uv(x0, py + 3.5, px + *advance - x0, 1.0, white, col);
                 }
-                if prepared.underline {
-                    self.rect_uv(x0, py + 8.0, px + prepared.advance - x0, 1.0, white, col);
+                if *underline {
+                    self.rect_uv(x0, py + 8.0, px + *advance - x0, 1.0, white, col);
                 }
                 lift(self, start, base + 0.01);
-                if let Some(effect) = effect {
-                    stamp_text_effect(&mut self.vertices[start..], effect);
-                }
                 if !world {
-                    for v in &mut self.vertices[glyph_start..] {
-                        if v.text == 0 {
-                            v.text = NATIVE_HUD_TEXT;
-                        }
+                    for v in &mut self.vertices[glyph..] {
+                        v.text = 1;
                     }
                 }
             }
         }
+        cursor - x
     }
 
     fn draw_inline_object(
@@ -3724,36 +3174,8 @@ impl HudBatch {
                     );
                 }
             }
-            InlineObject::Atlas {
-                atlas: atlas_name,
-                sprite,
-                ..
-            } => {
-                let dynamic = &atlas.dynamic_sprites;
-                if !dynamic.is_empty()
-                    && atlas_name.strip_prefix("minecraft:").unwrap_or(atlas_name) == "gui"
-                    && let Some(&handle) = dynamic
-                        .get(sprite.as_str())
-                        .or_else(|| dynamic.get(&gui_sprite::atlas_key_of_gui_sprite(sprite)))
-                {
-                    let start = self.vertices.len();
-                    self.rect_uv(
-                        x,
-                        y,
-                        8.0,
-                        8.0,
-                        Rect {
-                            u0: 0.0,
-                            v0: 0.0,
-                            u1: 1.0,
-                            v1: 1.0,
-                            w: 8,
-                            h: 8,
-                        },
-                        tint,
-                    );
-                    self.blend_since(start, Blend::DynamicTexture(handle));
-                } else if let Some(rect) = atlas.inline_object_sprite(object) {
+            InlineObject::Atlas { .. } => {
+                if let Some(rect) = atlas.inline_object_sprite(object) {
                     self.rect_uv(x, y, 8.0, 8.0, rect, tint);
                 }
             }
@@ -3775,17 +3197,7 @@ impl HudBatch {
     ) -> usize {
         let x = -atlas.font.width_text(text) / 2.0;
         let start = self.vertices.len();
-        let advance = self.styled_text(
-            atlas,
-            text,
-            x,
-            y,
-            color,
-            false,
-            false,
-            None,
-            atlas.text_shaders.has_world(),
-        );
+        let advance = self.text_styled(atlas, text, x, y, color, false);
         if background >> 24 == 0 {
             return 0;
         }
@@ -3793,240 +3205,10 @@ impl HudBatch {
         // from a pixel above the line to 9 below its top.
         let glyphs = self.vertices.split_off(start);
         self.fill(atlas, x - 1.0, y - 1.0, advance + 1.0, 10.0, background);
-        if atlas.text_shaders.has_world()
-            && let Some(effect) = atlas.font.page_white()
-        {
-            stamp_text_effect(&mut self.vertices[start..], effect);
-        }
         let behind = self.vertices.len() - start;
         self.vertices.extend(glyphs);
         behind
     }
-}
-
-/// True when `text` is pure ASCII in a left-to-right language: no legacy `§` codes
-/// (U+00A7), no U+FFFC inline objects, and no directional/RTL characters (>= U+0590),
-/// so `Text::resolved()` and `bidi::visual()` are exact no-ops.
-fn is_plain_ltr_ascii(text: &crate::text::Text) -> bool {
-    !crate::lang::bidirectional() && text.spans.iter().all(|span| span.text.is_ascii())
-}
-
-fn prepare_glyphs_plain_ascii(
-    font: &crate::font::Font,
-    text: &str,
-    x: f32,
-    color: u32,
-    use_pages: bool,
-    glyphs: &mut Vec<PreparedGlyph>,
-) -> f32 {
-    let default_style = crate::text::Style::default();
-    let mut cursor = x;
-    for byte in text.bytes() {
-        let ch = char::from(byte);
-        let mut g = font.glyph(ch);
-        let page = if use_pages {
-            font.page_glyph(ch, &default_style)
-        } else {
-            None
-        };
-        if g.rect.is_none() && page.is_some_and(|p| p.glyph.rect.is_some()) {
-            g.rect = font.native_missing_rect();
-        }
-        let advance = page.map_or(g.advance, |p| p.glyph.advance);
-        glyphs.push(PreparedGlyph {
-            x: cursor,
-            glyph: g,
-            page,
-            effect: None,
-            color,
-            custom_shadow: None,
-            bold: false,
-            italic: false,
-            underline: false,
-            strike: false,
-            first: glyphs.is_empty(),
-            advance,
-            object: None,
-        });
-        cursor += advance;
-    }
-    cursor
-}
-
-fn prepare_glyphs_ascii(
-    font: &crate::font::Font,
-    text: &crate::text::Text,
-    x: f32,
-    color: u32,
-    world: bool,
-    use_pages: bool,
-    glyphs: &mut Vec<PreparedGlyph>,
-) -> f32 {
-    let alpha = (color >> 24) as u8;
-    let mut cursor = x;
-    let mut previous = None;
-    for span in &text.spans {
-        if span.text.is_empty() {
-            continue;
-        }
-        let style = &span.style;
-        let style_changed = world && previous != Some(style);
-        previous = Some(style);
-        let c = style.color.map_or(color, |rgb| {
-            rgba((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8, alpha)
-        });
-        let bold = style.is_bold();
-        let italic = style.is_italic();
-        let underline = style.underlined == Some(true);
-        let strike = style.strikethrough == Some(true);
-        let obfuscated = style.obfuscated == Some(true);
-        let effect = if use_pages && (underline || strike) {
-            font.page_white()
-        } else {
-            None
-        };
-        for (j, byte) in span.text.bytes().enumerate() {
-            let ch = char::from(byte);
-            let first = glyphs.is_empty() || (j == 0 && style_changed);
-            let mut g = font.glyph_styled(ch, style);
-            let page;
-            if obfuscated && ch != ' ' {
-                let source_advance = if use_pages {
-                    font.page_metric(ch, style).map_or(g.advance, |m| m.advance)
-                } else {
-                    g.advance
-                };
-                (g, page) = font.obfuscated_glyphs(style, source_advance, use_pages);
-            } else {
-                page = if use_pages {
-                    font.page_glyph(ch, style)
-                } else {
-                    None
-                };
-            }
-            if g.rect.is_none() && page.is_some_and(|p| p.glyph.rect.is_some()) {
-                g.rect = font.native_missing_rect();
-            }
-            let drawn_glyph = page.map_or(g, |p| p.glyph);
-            let advance = drawn_glyph.advance + if bold { drawn_glyph.offset } else { 0.0 };
-            glyphs.push(PreparedGlyph {
-                x: cursor,
-                glyph: g,
-                page,
-                effect,
-                color: c,
-                custom_shadow: style.shadow_color,
-                bold,
-                italic,
-                underline,
-                strike,
-                first,
-                advance,
-                object: None,
-            });
-            cursor += advance;
-        }
-    }
-    cursor
-}
-
-fn prepare_glyphs_general(
-    font: &crate::font::Font,
-    text: &crate::text::Text,
-    x: f32,
-    color: u32,
-    world: bool,
-    use_pages: bool,
-    glyphs: &mut Vec<PreparedGlyph>,
-    inline_profiles: &mut Vec<std::sync::Arc<serde_json::Value>>,
-) -> f32 {
-    // StringDecomposer.iterateFormatted inside Font.drawInternal:
-    // `§` codes inside a span restyle what follows and are not drawn.
-    let text = text.resolved();
-    // Language.getVisualOrder: shaped and reordered for right-to-left text.
-    let text = crate::bidi::visual(&text);
-    let alpha = (color >> 24) as u8;
-    let mut cursor = x;
-    let mut previous = None;
-    for (i, (ch, style)) in text.chars().enumerate() {
-        let object = (ch == '\u{fffc}')
-            .then_some(style.inline_object.as_ref())
-            .flatten();
-        if let Some(crate::text::InlineObject::Player { profile, .. }) = object
-            && inline_profiles.len() < 256
-            && !inline_profiles.contains(profile)
-        {
-            inline_profiles.push(profile.clone());
-        }
-        // Font.PreparedTextBuilder.accept: lines start 1 left of a
-        // sequence's first character. Language.getVisualOrder makes a
-        // sequence of each run of one style, which world text has.
-        let first = i == 0 || world && previous != Some(style);
-        previous = Some(style);
-        // The style's font (`Style.getFont`), the default one unless set.
-        let mut g = if object.is_some() {
-            crate::font::Glyph {
-                rect: None,
-                left: 0.0,
-                top: 0.0,
-                right: 0.0,
-                bottom: 8.0,
-                advance: 8.0,
-                offset: 1.0,
-            }
-        } else {
-            font.glyph_styled(ch, style)
-        };
-        // Font.StringRenderOutput.accept: obfuscated characters draw a
-        // random glyph of the same width each frame.
-        let page;
-        if object.is_none() && style.obfuscated == Some(true) && ch != ' ' {
-            let source_advance = if use_pages {
-                font.page_metric(ch, style).map_or(g.advance, |m| m.advance)
-            } else {
-                g.advance
-            };
-            (g, page) = font.obfuscated_glyphs(style, source_advance, use_pages);
-        } else {
-            page = if use_pages && object.is_none() {
-                font.page_glyph(ch, style)
-            } else {
-                None
-            };
-        }
-        if g.rect.is_none() && page.is_some_and(|p| p.glyph.rect.is_some()) {
-            g.rect = font.native_missing_rect();
-        }
-        let effect =
-            if use_pages && (style.underlined == Some(true) || style.strikethrough == Some(true)) {
-                font.page_white()
-            } else {
-                None
-            };
-        let c = style.color.map_or(color, |rgb| {
-            rgba((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8, alpha)
-        });
-        let bold = object.is_none() && style.is_bold();
-        let drawn_glyph = page.map_or(g, |p| p.glyph);
-        let advance = drawn_glyph.advance + if bold { drawn_glyph.offset } else { 0.0 };
-        glyphs.push(PreparedGlyph {
-            x: cursor,
-            glyph: g,
-            page,
-            effect,
-            color: c,
-            custom_shadow: style.shadow_color,
-            bold,
-            italic: style.is_italic(),
-            underline: style.underlined == Some(true),
-            strike: style.strikethrough == Some(true),
-            first,
-            advance,
-            object: object.cloned(),
-        });
-        cursor += advance;
-    }
-    cursor
 }
 
 fn inline_profile_name(profile: &serde_json::Value) -> Option<&str> {
@@ -4062,45 +3244,16 @@ impl HudUniform {
 }
 use crate::gfx::hud_coverage::{self, Pipeline};
 
-/// `BlendFunction.INVERT`: ONE_MINUS_DST_COLOR, ONE_MINUS_SRC_COLOR, ONE, ZERO.
-const GUI_INVERT: wgpu::BlendState = wgpu::BlendState {
-    color: wgpu::BlendComponent {
-        src_factor: wgpu::BlendFactor::OneMinusDst,
-        dst_factor: wgpu::BlendFactor::OneMinusSrc,
-        operation: wgpu::BlendOperation::Add,
-    },
-    alpha: wgpu::BlendComponent::REPLACE,
-};
-const GUI_ADD: wgpu::BlendComponent = wgpu::BlendComponent {
-    src_factor: wgpu::BlendFactor::One,
-    dst_factor: wgpu::BlendFactor::One,
-    operation: wgpu::BlendOperation::Add,
-};
-/// `BlendFunction.ADDITIVE`: ONE, ONE.
-const GUI_ADDITIVE: wgpu::BlendState = wgpu::BlendState {
-    color: GUI_ADD,
-    alpha: GUI_ADD,
-};
-
 pub struct HudRenderer {
     pictures: HashMap<u64, (Arc<pictures::Picture>, wgpu::BindGroup)>,
-    dynamic_groups: HashMap<u32, (u64, wgpu::BindGroup)>,
-    dynamic_missing_group: Option<wgpu::BindGroup>,
     pub sprite_animations: Vec<(Rect, crate::sprites::SpriteAnimation, (usize, usize, u32))>,
-    animate_scratch: animate::AnimateScratch,
     /// The shared atlas texture, for run-time glyph uploads.
     pub atlas_texture: Option<wgpu::Texture>,
     pipeline: Pipeline,
-    picture_pipeline: Pipeline,
     /// `RenderPipelines.CROSSHAIR`.
     invert_pipeline: Pipeline,
     additive_pipeline: Pipeline,
-    alpha_add_pipeline: Pipeline,
-    alpha_subtract_pipeline: Pipeline,
     depth_pipeline: Pipeline,
-    depth_picture_pipeline: Pipeline,
-    depth_overlay_pipeline: Pipeline,
-    through_walls_overlay_pipeline: Pipeline,
     /// `RenderPipelines.GLINT` over a GUI model (`Blend::DepthGlint`).
     depth_glint_pipeline: Pipeline,
     vignette_pipeline: Pipeline,
@@ -4118,17 +3271,6 @@ pub struct HudRenderer {
     atlas_view: wgpu::TextureView,
     /// The resource pack's text shader, when it has one that works.
     pack_text: Option<pack_text::PackText>,
-    pack_text_grayscale: Option<pack_text::PackText>,
-    font_pages: Option<crate::font::FontPages>,
-    font_page_sampler: Option<wgpu::Sampler>,
-    font_page_generation: u64,
-    font_page_groups: Vec<(crate::font::PageKind, Option<wgpu::BindGroup>)>,
-    pack_gui: Option<pack_text::PackText>,
-    /// The resource pack's `position_tex_color`, when it has one that works, and its bind
-    /// group for each picture a `Blend::PackBlit` reads.
-    pack_blit: Option<pack_text::PackText>,
-    pack_blit_groups: HashMap<u64, wgpu::BindGroup>,
-    pub(crate) pack_item: Option<crate::gfx::core_models::Gui>,
     /// Target pixels per window pixel: above 1 for a screenshot drawn larger than the
     /// window (`Renderer::screenshot_quality`).
     pub zoom: f32,
@@ -4265,9 +3407,10 @@ impl HudRenderer {
             bind_group_layouts: &[Some(&layout)],
             ..Default::default()
         });
-        let attributes = wgpu::vertex_attr_array![0=>Float32x2,1=>Float32x2,2=>Unorm8x4,3=>Float32,4=>Float32x2,5=>Uint32];
-        // `depth`: which comparison to use, and whether the run writes depth.
-        let create = |label, blend, fragment_entry, depth: Option<_>| {
+        let attributes =
+            wgpu::vertex_attr_array![0=>Float32x2,1=>Float32x2,2=>Unorm8x4,3=>Float32,4=>Float32x2];
+        // `depth`: the model's depth test, and whether the run writes depth.
+        let create = |label, blend, fragment_entry, depth: Option<bool>| {
             let desc = wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&pipeline_layout),
@@ -4282,10 +3425,10 @@ impl HudRenderer {
                     })],
                 },
                 primitive: Default::default(),
-                depth_stencil: depth.map(|(compare, write)| wgpu::DepthStencilState {
+                depth_stencil: depth.map(|write| wgpu::DepthStencilState {
                     format: wgpu::TextureFormat::Depth32Float,
                     depth_write_enabled: Some(write),
-                    depth_compare: Some(compare),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
                     stencil: Default::default(),
                     bias: Default::default(),
                 }),
@@ -4307,62 +3450,45 @@ impl HudRenderer {
             Pipeline::new(device, &desc, source, coverage).expect("the HUD's coverage")
         };
         let pipeline = create("HUD", wgpu::BlendState::ALPHA_BLENDING, "fs_main", None);
-        let picture_pipeline = create(
-            "HUD picture",
-            wgpu::BlendState::ALPHA_BLENDING,
-            "fs_picture",
-            None,
-        );
         let depth_pipeline = create(
             "HUD model",
             wgpu::BlendState::ALPHA_BLENDING,
             "fs_main",
-            Some((wgpu::CompareFunction::LessEqual, true)),
+            Some(true),
         );
-        let depth_picture_pipeline = create(
-            "HUD standalone model",
-            wgpu::BlendState::ALPHA_BLENDING,
-            "fs_picture",
-            Some((wgpu::CompareFunction::LessEqual, true)),
-        );
-        let depth_overlay_pipeline = create(
-            "HUD scene overlay",
-            wgpu::BlendState::ALPHA_BLENDING,
-            "fs_main",
-            Some((wgpu::CompareFunction::LessEqual, false)),
-        );
-        let through_walls_overlay_pipeline = create(
-            "HUD scene through-walls overlay",
-            wgpu::BlendState::ALPHA_BLENDING,
-            "fs_main",
-            Some((wgpu::CompareFunction::Always, false)),
-        );
-        let invert_pipeline = create("HUD crosshair", GUI_INVERT, "fs_crosshair", None);
-        let additive_pipeline = create("HUD text highlight", GUI_ADDITIVE, "fs_main", None);
-        let add = GUI_ADD;
-        let channel_delta = |label, operation| {
-            create(
-                label,
-                wgpu::BlendState {
-                    color: wgpu::BlendComponent {
-                        src_factor: wgpu::BlendFactor::SrcAlpha,
-                        dst_factor: wgpu::BlendFactor::One,
-                        operation,
-                    },
-                    alpha: wgpu::BlendComponent {
-                        src_factor: wgpu::BlendFactor::Zero,
-                        dst_factor: wgpu::BlendFactor::One,
-                        operation: wgpu::BlendOperation::Add,
-                    },
+        // BlendFunction.INVERT: ONE_MINUS_DST_COLOR, ONE_MINUS_SRC_COLOR,
+        // ONE, ZERO.
+        let invert_pipeline = create(
+            "HUD crosshair",
+            wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::OneMinusDst,
+                    dst_factor: wgpu::BlendFactor::OneMinusSrc,
+                    operation: wgpu::BlendOperation::Add,
                 },
-                "fs_channel_delta",
-                None,
-            )
+                alpha: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::One,
+                    dst_factor: wgpu::BlendFactor::Zero,
+                    operation: wgpu::BlendOperation::Add,
+                },
+            },
+            "fs_crosshair",
+            None,
+        );
+        // BlendFunction.ADDITIVE: ONE, ONE.
+        let add = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Add,
         };
-        let alpha_add_pipeline = channel_delta("HUD add channels", wgpu::BlendOperation::Add);
-        let alpha_subtract_pipeline = channel_delta(
-            "HUD subtract channels",
-            wgpu::BlendOperation::ReverseSubtract,
+        let additive_pipeline = create(
+            "HUD text highlight",
+            wgpu::BlendState {
+                color: add,
+                alpha: add,
+            },
+            "fs_main",
+            None,
         );
         // RenderPipelines.GLINT tests depth EQUAL and writes none; the faces are
         // the model's own, so LEQUAL passes the same pixels.
@@ -4373,7 +3499,7 @@ impl HudRenderer {
                 alpha: add,
             },
             "fs_main",
-            Some((wgpu::CompareFunction::LessEqual, false)),
+            Some(false),
         );
         // RenderPipelines.VIGNETTE: ZERO, ONE_MINUS_SRC_COLOR, ZERO, ONE.
         let vignette_pipeline = create(
@@ -4409,21 +3535,12 @@ impl HudRenderer {
         });
         Ok(Self {
             pictures: HashMap::new(),
-            dynamic_groups: HashMap::new(),
-            dynamic_missing_group: None,
             atlas_texture: None,
             sprite_animations: Vec::new(),
-            animate_scratch: animate::AnimateScratch::default(),
             pipeline,
-            picture_pipeline,
             invert_pipeline,
             additive_pipeline,
-            alpha_add_pipeline,
-            alpha_subtract_pipeline,
             depth_pipeline,
-            depth_picture_pipeline,
-            depth_overlay_pipeline,
-            through_walls_overlay_pipeline,
             depth_glint_pipeline,
             vignette_pipeline,
             end_portal_pipeline,
@@ -4437,21 +3554,8 @@ impl HudRenderer {
             coverage,
             atlas_view: view.clone(),
             pack_text: None,
-            pack_text_grayscale: None,
-            font_pages: None,
-            font_page_sampler: None,
-            font_page_generation: 0,
-            font_page_groups: Vec::new(),
-            pack_gui: None,
-            pack_blit: None,
-            pack_blit_groups: HashMap::new(),
-            pack_item: None,
             zoom: 1.0,
         })
-    }
-
-    pub(crate) fn pack_model_coverage(&self) -> bool {
-        self.coverage
     }
     /// Draw the CIT glint layers of `textures` (the pack's enchantment rules); `None` or no
     /// textures draws none.
@@ -4465,103 +3569,15 @@ impl HudRenderer {
             cit_glint::CitGlintPass::new(device, queue, self.format, &self.layout, t, self.coverage)
         });
     }
-    /// Install a generation's GUI text programs and its shared font textures.
-    pub fn set_text_shaders(
-        &mut self,
-        device: &wgpu::Device,
-        shaders: &crate::gfx::core_text::TextShaders,
-    ) {
-        let build = |shader: Option<&crate::core_shader::CoreProgram>| {
-            pack_text::PackText::new(
-                device,
-                self.format,
-                &self.atlas_view,
-                shader?,
-                self.coverage,
-                pack_text::Kind::Text,
-                Some(&shaders.modifiers),
-            )
-        };
-        self.pack_text = build(shaders.gui.as_deref());
-        self.pack_text_grayscale = build(shaders.gui_grayscale.as_deref());
-        self.font_pages.clone_from(&shaders.pages);
-        self.font_page_sampler = self
-            .font_pages
-            .as_ref()
-            .map(|_| crate::font::nearest_repeat(device));
-        self.font_page_groups.clear();
-    }
-
-    pub(crate) fn font_pages(&self) -> Option<&crate::font::FontPages> {
-        self.font_pages.as_ref()
-    }
-
-    fn prepare_font_groups(&mut self, device: &wgpu::Device) {
-        if let (Some(pages), Some(sampler)) = (&self.font_pages, &self.font_page_sampler) {
-            let generation = pages.generation();
-            if self.font_page_generation != generation {
-                self.font_page_groups.clear();
-                self.font_page_generation = generation;
-            }
-            let groups = &mut self.font_page_groups;
-            let (color, grayscale) = (&self.pack_text, &self.pack_text_grayscale);
-            pages.for_each_view(groups.len(), |kind, view| {
-                let pack = match kind {
-                    crate::font::PageKind::Color => color,
-                    crate::font::PageKind::Grayscale => grayscale,
-                };
-                groups.push((
-                    kind,
-                    pack.as_ref()
-                        .map(|p| p.texture_group(device, view, sampler)),
-                ));
-            });
-        }
-    }
-    /// Draw `GuiGraphicsExtractor.fill` and its blend variants with the pack's `core/gui`.
-    pub fn set_gui_shader(
+    /// Draw the GUI's text with `shader` (`HudAtlas::text_shader`), or natively.
+    pub fn set_text_shader(
         &mut self,
         device: &wgpu::Device,
         shader: Option<&crate::core_shader::CoreProgram>,
     ) {
-        self.pack_gui = shader.and_then(|shader| {
-            pack_text::PackText::new(
-                device,
-                self.format,
-                &self.atlas_view,
-                shader,
-                self.coverage,
-                pack_text::Kind::Fill,
-                None,
-            )
+        self.pack_text = shader.and_then(|shader| {
+            pack_text::PackText::new(device, self.format, &self.atlas_view, shader, self.coverage)
         });
-    }
-
-    /// Draw original GUI textures `HudBatch::pack_blit` records with `shader`, or natively.
-    pub fn set_blit_shader(
-        &mut self,
-        device: &wgpu::Device,
-        shader: Option<&crate::core_shader::CoreProgram>,
-    ) {
-        // The pictures are made again with the new shader's bind groups.
-        self.pictures.clear();
-        self.pack_blit_groups.clear();
-        self.pack_blit = shader.and_then(|shader| {
-            pack_text::PackText::new(
-                device,
-                self.format,
-                &self.atlas_view,
-                shader,
-                self.coverage,
-                pack_text::Kind::Blit,
-                None,
-            )
-        });
-    }
-    /// The pictures are made and uploaded again on the next `prepare`: a frame given up
-    /// (#13624) dropped their uploads.
-    pub fn forget_pictures(&mut self) {
-        self.pictures.clear();
     }
     /// Stage `patches` into the shared atlas texture.
     pub fn upload_patches(
@@ -4606,12 +3622,10 @@ impl HudRenderer {
         size: [u32; 2],
     ) {
         self.prepare_pictures(device, uploads, encoder, batch);
-        self.prepare_dynamic_textures(device, uploads, encoder, batch);
         self.upload_patches(uploads, encoder, &batch.patches);
         if batch.vertices.is_empty() || size.contains(&0) {
             return;
         }
-        self.prepare_font_groups(device);
         let count = batch.vertices.len() as u64;
         if count > self.capacity {
             self.capacity = count.next_power_of_two();
@@ -4643,19 +3657,8 @@ impl HudRenderer {
                 batch.glint_colour,
             )),
         );
-        for pack in [
-            &self.pack_text,
-            &self.pack_text_grayscale,
-            &self.pack_gui,
-            &self.pack_blit,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            pack.prepare(uploads, encoder, batch, size, batch.scale * self.zoom);
-        }
-        if let Some(item) = &self.pack_item {
-            item.prepare(uploads, encoder, batch, size, batch.scale * self.zoom);
+        if let Some(pack_text) = &self.pack_text {
+            pack_text.prepare(uploads, encoder, batch, size, batch.scale * self.zoom);
         }
     }
     /// Draw the batch `prepare` staged.
@@ -4714,8 +3717,23 @@ impl HudRenderer {
         let runs = batch.runs_in(vertices);
         let mut at = 0;
         while at < runs.len() {
-            let (clip, pass_runs) = hud_pass_runs(&runs[at..]);
-            let end = at + pass_runs;
+            let clip = match runs[at].1 {
+                Blend::Depth(clip) | Blend::DepthGlint(clip) => Some(clip),
+                _ => None,
+            };
+            let end = if let Some(clip) = clip {
+                // The model's glint shares its pass and depth buffer.
+                at + 1
+                    + runs[at + 1..]
+                        .iter()
+                        .take_while(|(_, b)| *b == Blend::DepthGlint(clip))
+                        .count()
+            } else {
+                runs[at..]
+                    .iter()
+                    .position(|(_, b)| matches!(b, Blend::Depth(_) | Blend::DepthGlint(_)))
+                    .map_or(runs.len(), |n| at + n)
+            };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("HUD"),
                 timestamp_writes: timing.as_deref_mut().and_then(|t| t.writes("HUD")),
@@ -4732,7 +3750,6 @@ impl HudRenderer {
             });
             pass.set_bind_group(0, &self.group, &[]);
             pass.set_vertex_buffer(0, self.buffer.slice(..));
-            let mut scissor = None;
             if let Some(clip) = clip {
                 let [x, y, w, h] = clip.map(|v| (v as f32 * self.zoom) as u32);
                 let (x, y) = (x.min(size[0]), y.min(size[1]));
@@ -4744,154 +3761,47 @@ impl HudRenderer {
                 pass.set_scissor_rect(x, y, w, h);
             }
             for (range, blend) in &runs[at..end] {
-                if let Some(bounds) = blend.core_scissor() {
-                    let scale = batch.scale * self.zoom;
-                    let [x0, y0, x1, y1] = bounds.map(|b| (f32::from_bits(b) * scale) as u32);
-                    let (x, y) = (x0.min(size[0]), y0.min(size[1]));
-                    let w = x1.min(size[0]).saturating_sub(x);
-                    let h = y1.min(size[1]).saturating_sub(y);
-                    if w == 0 || h == 0 {
-                        continue;
-                    }
-                    if scissor != Some([x, y, w, h]) {
-                        pass.set_scissor_rect(x, y, w, h);
-                        scissor = Some([x, y, w, h]);
-                    }
-                } else if scissor.take().is_some() {
-                    pass.set_scissor_rect(0, 0, size[0], size[1]);
-                }
                 let pipeline = match blend {
                     Blend::Picture(id) => {
                         self.draw_picture(&mut pass, *id, range.clone(), coverage.is_some());
                         continue;
                     }
-                    Blend::DynamicTexture(handle) => {
-                        self.draw_dynamic_texture(
-                            &mut pass,
-                            *handle,
-                            range.clone(),
-                            self.picture_pipeline.get(coverage.is_some()),
-                        );
-                        continue;
-                    }
-                    Blend::DepthDynamicTexture(_, handle, _) => {
-                        self.draw_dynamic_texture(
-                            &mut pass,
-                            *handle,
-                            range.clone(),
-                            self.depth_picture_pipeline.get(coverage.is_some()),
-                        );
-                        continue;
-                    }
                     Blend::Alpha => &self.pipeline,
                     Blend::Invert => &self.invert_pipeline,
                     Blend::Additive => &self.additive_pipeline,
-                    Blend::AlphaAdd => &self.alpha_add_pipeline,
-                    Blend::AlphaSubtract => &self.alpha_subtract_pipeline,
-                    Blend::Depth(_) | Blend::DepthScene { overlay: None, .. } => {
-                        &self.depth_pipeline
-                    }
+                    Blend::Depth(_) => &self.depth_pipeline,
                     Blend::DepthGlint(_) => &self.depth_glint_pipeline,
-                    Blend::DepthScene {
-                        overlay: Some(OverlayDepth::Tested),
-                        ..
-                    } => &self.depth_overlay_pipeline,
-                    Blend::DepthScene {
-                        overlay: Some(OverlayDepth::ThroughWalls),
-                        ..
-                    } => &self.through_walls_overlay_pipeline,
                     Blend::Vignette => &self.vignette_pipeline,
                     Blend::EndPortal => &self.end_portal_pipeline,
-                    Blend::ItemModel(block_light) => {
-                        if let Some(item) = &self.pack_item {
-                            item.draw(&mut pass, range.clone(), *block_light, coverage.is_some());
-                            pass.set_bind_group(0, &self.group, &[]);
-                            continue;
-                        }
-                        &self.pipeline
-                    }
                     Blend::CitGlint(blend) => {
                         if let Some(cit) = &self.cit_glint {
                             cit.draw(&mut pass, *blend, range.clone(), coverage.is_some());
                         }
                         continue;
                     }
-                    Blend::GuiFill(mode, _) => {
-                        if let Some(pack) = &self.pack_gui {
-                            pack.draw_fill(&mut pass, *mode, range.clone(), coverage.is_some());
-                            pass.set_bind_group(0, &self.group, &[]);
-                            continue;
-                        }
-                        match mode {
-                            GuiFill::Alpha => &self.pipeline,
-                            GuiFill::Invert => &self.invert_pipeline,
-                            GuiFill::Additive => &self.additive_pipeline,
-                        }
-                    }
-                    Blend::PackBlit(id) | Blend::PackBlitClipped(id, _) => {
-                        if let (Some(pack), Some(group)) =
-                            (&self.pack_blit, self.pack_blit_groups.get(id))
-                        {
-                            pack.draw_with(&mut pass, group, range.clone(), coverage.is_some());
-                            pass.set_bind_group(0, &self.group, &[]);
-                        }
-                        continue;
-                    }
-                    Blend::PackBlitNative(id)
-                        if self.pack_blit.is_some() && self.pack_blit_groups.contains_key(id) =>
-                    {
-                        continue;
-                    }
-                    Blend::PackBlitNative(_) => &self.pipeline,
                 };
                 let pipeline = pipeline.get(coverage.is_some());
-                if *blend == Blend::Alpha
-                    && (self.pack_text.is_some() || self.pack_text_grayscale.is_some())
-                {
-                    for (part, page) in pack_text::text_runs(&batch.vertices, range.clone()) {
-                        let group = page
-                            .checked_sub(NATIVE_HUD_TEXT + 1)
-                            .and_then(|id| self.font_page_groups.get(id as usize));
-                        let text = group.and_then(|(kind, group)| {
-                            let pack = match kind {
-                                crate::font::PageKind::Color => &self.pack_text,
-                                crate::font::PageKind::Grayscale => &self.pack_text_grayscale,
-                            };
-                            Some((pack.as_ref()?, group.as_ref()?))
-                        });
-                        if let Some((pack, group)) = text {
-                            pack.draw_with(&mut pass, group, part, coverage.is_some());
-                            pass.set_bind_group(0, &self.group, &[]);
-                        } else {
-                            pass.set_pipeline(pipeline);
-                            pass.draw(part, 0..1);
+                match &self.pack_text {
+                    Some(pack_text) if *blend == Blend::Alpha => {
+                        for (part, text) in pack_text::text_runs(&batch.vertices, range.clone()) {
+                            if text {
+                                pack_text.draw(&mut pass, part, coverage.is_some());
+                                pass.set_bind_group(0, &self.group, &[]);
+                            } else {
+                                pass.set_pipeline(pipeline);
+                                pass.draw(part, 0..1);
+                            }
                         }
                     }
-                } else {
-                    pass.set_pipeline(pipeline);
-                    pass.draw(range.clone(), 0..1);
+                    _ => {
+                        pass.set_pipeline(pipeline);
+                        pass.draw(range.clone(), 0..1);
+                    }
                 }
             }
             at = end;
         }
     }
-}
-
-/// The scissor and length of the next pass in an ordered, non-empty run list.
-fn hud_pass_runs(runs: &[(std::ops::Range<u32>, Blend)]) -> (Option<[u32; 4]>, usize) {
-    let first = runs[0].1;
-    let clip = first.depth_clip();
-    let count = if clip.is_some() {
-        1 + runs[1..]
-            .iter()
-            .take_while(|(_, next)| first.shares_depth_pass(*next))
-            .count()
-    } else {
-        runs.iter()
-            .position(|(_, blend)| blend.depth_clip().is_some())
-            .unwrap_or(runs.len())
-    };
-    (clip, count)
 }
 
 #[cfg(test)]
@@ -4900,113 +3810,14 @@ mod coverage_tests;
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn scale_one_filter_keeps_a_row_on_a_cell_boundary() {
-        let mut pixels = vec![0; 24 * 24 * 4];
-        for x in 0..24 {
-            pixels[(24 + x) * 4..(24 + x) * 4 + 4].copy_from_slice(&[255, 255, 255, 255]);
-        }
-        let result = super::resample_rgba(&pixels, 24, 24, 16, 16);
-        assert!(result.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0));
-    }
     use super::*;
 
-    #[test]
-    fn an_appended_batch_keeps_its_scenes_apart() {
-        let clip = [0, 0, 64, 64];
-        let scene = |pass| Blend::DepthScene {
-            clip,
-            pass,
-            overlay: None,
-        };
-        let mut hud = HudBatch::scratch([64, 64]);
-        hud.next_scene_pass = 2;
-        hud.blends.push((0..1, scene(0)));
-        hud.blends.push((1..2, scene(1)));
-        let mut draw = HudBatch::scratch([64, 64]);
-        draw.blends.push((0..1, scene(0)));
-        hud.append(&mut draw);
-        let passes: Vec<u32> = hud
-            .blends
-            .iter()
-            .filter_map(|(_, blend)| match blend {
-                Blend::DepthScene { pass, .. } => Some(*pass),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(passes, [0, 1, 2]);
-        // The counter moves on, so a scene drawn after the merge is distinct too.
-        assert_eq!(hud.next_scene_pass, 3);
-    }
     #[test]
     fn scratch_batch_ignores_view_settings() {
         let batch = HudBatch::scratch([960, 720]);
         let expected = horizon_client_input::window::GuiSize::new([960, 720], 0, false);
         assert_eq!(batch.scale, expected.scale as f32);
         assert_eq!([batch.width, batch.height], expected.size.map(|v| v as f32));
-    }
-    #[test]
-    fn scaled_text_grows_from_its_top_left_and_a_bad_scale_draws_nothing() {
-        let atlas = HudAtlas::build(&ResourceSource::directory(
-            "/nonexistent/horizon-test-assets".into(),
-        ))
-        .unwrap();
-        let text = crate::text::Text::literal("FPS: 60");
-        let bounds = |batch: &HudBatch| {
-            batch.vertices.iter().fold(
-                [
-                    f32::INFINITY,
-                    f32::INFINITY,
-                    f32::NEG_INFINITY,
-                    f32::NEG_INFINITY,
-                ],
-                |[a, b, c, d], v| {
-                    [
-                        a.min(v.pos[0]),
-                        b.min(v.pos[1]),
-                        c.max(v.pos[0]),
-                        d.max(v.pos[1]),
-                    ]
-                },
-            )
-        };
-        let mut plain = HudBatch::scratch([320, 240]);
-        let width = plain.text_styled(&atlas, &text, 10.0, 20.0, u32::MAX, true);
-        assert!(!plain.vertices.is_empty());
-        assert!(width > 0.0);
-        // Scale 1.0 is the unscaled draw, vertex for vertex.
-        let mut same = HudBatch::scratch([320, 240]);
-        let same_width = same.text_styled_scaled(&atlas, &text, 10.0, 20.0, u32::MAX, true, 1.0);
-        assert_eq!(same_width, width);
-        assert_eq!(
-            same.vertices.iter().map(|v| v.pos).collect::<Vec<_>>(),
-            plain.vertices.iter().map(|v| v.pos).collect::<Vec<_>>()
-        );
-        // Scale 2.0 doubles every offset from (10, 20), shadow included, and
-        // the returned width.
-        let mut big = HudBatch::scratch([320, 240]);
-        let big_width = big.text_styled_scaled(&atlas, &text, 10.0, 20.0, u32::MAX, true, 2.0);
-        assert_eq!(big_width, width * 2.0);
-        assert_eq!(big.vertices.len(), plain.vertices.len());
-        let [x0, y0, x1, y1] = bounds(&plain);
-        assert_eq!(
-            bounds(&big),
-            [
-                10.0 + (x0 - 10.0) * 2.0,
-                20.0 + (y0 - 20.0) * 2.0,
-                10.0 + (x1 - 10.0) * 2.0,
-                20.0 + (y1 - 20.0) * 2.0,
-            ]
-        );
-        for scale in [0.0, -1.0, f32::NAN, f32::INFINITY] {
-            let mut batch = HudBatch::scratch([320, 240]);
-            assert_eq!(
-                batch.text_styled_scaled(&atlas, &text, 10.0, 20.0, u32::MAX, true, scale),
-                0.0,
-                "scale {scale}"
-            );
-            assert!(batch.vertices.is_empty(), "scale {scale}");
-        }
     }
     #[test]
     fn animated_texture_metadata_ignores_trailing_pack_signature() {
@@ -5042,8 +3853,7 @@ mod tests {
         assert!(atlas.object_skins.is_empty());
     }
 
-    /// The mod image slot and the dynamic texture page are paid only by a game with a client
-    /// mod loaded; no sprite name reaches the page.
+    /// The mod image slot is paid only by a game with a native mod loaded.
     #[test]
     fn the_mod_image_slot_exists_only_when_a_mod_is_loaded() {
         let root = Path::new("/nonexistent/horizon-test-assets");
@@ -5178,51 +3988,6 @@ mod tests {
         assert!(decode_bytes(webp).is_err());
     }
 
-    /// A pack PNG of a few dozen bytes whose header claims one row more than a full atlas would
-    /// make the decoder reserve 1 GiB; it is refused from its header, with nothing reserved.
-    #[test]
-    fn decode_bytes_refuses_a_png_claiming_a_huge_size() {
-        let error = decode_bytes(&claimed_size_png(16_385, 16_384)).unwrap_err();
-        assert!(
-            error.to_string().contains("16385x16384 PNG is larger"),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn png_sizes_are_bounded_by_a_full_atlas() {
-        let texels = MAX_ATLAS_SIZE * MAX_ATLAS_SIZE;
-        assert_eq!(check_png_size(MAX_ATLAS_SIZE, MAX_ATLAS_SIZE), Ok(()));
-        assert_eq!(check_png_size(16, texels / 16), Ok(()));
-        assert_eq!(check_png_size(texels, 1), Ok(()));
-        assert!(check_png_size(MAX_ATLAS_SIZE + 1, MAX_ATLAS_SIZE).is_err());
-        assert!(check_png_size(texels + 1, 1).is_err());
-        assert!(check_png_size(u32::MAX, u32::MAX).is_err());
-    }
-
-    /// A strip of 16x16 frames longer than any texture side holds about 2 MiB and loads.
-    #[test]
-    fn decode_bytes_reads_a_strip_longer_than_any_texture_side() {
-        let height = crate::atlas_sources::MAX_SPRITE_SIDE as u32 + 16;
-        let (width, read_height, rgba) = decode_bytes(&grey_png(16, height)).unwrap();
-        assert_eq!((width, read_height), (16, height));
-        assert_eq!(rgba.len(), 16 * height as usize * 4);
-        assert_eq!(rgba[..4], [128, 128, 128, 255]);
-    }
-
-    /// A HUD sprite's first frame whose square no atlas holds keeps the whole image, as frame
-    /// metadata that doesn't fit does; an ordinary strip gives its first square frame.
-    #[test]
-    fn a_first_frame_too_large_to_square_keeps_the_image() {
-        let wide = AnimationMetadata::from_json(r#"{"width":16385,"height":1}"#).unwrap();
-        let image = (16_385, 2, vec![7; 16_385 * 2 * 4]);
-        let (w, h, pixels) = first_frame(image, Some(&wide));
-        assert_eq!((w, h, pixels.len()), (16_385, 2, 16_385 * 2 * 4));
-        let strip = AnimationMetadata::from_json("{}").unwrap();
-        let (w, h, pixels) = first_frame((16, 32, vec![7; 16 * 32 * 4]), Some(&strip));
-        assert_eq!((w, h, pixels.len()), (16, 16, 16 * 16 * 4));
-    }
-
     #[test]
     fn decode_bytes_ignores_crc_checksum_error() {
         let mut encoded = Vec::new();
@@ -5258,6 +4023,28 @@ mod tests {
     }
 
     #[test]
+    fn a_png_with_wrong_checksums_still_reads() {
+        let mut png = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png, 2, 1);
+            encoder.set_color(png::ColorType::Rgba);
+            let mut writer = encoder.write_header().unwrap();
+            writer
+                .write_image_data(&[255, 0, 0, 255, 0, 0, 255, 128])
+                .unwrap();
+        }
+        // Every chunk's CRC broken, as a protected pack ships its icons.
+        let mut pos = 8;
+        while pos + 12 <= png.len() {
+            let len = u32::from_be_bytes(png[pos..pos + 4].try_into().unwrap()) as usize;
+            png[pos + 8 + len] ^= 0xFF;
+            pos += 12 + len;
+        }
+        let (w, h, rgba) = decode_bytes(&png).unwrap();
+        assert_eq!((w, h, rgba), (2, 1, vec![255, 0, 0, 255, 0, 0, 255, 128]));
+    }
+
+    #[test]
     fn decode_bytes_ignores_a_bad_ihdr_checksum() {
         let mut encoded = Vec::new();
         {
@@ -5273,243 +4060,6 @@ mod tests {
         encoded[ihdr + 4 + 13] ^= 0xFF;
         let (w, h, rgba) = decode_bytes(&encoded).expect("a bad IHDR CRC decodes, as stb_image's");
         assert_eq!((w, h, rgba.len()), (2, 2, 16));
-    }
-
-    /// `clip_since` as it was: every quad taken out, and what is kept of each put back.
-    fn clip_by_copy(batch: &mut HudBatch, start: usize, x0: f32, y0: f32, x1: f32, y1: f32) {
-        let quads: Vec<[HudVertex; 6]> = batch.vertices[start..].as_chunks::<6>().0.to_vec();
-        batch.vertices.truncate(start);
-        let mut moved = Vec::new();
-        for q in quads {
-            moved.push(batch.vertices.len() as u32);
-            let corners = [q[0], q[1], q[2], q[5]];
-            let (mut x_lo, mut x_hi) = (f32::INFINITY, f32::NEG_INFINITY);
-            let (mut y_lo, mut y_hi) = (f32::INFINITY, f32::NEG_INFINITY);
-            for v in &corners {
-                x_lo = x_lo.min(v.pos[0]);
-                x_hi = x_hi.max(v.pos[0]);
-                y_lo = y_lo.min(v.pos[1]);
-                y_hi = y_hi.max(v.pos[1]);
-            }
-            let find = |x: f32, y: f32| corners.iter().find(|v| v.pos == [x, y]).copied();
-            let rect = (
-                find(x_lo, y_lo),
-                find(x_hi, y_lo),
-                find(x_hi, y_hi),
-                find(x_lo, y_hi),
-            );
-            let (Some(tl), Some(tr), Some(br), Some(bl)) = rect else {
-                for tri in [[q[0], q[1], q[2]], [q[3], q[4], q[5]]] {
-                    let area = (tri[1].pos[0] - tri[0].pos[0]) * (tri[2].pos[1] - tri[0].pos[1])
-                        - (tri[2].pos[0] - tri[0].pos[0]) * (tri[1].pos[1] - tri[0].pos[1]);
-                    if area == 0.0 {
-                        continue;
-                    }
-                    let mut poly = tri.to_vec();
-                    for (axis, limit, keep_below) in
-                        [(0, x0, false), (0, x1, true), (1, y0, false), (1, y1, true)]
-                    {
-                        poly = clip_polygon(&poly, axis, limit, keep_below);
-                    }
-                    for i in 1..poly.len().saturating_sub(1) {
-                        let (a, b, c) = (poly[0], poly[i], poly[i + 1]);
-                        batch.vertices.extend_from_slice(&[a, b, c, a, c, c]);
-                    }
-                }
-                continue;
-            };
-            let (cx0, cy0) = (x_lo.max(x0), y_lo.max(y0));
-            let (cx1, cy1) = (x_hi.min(x1), y_hi.min(y1));
-            if cx0 >= cx1 || cy0 >= cy1 {
-                continue;
-            }
-            let t = |p: f32, lo: f32, hi: f32| if hi == lo { 0.0 } else { (p - lo) / (hi - lo) };
-            let corner = |x, y| {
-                clip_corner::clip_corner(
-                    [tl, tr, br, bl],
-                    [x, y],
-                    [t(x, x_lo, x_hi), t(y, y_lo, y_hi)],
-                )
-            };
-            let c = [
-                corner(cx0, cy0),
-                corner(cx1, cy0),
-                corner(cx1, cy1),
-                corner(cx0, cy1),
-            ];
-            batch.vertices.extend([0, 1, 2, 0, 2, 3].map(|i| c[i]));
-        }
-        moved.push(batch.vertices.len() as u32);
-        let at = |v: u32| moved[((v as usize).saturating_sub(start) / 6).min(moved.len() - 1)];
-        for (range, _) in &mut batch.blends {
-            if range.start as usize >= start {
-                *range = at(range.start)..at(range.end);
-            }
-        }
-        batch.blends.retain(|(range, _)| !range.is_empty());
-    }
-
-    #[test]
-    fn a_clip_in_place_is_the_clip_by_copy() {
-        let mut seed = 0x2545_f491_u64;
-        let mut next = move || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            (seed >> 11) as f32 / (1u64 << 53) as f32
-        };
-        let vertex = |x: f32, y: f32, color: u32| HudVertex {
-            pos: [x, y],
-            uv: [x / 64.0, y / 64.0],
-            color,
-            depth: 0.0,
-            glint_uv: [0.0, 0.0],
-            cit_tint: u32::MAX,
-            text: 0,
-        };
-        for case in 0..80 {
-            let mut batch = HudBatch::scratch([854, 480]);
-            let start = (next() * 3.0) as usize * 6;
-            for _ in 0..start {
-                batch.vertices.push(vertex(-500.0, -500.0, 1));
-            }
-            let quads = 1 + (next() * 24.0) as usize;
-            for i in 0..quads {
-                let (x, y) = (next() * 120.0 - 10.0, next() * 120.0 - 10.0);
-                let (w, h) = (next() * 40.0 + 1.0, next() * 40.0 + 1.0);
-                let color = i as u32;
-                let c = [
-                    vertex(x, y, color),
-                    vertex(x + w, y, color),
-                    vertex(x + w, y + h, color),
-                    vertex(x, y + h, color),
-                ];
-                let q = [0, 1, 2, 0, 2, 3].map(|k| c[k]);
-                batch.vertices.extend_from_slice(&q);
-            }
-            let len = batch.vertices.len() as u32;
-            batch.blends.push((start as u32..len, Blend::Alpha));
-            let mut by_copy = HudBatch::scratch([854, 480]);
-            by_copy.vertices = batch.vertices.clone();
-            by_copy.blends = batch.blends.clone();
-            batch.clip_since(start, 10.0, 10.0, 80.0, 80.0);
-            clip_by_copy(&mut by_copy, start, 10.0, 10.0, 80.0, 80.0);
-            let bytes = |b: &HudBatch| bytemuck::cast_slice::<HudVertex, u8>(&b.vertices).to_vec();
-            assert!(bytes(&batch) == bytes(&by_copy), "case {case}: vertices");
-            assert_eq!(batch.blends, by_copy.blends, "case {case}: blends");
-        }
-    }
-
-    #[test]
-    fn clipping_growth_keeps_following_quads_and_their_blends() {
-        let uv = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
-        let outside = [[20.0, 1.0], [22.0, 1.0], [22.0, 3.0], [20.0, 3.0]];
-        let inside = [[10.0, 1.0], [12.0, 1.0], [12.0, 3.0], [10.0, 3.0]];
-        let triangle = [[0.0, 0.0], [16.0, 0.0], [0.0, 16.0], [0.0, 16.0]];
-        for discard_first in [false, true] {
-            let mut batch = HudBatch::scratch([320, 240]);
-            let mut draw = |corners, color, blend| {
-                let start = batch.vertices.len();
-                batch.quad(corners, uv, color);
-                batch.blend_since(start, blend);
-            };
-            // The cut triangle emits 12 vertices. A discarded first quad leaves six slots
-            // for its growth, otherwise clipping must move the unread quads out of the way.
-            if discard_first {
-                draw(outside, 0xff00_00ff, Blend::Picture(1));
-            }
-            draw(triangle, 0xff00_ff00, Blend::Additive);
-            draw(inside, 0xff00_ffff, Blend::Invert);
-            draw(outside, 0xffff_0000, Blend::Picture(2));
-
-            let mut by_copy = HudBatch::scratch([320, 240]);
-            by_copy.vertices = batch.vertices.clone();
-            by_copy.blends = batch.blends.clone();
-            batch.clip_since(0, -1.0, -1.0, 17.0, 4.0);
-            clip_by_copy(&mut by_copy, 0, -1.0, -1.0, 17.0, 4.0);
-            assert_eq!(
-                bytemuck::cast_slice::<HudVertex, u8>(&batch.vertices),
-                bytemuck::cast_slice::<HudVertex, u8>(&by_copy.vertices),
-                "discard_first={discard_first}"
-            );
-            assert_eq!(
-                batch.blends, by_copy.blends,
-                "discard_first={discard_first}"
-            );
-            assert_eq!(batch.vertices.len(), 18);
-            assert_eq!(
-                batch.blends,
-                [(0..12, Blend::Additive), (12..18, Blend::Invert)]
-            );
-        }
-    }
-
-    #[test]
-    fn clipping_in_place_is_faster_than_taking_every_quad_out() {
-        use std::time::Instant;
-        const QUADS: usize = 4000;
-        const RUNS: usize = 11;
-        let vertex = |x: f32, y: f32| HudVertex {
-            pos: [x, y],
-            uv: [0.0, 0.0],
-            color: 1,
-            depth: 0.0,
-            glint_uv: [0.0, 0.0],
-            cit_tint: u32::MAX,
-            text: 0,
-        };
-        let fill = || {
-            let mut batch = HudBatch::scratch([854, 480]);
-            for i in 0..QUADS {
-                let x = (i % 80) as f32;
-                let y = (i / 80) as f32;
-                let c = [
-                    vertex(x, y),
-                    vertex(x + 0.5, y),
-                    vertex(x + 0.5, y + 0.5),
-                    vertex(x, y + 0.5),
-                ];
-                batch.vertices.extend([0, 1, 2, 0, 2, 3].map(|k| c[k]));
-            }
-            batch
-        };
-        let bytes = |b: &HudBatch| bytemuck::cast_slice::<HudVertex, u8>(&b.vertices).to_vec();
-        let mut left = fill();
-        let mut right = fill();
-        left.clip_since(0, 0.0, 0.0, 100.0, 100.0);
-        clip_by_copy(&mut right, 0, 0.0, 0.0, 100.0, 100.0);
-        assert_eq!(bytes(&left), bytes(&right));
-        let mut inplace = Vec::new();
-        let mut copied = Vec::new();
-        for _ in 0..RUNS {
-            let mut batch = fill();
-            let start = Instant::now();
-            batch.clip_since(0, 0.0, 0.0, 100.0, 100.0);
-            inplace.push(start.elapsed().as_nanos());
-            let mut batch = fill();
-            let start = Instant::now();
-            clip_by_copy(&mut batch, 0, 0.0, 0.0, 100.0, 100.0);
-            copied.push(start.elapsed().as_nanos());
-        }
-        inplace.sort_unstable();
-        copied.sort_unstable();
-        let med = |s: &[u128]| s[s.len() / 2];
-        let p95 = |s: &[u128]| s[((s.len() as f64) * 0.95).ceil() as usize - 1];
-        let report = format!(
-            "scene quads={QUADS} all inside a 100x100 clip, runs={RUNS}\n\
-             copy_ns median={} p95={} worst={}\n\
-             inplace_ns median={} p95={} worst={}\n",
-            med(&copied),
-            p95(&copied),
-            copied[copied.len() - 1],
-            med(&inplace),
-            p95(&inplace),
-            inplace[inplace.len() - 1],
-        );
-        std::fs::write(std::env::temp_dir().join("hz-measure-hud.txt"), &report).unwrap();
-        println!("{report}");
-        // Keep the exact workload/output gate independent of host scheduling.
-        assert_eq!(left.vertices.len(), QUADS * 6);
     }
 
     #[test]
@@ -5561,58 +4111,6 @@ mod tests {
             batch.blends,
             [(0..batch.vertices.len() as u32, Blend::Additive)]
         );
-    }
-
-    #[test]
-    fn clip_since_keeps_the_depth_of_an_item_or_scene_face() {
-        let mut batch = HudBatch::scratch([320, 240]);
-        let start = batch.vertices.len();
-        // Two axis-aligned model faces at different depths, as an item model or a
-        // `draw_scene` picture leaves them after `depth_since`.
-        let uv = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
-        batch.quad_3d(
-            [
-                [0.0, 0.0, 1.0],
-                [8.0, 0.0, 1.0],
-                [8.0, 8.0, 1.0],
-                [0.0, 8.0, 1.0],
-            ],
-            uv,
-            u32::MAX,
-        );
-        batch.quad_3d(
-            [
-                [2.0, 2.0, 3.0],
-                [6.0, 2.0, 3.0],
-                [6.0, 6.0, 5.0],
-                [2.0, 6.0, 5.0],
-            ],
-            uv,
-            u32::MAX,
-        );
-        batch.depth_since(start, [0.0, 0.0, 320.0, 240.0]);
-        let before = batch.vertices.clone();
-        assert!(before.iter().any(|v| v.depth > 0.0));
-        // A clip containing both faces leaves every attribute as it was.
-        batch.clip_since(start, 0.0, 0.0, 16.0, 16.0);
-        assert_eq!(batch.vertices.len(), before.len());
-        for (v, w) in batch.vertices.iter().zip(&before) {
-            assert_eq!((v.pos, v.color, v.text), (w.pos, w.color, w.text));
-            let near = |a: f32, b: f32| (a - b).abs() < 1e-6;
-            assert!(near(v.depth, w.depth), "depth {} vs {}", v.depth, w.depth);
-            assert!(near(v.uv[0], w.uv[0]) && near(v.uv[1], w.uv[1]));
-        }
-        // A clip cutting the sloped face keeps its depth across the cut.
-        batch.clip_since(start, 0.0, 0.0, 16.0, 4.0);
-        let sloped: Vec<_> = batch.vertices[6..]
-            .iter()
-            .map(|v| (v.pos[1], v.depth))
-            .collect();
-        let at = |y: f32| before[6..].iter().find(|v| v.pos[1] == y).unwrap().depth;
-        for (y, depth) in sloped {
-            let want = at(2.0) + (at(6.0) - at(2.0)) * (y - 2.0) / 4.0;
-            assert!((depth - want).abs() < 1e-6, "y {y}: {depth} vs {want}");
-        }
     }
 
     /// Write a PNG `width x height` whose `frames` stacked rows are solid
@@ -5838,9 +4336,10 @@ mod tests {
         assert!(!atlas.sprites.contains_key("gems:item/ruby"));
         fs::remove_dir_all(&root).unwrap();
     }
-    /// Large particle and GUI sprites keep their full dimensions and pixels.
+    /// A pack's particle sprite of any size packs whole, as vanilla's particle atlas stitches
+    /// it (a light shaft drawn from a 1024-wide texture); the cap on GUI textures stays.
     #[test]
-    fn large_particle_and_gui_sprites_pack_at_full_size() {
+    fn large_particle_sprites_pack_and_large_gui_textures_dont() {
         let root =
             std::env::temp_dir().join(format!("horizon-atlas-big-particle-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -5860,75 +4359,9 @@ mod tests {
         let rect = atlas.sprites["mypack:particle/light_rays/02"];
         assert_eq!(rect.texels((atlas.width, atlas.height)), (1024, 1024));
         assert_eq!(texel_at(&atlas, rect, 512, 512), [250, 240, 200, 255]);
-        let rect = atlas.sprites["gui/huge"];
-        assert_eq!((rect.w, rect.h), (2048, 64));
-        assert_eq!(rect.texels((atlas.width, atlas.height)), (2048, 64));
-        assert_eq!(texel_at(&atlas, rect, 2047, 63), [1, 2, 3, 255]);
+        assert!(!atlas.sprites.contains_key("gui/huge"));
         fs::remove_dir_all(&root).unwrap();
     }
-    #[test]
-    fn unfit_gui_sprites_fall_back_without_losing_other_large_sprites() {
-        let temp = tempfile::tempdir().unwrap();
-        let defaults = temp.path().join("defaults");
-        let pack = temp.path().join("pack");
-        let gui = pack.join("assets/minecraft/textures/gui");
-        fs::create_dir_all(&gui).unwrap();
-        write_png(&defaults, "gui/panel", 16, 16);
-        write_strip(
-            &gui.join("panel.png"),
-            MAX_ATLAS_SIZE,
-            1,
-            &[[9, 8, 7, 255]],
-            None,
-        );
-        write_strip(
-            &gui.join("blurred.png"),
-            MAX_ATLAS_SIZE - 2,
-            1,
-            &[[9, 8, 7, 255]],
-            None,
-        );
-        fs::write(
-            gui.join("blurred.png.mcmeta"),
-            r#"{"texture":{"blur":true}}"#,
-        )
-        .unwrap();
-        write_strip(&gui.join("wide.png"), 2048, 64, &[[1, 2, 3, 255]], None);
-        let atlases = pack.join("assets/minecraft/atlases");
-        fs::create_dir_all(&atlases).unwrap();
-        fs::write(
-            atlases.join("items.json"),
-            r#"{"sources":[{"type":"single","resource":"gui/panel","sprite":"item/panel_alias"}]}"#,
-        )
-        .unwrap();
-
-        let atlas = HudAtlas::build_over(
-            &ResourceSource::directory(pack),
-            &ResourceSource::directory(defaults),
-        )
-        .unwrap();
-        let panel = atlas.sprites["gui/panel"];
-        assert_eq!(panel.texels((atlas.width, atlas.height)), (16, 16));
-        assert_eq!(texel_at(&atlas, panel, 15, 15), [255; 4]);
-        assert!(!atlas.sprites.contains_key("gui/blurred"));
-        assert!(!atlas.sprites.contains_key("item/panel_alias"));
-        let wide = atlas.sprites["gui/wide"];
-        assert_eq!(wide.texels((atlas.width, atlas.height)), (2048, 64));
-        assert_eq!(texel_at(&atlas, wide, 2047, 63), [1, 2, 3, 255]);
-    }
-
-    #[test]
-    fn gui_sprite_fit_accounts_for_shelves_glyphs_and_blur() {
-        let width = MAX_ATLAS_SIZE - 1;
-        let height = MAX_ATLAS_SIZE - GLYPH_ROWS - 1;
-        assert!(gui_sprite_fits_atlas(width, height, false));
-        assert!(!gui_sprite_fits_atlas(width + 1, 1, false));
-        assert!(!gui_sprite_fits_atlas(1, height + 1, false));
-        assert!(gui_sprite_fits_atlas(width - 2, height - 2, true));
-        assert!(!gui_sprite_fits_atlas(width - 1, 1, true));
-        assert!(!gui_sprite_fits_atlas(1, height - 1, true));
-    }
-
     /// OptiFine random entity variants outside `textures/` pack under the names
     /// `RandomTextures` gives them; one beside its texture packs once, under its own.
     #[test]
@@ -5953,127 +4386,6 @@ mod tests {
         let rect = atlas.sprites["entity/cat/cat2"];
         assert_eq!(texel_at(&atlas, rect, 0, 0), [0, 0, 200, 255]);
         assert!(atlas.random_textures.get("entity/pig/pig").is_some());
-        fs::remove_dir_all(&root).unwrap();
-    }
-    /// A custom entity model's texture beside its model, outside `textures/`, packs under the
-    /// name `atlas_name` gives it, so the model draws with it.
-    #[test]
-    fn cem_texture_beside_its_model_packs_under_its_atlas_name() {
-        let root = std::env::temp_dir().join(format!("horizon-atlas-cem-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let cem = root.join("assets/minecraft/optifine/cem");
-        fs::create_dir_all(&cem).unwrap();
-        write_strip(&cem.join("zombie2.png"), 64, 32, &[[0, 200, 0, 255]], None);
-        let atlas = HudAtlas::build(&ResourceSource::directory(root.clone())).unwrap();
-        let rect = atlas.sprites["minecraft:optifine/cem/zombie2"];
-        assert_eq!(texel_at(&atlas, rect, 0, 0), [0, 200, 0, 255]);
-        fs::remove_dir_all(&root).unwrap();
-    }
-    /// A CEM texture's emissive overlay and blink frames pack beside it under their names, and
-    /// the atlas registers the overlay and the blink, as it does a random variant's. A texture
-    /// in a CEM folder whose name ends in `_e` with no base beside it packs as a texture.
-    #[test]
-    fn cem_companions_pack_and_register() {
-        let root = std::env::temp_dir().join(format!(
-            "horizon-atlas-cem-companions-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&root);
-        let cem = root.join("assets/minecraft/optifine/cem");
-        let emf = root.join("assets/minecraft/emf/cem");
-        fs::create_dir_all(&cem).unwrap();
-        fs::create_dir_all(&emf).unwrap();
-        write_strip(&cem.join("zombie2.png"), 64, 32, &[[0, 200, 0, 255]], None);
-        write_strip(
-            &cem.join("zombie2_e.png"),
-            64,
-            32,
-            &[[200, 0, 0, 255]],
-            None,
-        );
-        write_strip(
-            &cem.join("zombie2_blink.png"),
-            64,
-            32,
-            &[[0, 0, 200, 255]],
-            None,
-        );
-        write_strip(
-            &cem.join("zombie2_blink2.png"),
-            64,
-            32,
-            &[[0, 200, 200, 255]],
-            None,
-        );
-        write_strip(
-            &cem.join("zombie2_blink_e.png"),
-            64,
-            32,
-            &[[9, 9, 9, 255]],
-            None,
-        );
-        fs::write(
-            cem.join("zombie2_blink.properties"),
-            "blinkLength=4\nblinkFrequency=100",
-        )
-        .unwrap();
-        write_strip(
-            &emf.join("enderman.png"),
-            64,
-            32,
-            &[[200, 0, 200, 255]],
-            None,
-        );
-        write_strip(
-            &emf.join("enderman_e.png"),
-            64,
-            32,
-            &[[200, 200, 0, 255]],
-            None,
-        );
-        write_strip(
-            &cem.join("alone_e.png"),
-            64,
-            32,
-            &[[0, 200, 200, 255]],
-            None,
-        );
-        let atlas = HudAtlas::build(&ResourceSource::directory(root.clone())).unwrap();
-        for (name, texel) in [
-            ("minecraft:optifine/cem/zombie2", [0, 200, 0, 255]),
-            ("minecraft:optifine/cem/zombie2_e", [200, 0, 0, 255]),
-            ("minecraft:optifine/cem/zombie2_blink", [0, 0, 200, 255]),
-            ("minecraft:optifine/cem/zombie2_blink2", [0, 200, 200, 255]),
-            ("minecraft:optifine/cem/zombie2_blink_e", [9, 9, 9, 255]),
-            ("minecraft:emf/cem/enderman", [200, 0, 200, 255]),
-            ("minecraft:emf/cem/enderman_e", [200, 200, 0, 255]),
-            ("minecraft:optifine/cem/alone_e", [0, 200, 200, 255]),
-        ] {
-            let rect = atlas.sprites[name];
-            assert_eq!(texel_at(&atlas, rect, 0, 0), texel, "{name}");
-        }
-        assert_eq!(
-            atlas.emissive.overlay("minecraft:optifine/cem/zombie2"),
-            Some("minecraft:optifine/cem/zombie2_e")
-        );
-        assert_eq!(
-            atlas
-                .emissive
-                .overlay("minecraft:optifine/cem/zombie2_blink"),
-            Some("minecraft:optifine/cem/zombie2_blink_e")
-        );
-        assert_eq!(
-            atlas.emissive.overlay("minecraft:emf/cem/enderman"),
-            Some("minecraft:emf/cem/enderman_e")
-        );
-        assert_eq!(atlas.emissive.overlay("minecraft:optifine/cem/alone"), None);
-        let blink = atlas.blinks.get("minecraft:optifine/cem/zombie2").unwrap();
-        assert_eq!((blink.length, blink.frequency), (4, 100));
-        assert_eq!(
-            blink.frame(1, 0),
-            Some("minecraft:optifine/cem/zombie2_blink")
-        );
-        assert!(atlas.blinks.get("minecraft:optifine/cem/alone").is_none());
         fs::remove_dir_all(&root).unwrap();
     }
     /// A random variant's emissive overlay packs beside the variant, under its name.
@@ -6145,263 +4457,17 @@ mod tests {
         }
         let refs: Vec<&String> = files.iter().collect();
         // 256 texels each: 600 holds two.
-        let kept = within_budget(&source, None, &HashMap::new(), &refs, 600);
+        let kept = within_budget(&source, &refs, 600);
         assert_eq!(kept, files[..2].iter().cloned().collect());
-        assert_eq!(
-            within_budget(&source, None, &HashMap::new(), &refs, 768).len(),
-            3
-        );
+        assert_eq!(within_budget(&source, &refs, 768).len(), 3);
         // a2's overlay sorts before a3 by name, but every variant comes first.
         let overlay = "a2_e.png".to_owned();
         write_strip(&dir.join(&overlay), 16, 16, &[[1, 2, 3, 255]], None);
         let overlays: HashSet<String> = [overlay.clone()].into();
         let all = [&files[0], &overlay, &files[1]];
-        let kept = budgeted(
-            &source,
-            None,
-            &HashMap::new(),
-            all.into_iter(),
-            &overlays,
-            &HashSet::new(),
-            600,
-        );
+        let kept = budgeted(&source, all.into_iter(), &overlays, 600);
         assert_eq!(kept, [files[0].clone(), files[1].clone()].into());
         fs::remove_dir_all(&dir).unwrap();
-    }
-    /// An image the atlas refuses for its size, or one that would pass the budget, is left out
-    /// without using the budget up: the smaller ones after it still fit. A strip is charged its
-    /// first frame, as it is packed.
-    #[test]
-    fn refused_and_oversized_textures_leave_the_budget_to_the_rest() {
-        let dir =
-            std::env::temp_dir().join(format!("horizon-atlas-budget-skip-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let source = ResourceSource::directory(dir.clone());
-        let px = [[1, 2, 3, 255]];
-        // Wider than the atlas takes: 2048x16 = 32768 texels, which no budget below holds.
-        write_strip(&dir.join("a_wide.png"), 2048, 16, &px, None);
-        // Fits the atlas, but alone passes a 600-texel budget.
-        write_strip(&dir.join("b_big.png"), 32, 32, &px, None);
-        write_strip(&dir.join("c_small.png"), 16, 16, &px, None);
-        write_strip(&dir.join("c_small_e.png"), 16, 16, &px, None);
-        let files: Vec<String> = ["a_wide.png", "b_big.png", "c_small.png", "c_small_e.png"]
-            .iter()
-            .map(|n| (*n).to_owned())
-            .collect();
-        let refs: Vec<&String> = files.iter().collect();
-        assert_eq!(
-            within_budget(&source, None, &HashMap::new(), &refs, 600),
-            [files[2].clone(), files[3].clone()].into()
-        );
-        // With room for it, the big one is kept; the wide one never is.
-        assert_eq!(
-            within_budget(&source, None, &HashMap::new(), &refs, 1 << 20),
-            files[1..].iter().cloned().collect()
-        );
-        // A 16x64 strip of four frames is packed as one 16x16 frame: 256 texels, not 1024.
-        let strip = "d_strip.png".to_owned();
-        write_strip(
-            &dir.join(&strip),
-            16,
-            64,
-            &[
-                [1, 0, 0, 255],
-                [2, 0, 0, 255],
-                [3, 0, 0, 255],
-                [4, 0, 0, 255],
-            ],
-            Some(r#"{"animation":{"frametime":2}}"#),
-        );
-        assert_eq!(
-            within_budget(&source, None, &HashMap::new(), &[&strip], 300),
-            [strip.clone()].into()
-        );
-        fs::remove_dir_all(&dir).unwrap();
-    }
-    /// A texture whose shadowed default fits the atlas passes the size gate at the
-    /// default's size, as `decode_one` admits it, but is charged at the size it is
-    /// packed at; without the default it is refused and charges nothing.
-    #[test]
-    fn a_shadowed_default_size_admits_a_texture_larger_than_the_atlas_gate() {
-        let dir = std::env::temp_dir().join(format!(
-            "horizon-atlas-budget-shadow-{}",
-            std::process::id()
-        ));
-        let shadow_dir = std::env::temp_dir().join(format!(
-            "horizon-atlas-shadow-default-{}",
-            std::process::id()
-        ));
-        for d in [&dir, &shadow_dir] {
-            let _ = fs::remove_dir_all(d);
-            fs::create_dir_all(d).unwrap();
-        }
-        let source = ResourceSource::directory(dir.clone());
-        let shadow = ResourceSource::directory(shadow_dir.clone());
-        let px = [[1, 2, 3, 255]];
-        // Taller than the atlas gate (512) at its packed size: 1024x1024.
-        write_strip(&dir.join("big.png"), 1024, 1024, &px, None);
-        write_strip(&dir.join("small.png"), 16, 16, &px, None);
-        // The same-named default `decode_one` gates on: 64x64.
-        let default = shadow_dir.join("assets/minecraft/textures/entity/big.png");
-        fs::create_dir_all(default.parent().unwrap()).unwrap();
-        write_strip(&default, 64, 64, &px, None);
-        let named: HashMap<String, String> = [
-            ("big.png".to_owned(), "entity/big".to_owned()),
-            ("small.png".to_owned(), "entity/small".to_owned()),
-        ]
-        .into();
-        let files: Vec<String> = ["big.png", "small.png"]
-            .iter()
-            .map(|n| (*n).to_owned())
-            .collect();
-        let refs: Vec<&String> = files.iter().collect();
-        // Charged at its packed 1024x1024 (1,048,576 texels): a smaller budget leaves
-        // it out without charging, so the small one still fits.
-        assert_eq!(
-            within_budget(&source, Some(&shadow), &named, &refs, 600),
-            [files[1].clone()].into()
-        );
-        assert_eq!(
-            within_budget(&source, Some(&shadow), &named, &refs, (1 << 20) + 600),
-            files.iter().cloned().collect::<HashSet<String>>()
-        );
-        // With no shadowed default, the gate is the packed size and it is refused.
-        assert_eq!(
-            within_budget(&source, None, &named, &refs, (1 << 20) + 600),
-            [files[1].clone()].into()
-        );
-        fs::remove_dir_all(&dir).unwrap();
-        fs::remove_dir_all(&shadow_dir).unwrap();
-    }
-    /// A budget that holds one image keeps the random variant that already drew and drops the
-    /// custom entity model's texture, though its path sorts first.
-    #[test]
-    fn a_models_texture_leaves_the_budget_after_a_random_variant() {
-        let dir =
-            std::env::temp_dir().join(format!("horizon-atlas-cem-budget-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let source = ResourceSource::directory(dir.clone());
-        let cem = "assets/minecraft/optifine/cem/zombie2.png".to_owned();
-        let variant = "assets/minecraft/optifine/random/entity/zombie/zombie2.png".to_owned();
-        for path in [&cem, &variant] {
-            let file = dir.join(path);
-            fs::create_dir_all(file.parent().unwrap()).unwrap();
-            write_strip(&file, 16, 16, &[[1, 2, 3, 255]], None);
-        }
-        // 256 texels each: 256 holds the variant alone.
-        let models: HashSet<String> = [cem.clone()].into();
-        let kept = budgeted(
-            &source,
-            None,
-            &HashMap::new(),
-            [&cem, &variant].into_iter(),
-            &HashSet::new(),
-            &models,
-            256,
-        );
-        assert_eq!(kept, [variant].into());
-        fs::remove_dir_all(&dir).unwrap();
-    }
-    /// A CEM texture's companions budget with the overlays, after every model texture: a
-    /// budget that holds the model's texture and a standalone `_e` texture holds neither
-    /// companion, and no companion pushes a model texture out.
-    #[test]
-    fn a_cem_glow_budgets_as_an_overlay_not_a_model_texture() {
-        let dir = std::env::temp_dir().join(format!(
-            "horizon-atlas-cem-companion-budget-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let source = ResourceSource::directory(dir.clone());
-        let base = "assets/minecraft/optifine/cem/zombie2.png";
-        let glow = "assets/minecraft/optifine/cem/zombie2_e.png";
-        let blink = "assets/minecraft/optifine/cem/zombie2_blink.png";
-        let alone = "assets/minecraft/optifine/cem/alone_e.png";
-        for path in [base, glow, blink, alone] {
-            let file = dir.join(path);
-            fs::create_dir_all(file.parent().unwrap()).unwrap();
-            write_strip(&file, 16, 16, &[[1, 2, 3, 255]], None);
-        }
-        let cem_files: Vec<(String, String)> = [base, glow, blink, alone]
-            .iter()
-            .map(|path| (path.to_string(), String::new()))
-            .collect();
-        // The companions the scans paired, as the atlas finds them beside the base.
-        let companions: HashSet<String> = [glow.to_owned(), blink.to_owned()].into();
-        let models = cem_base_textures(&cem_files, &companions);
-        assert_eq!(
-            models,
-            [base.to_owned(), alone.to_owned()].into(),
-            "a standalone `_e` texture with no base stays a model texture"
-        );
-        // 256 texels each: 512 holds both model textures and no companion.
-        let named = cem_files.into_iter().collect::<HashMap<_, _>>();
-        let kept = budgeted(
-            &source,
-            None,
-            &named,
-            named.keys(),
-            &companions,
-            &models,
-            512,
-        );
-        assert_eq!(kept, [base.to_owned(), alone.to_owned()].into());
-        fs::remove_dir_all(&dir).unwrap();
-    }
-    /// A texture the budget dropped takes its companions out of the kept set and off the
-    /// walked files, named and walked alike, and theirs with them.
-    #[test]
-    fn a_dropped_bases_companions_leave_with_it() {
-        // A named CEM base the budget skipped, with its named companions somehow kept.
-        let base = "assets/minecraft/optifine/cem/zombie2.png".to_owned();
-        let glow = "assets/minecraft/optifine/cem/zombie2_e.png".to_owned();
-        let blink = "assets/minecraft/optifine/cem/zombie2_blink.png".to_owned();
-        let blink_glow = "assets/minecraft/optifine/cem/zombie2_blink_e.png".to_owned();
-        let named: HashMap<String, String> = [base.clone(), glow.clone(), blink.clone()]
-            .into_iter()
-            .map(|p| (p.clone(), p))
-            .collect();
-        let companions: HashSet<String> = [glow.clone(), blink.clone()].into();
-        let mut kept: HashSet<String> = [glow.clone(), blink.clone()].into();
-        let orphans = orphaned_companions(&named, &companions, &kept, "_e");
-        // The glow's own companions leave with it too, whichever of the base's
-        // companions the walk reaches first.
-        let glow_blink = "assets/minecraft/optifine/cem/zombie2_e_blink.png".to_owned();
-        let glow_blink_glow = "assets/minecraft/optifine/cem/zombie2_e_blink_e.png".to_owned();
-        for companion in [&glow, &blink, &blink_glow, &glow_blink, &glow_blink_glow] {
-            assert!(orphans.contains(companion), "{companion}");
-        }
-        kept.retain(|p| !orphans.contains(p));
-        assert!(kept.is_empty());
-        // A named model texture whose name only looks like a dropped texture's companion
-        // (`a_e_blink2.png` with no `a_e_blink.png`, so no blink paired it) keeps its place.
-        let dropped_glow = "assets/minecraft/optifine/cem/a_e.png".to_owned();
-        let lookalike = "assets/minecraft/optifine/cem/a_e_blink2.png".to_owned();
-        let named: HashMap<String, String> = [dropped_glow.clone(), lookalike.clone()]
-            .into_iter()
-            .map(|p| (p.clone(), p))
-            .collect();
-        let companions: HashSet<String> = [dropped_glow.clone()].into();
-        let kept: HashSet<String> = [lookalike.clone()].into();
-        let orphans = orphaned_companions(&named, &companions, &kept, "_e");
-        assert!(!orphans.contains(&lookalike));
-        // A dropped variant beside its texture: its walked companions are orphans too.
-        let walked_base = "assets/minecraft/textures/entity/pig/pig2.png".to_owned();
-        let named: HashMap<String, String> = [(walked_base.clone(), String::new())].into();
-        let kept: HashSet<String> = HashSet::new();
-        let orphans = orphaned_companions(&named, &HashSet::new(), &kept, "_e");
-        for companion in [
-            "assets/minecraft/textures/entity/pig/pig2_e.png",
-            "assets/minecraft/textures/entity/pig/pig2_blink.png",
-            "assets/minecraft/textures/entity/pig/pig2_blink2.png",
-            "assets/minecraft/textures/entity/pig/pig2_blink_e.png",
-            "assets/minecraft/textures/entity/pig/pig2_blink2_e.png",
-        ] {
-            assert!(orphans.contains(companion), "{companion}");
-        }
     }
     #[test]
     fn content_mod_effect_icons_pack_under_their_namespace() {
@@ -6562,42 +4628,6 @@ mod tests {
         assert_eq!(texel_at(&atlas, rect, 0, 0), [40, 180, 80, 255]);
         let _ = fs::remove_dir_all(&root);
     }
-
-    /// A still item texture is the whole image, as `SpriteResourceLoader` loads one without an
-    /// animation section: a mod's 64x32 texture keeps the right half its model's UVs reach (a
-    /// cut to the top-left square left an item's parts drawing transparent texels).
-    #[test]
-    fn a_still_wide_item_texture_packs_whole() {
-        let root =
-            std::env::temp_dir().join(format!("horizon-atlas-wide-item-{}", std::process::id()));
-        let atlases = root.join("assets/minecraft/atlases");
-        let item = root.join("assets/gear/textures/item");
-        fs::create_dir_all(&atlases).unwrap();
-        fs::create_dir_all(&item).unwrap();
-        fs::write(
-            atlases.join("items.json"),
-            r#"{"sources": [{"type": "directory", "source": "item", "prefix": "item/"}]}"#,
-        )
-        .unwrap();
-        // Top rows green, bottom rows red, no mcmeta.
-        write_strip(
-            &item.join("wide.png"),
-            64,
-            32,
-            &[[0, 255, 0, 255], [255, 0, 0, 255]],
-            None,
-        );
-        let atlas = HudAtlas::build(&horizon_assets::resource_source::ResourceSource::directory(
-            root.to_path_buf(),
-        ))
-        .unwrap();
-        let _ = fs::remove_dir_all(&root);
-        let rect = atlas.sprites["gear:item/wide"];
-        assert_eq!(rect.texels((atlas.width, atlas.height)), (64, 32));
-        assert_eq!(texel_at(&atlas, rect, 63, 0), [0, 255, 0, 255]);
-        assert_eq!(texel_at(&atlas, rect, 63, 31), [255, 0, 0, 255]);
-    }
-
     #[test]
     fn another_namespaces_animated_item_texture_packs_its_first_frame_and_animates() {
         let root =
@@ -7032,6 +5062,57 @@ texture=wide",
         assert!(HudAtlas::layout_leaving_out(&mut alone, &mut animated, &none, 1024).is_err());
     }
     #[test]
+    fn a_small_gpu_gets_the_largest_textures_at_half_size() {
+        // A 1024 atlas keeps 512 rows of glyphs, so 512 rows of textures.
+        let image = |name: &str, side: u32| {
+            let pixels = vec![0; (side * side * 4) as usize];
+            (name.to_owned(), side, side, pixels)
+        };
+        let mut images = vec![
+            image("entity/big", 600),
+            image("horizon/slot", 300),
+            image("gui/small", 16),
+        ];
+        let mut animated = Vec::new();
+        let none = HashSet::new();
+        let mut full = HashMap::new();
+        HudAtlas::layout_within(&mut images, &mut animated, &none, &none, 1024, &mut full).unwrap();
+        let sizes: HashMap<_, _> = images.iter().map(|i| (i.0.as_str(), i.1)).collect();
+        assert_eq!(sizes["entity/big"], 300);
+        assert_eq!(sizes["horizon/slot"], 300);
+        assert_eq!(sizes["gui/small"], 16);
+        assert_eq!(full, HashMap::from([("entity/big".to_owned(), (600, 600))]));
+        // What is written by the texel never shrinks, so that much of it does not fit.
+        let mut slots = vec![image("horizon/huge", 600)];
+        assert!(
+            HudAtlas::layout_within(&mut slots, &mut animated, &none, &none, 1024, &mut full)
+                .is_err()
+        );
+    }
+    #[test]
+    fn the_interface_shrinks_after_the_rest() {
+        let image = |name: &str, side: u32| {
+            let pixels = vec![0; (side * side * 4) as usize];
+            (name.to_owned(), side, side, pixels)
+        };
+        let mut images = vec![image("gui/logo", 600), image("entity/big", 400)];
+        let none = HashSet::new();
+        let mut full = HashMap::new();
+        HudAtlas::layout_within(&mut images, &mut Vec::new(), &none, &none, 1024, &mut full)
+            .unwrap();
+        let sizes: HashMap<_, _> = images.iter().map(|i| (i.0.as_str(), i.1)).collect();
+        assert_eq!(sizes["entity/big"], 50);
+        assert_eq!(sizes["gui/logo"], 300);
+    }
+    #[test]
+    fn half_size_keeps_every_other_texel() {
+        let data: Vec<u8> = (0..9u8).flat_map(|i| [i, i, i, 255]).collect();
+        let half = halved(&("a".to_owned(), 3, 3, data));
+        assert_eq!((half.1, half.2), (2, 2));
+        let kept: Vec<u8> = half.3.chunks(4).map(|p| p[0]).collect();
+        assert_eq!(kept, [0, 2, 6, 8]);
+    }
+    #[test]
     fn a_root_without_cit_rules_packs_the_same_sprites() {
         let root = cit_root("none", &[("a.properties", "items=stick\ntexture=a")]);
         let cit = root.join("assets/minecraft/optifine/cit");
@@ -7063,66 +5144,6 @@ texture=wide",
             .map(|i| (format!("i{i}"), w, h, Vec::new()))
             .collect()
     }
-    /// The controller art is packed twice the size it is drawn, so GUI scale 2 samples it
-    /// texel for texel. At scale 1 it is halved again, and nearest sampling drops a pack
-    /// art's thin strokes (a green A reads as an F), so the atlas keeps a copy already
-    /// filtered to that size.
-    #[test]
-    fn controller_art_gets_a_copy_filtered_for_gui_scale_one() {
-        let temp =
-            std::env::temp_dir().join(format!("horizon-scale-one-art-{}", std::process::id()));
-        let (defaults, pack) = (temp.join("defaults"), temp.join("pack"));
-        fs::create_dir_all(&defaults).unwrap();
-        let art = pack.join("assets/horizon/textures/gui/controller/xb_a.png");
-        fs::create_dir_all(art.parent().unwrap()).unwrap();
-        let mut encoder = png::Encoder::new(fs::File::create(&art).unwrap(), 32, 32);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        // Four 16x16 quarters in their own colours: each filtered texel keeps its quarter's.
-        let quarters = [
-            [255, 0, 0, 255],
-            [0, 255, 0, 255],
-            [0, 0, 255, 255],
-            [255, 255, 0, 255],
-        ];
-        let pixels: Vec<u8> = (0..32 * 32)
-            .flat_map(|i| quarters[((i / 32) / 16) * 2 + (i % 32) / 16])
-            .collect();
-        encoder
-            .write_header()
-            .unwrap()
-            .write_image_data(&pixels)
-            .unwrap();
-        let atlas = HudAtlas::build_over(
-            &horizon_assets::resource_source::ResourceSource::directory(pack.clone()),
-            &horizon_assets::resource_source::ResourceSource::directory(defaults.clone()),
-        )
-        .unwrap();
-        let _ = fs::remove_dir_all(&temp);
-        let name = "horizon:gui/controller/xb_a";
-        let size = (atlas.width, atlas.height);
-        assert_eq!(atlas.sprites[name].texels(size), (32, 32));
-        let small = atlas.at_scale_one[name];
-        assert_eq!(small.texels(size), (16, 16));
-        let (tw, th) = small.texels(size);
-        let (x, y) = (
-            (small.u0 * atlas.width as f32).round() as u32,
-            (small.v0 * atlas.height as f32).round() as u32,
-        );
-        let texel = |tx: u32, ty: u32| {
-            let i = (((y + ty) * atlas.width + x + tx) * 4) as usize;
-            [
-                atlas.pixels[i],
-                atlas.pixels[i + 1],
-                atlas.pixels[i + 2],
-                atlas.pixels[i + 3],
-            ]
-        };
-        assert_eq!(texel(0, 0), quarters[0]);
-        assert_eq!(texel(tw - 1, 0), quarters[1]);
-        assert_eq!(texel(0, th - 1), quarters[2]);
-        assert_eq!(texel(tw - 1, th - 1), quarters[3]);
-    }
     fn assert_inside(images: &[PackedImage], width: u32, placements: &[(u32, u32)], free: u32) {
         for ((_, w, h, _), (x, y)) in images.iter().zip(placements) {
             assert!(
@@ -7145,6 +5166,66 @@ texture=wide",
             .unwrap();
     }
     #[test]
+    fn settings_glyph_and_plate_share_one_alpha_and_a_rounded_bore() {
+        let images = vec![(
+            "starling:gui/sprites/touch/custom_blank".into(),
+            22,
+            22,
+            vec![128; 22 * 22 * 4],
+        )];
+        let mut images = images;
+        for pixel in images[0].3.as_chunks_mut::<4>().0 {
+            pixel[3] = 255;
+        }
+        let baked = android_utility_sprites(&images);
+        let gear = &baked
+            .iter()
+            .find(|i| i.0 == "starling:android-controls/settings")
+            .unwrap()
+            .3;
+        assert!(gear.as_chunks::<4>().0.iter().all(|p| p[3] == 204));
+        // The central bore is five texels wide and five high, with dark teeth
+        // above it. Its alpha is the plate's, rather than two blended layers.
+        for y in 8..13 {
+            for x in 8..13 {
+                let corner = (x == 8 || x == 12) && (y == 8 || y == 12);
+                let ink = if corner { 0 } else { 128 };
+                assert_eq!(
+                    &gear[(y * 22 + x) * 4..(y * 22 + x) * 4 + 4],
+                    &[ink, ink, ink, 204]
+                );
+            }
+        }
+        assert_eq!(
+            &gear[(4 * 22 + 10) * 4..(4 * 22 + 10) * 4 + 4],
+            &[0, 0, 0, 204]
+        );
+    }
+    #[test]
+    fn downloaded_controls_load_even_after_prepared_archive_was_written() {
+        let root =
+            std::env::temp_dir().join(format!("horizon-control-overlay-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("horizon-resources.json"), b"{}").unwrap();
+        write_png(&root, "gui/sprites/widget/button", 200, 20);
+        horizon_core::prepared_files::write(&root).unwrap();
+        // Downloading touch assets does not rewrite the large vanilla archive.
+        write_png(&root, "gui/bedrock/gui", 256, 256);
+        write_png(&root, "gui/bedrock/ui/attack", 32, 32);
+        let utilities = root.join("assets/starling/textures/gui/sprites/touch");
+        fs::create_dir_all(&utilities).unwrap();
+        fs::copy(
+            root.join("assets/minecraft/textures/gui/bedrock/ui/attack.png"),
+            utilities.join("pause.png"),
+        )
+        .unwrap();
+        let atlas = HudAtlas::build(&ResourceSource::directory(root.clone())).unwrap();
+        assert_eq!(atlas.sprites["gui/bedrock/gui"].w, 256);
+        assert_eq!(atlas.sprites["gui/bedrock/ui/attack"].h, 32);
+        assert_eq!(atlas.sprites["starling:gui/sprites/touch/pause"].w, 32);
+        let _ = fs::remove_dir_all(root);
+    }
+    #[test]
     fn a_pack_texture_keeps_the_default_textures_gui_size() {
         let temp = std::env::temp_dir().join(format!("horizon-gui-size-{}", std::process::id()));
         let (defaults, pack) = (temp.join("defaults"), temp.join("pack"));
@@ -7159,11 +5240,6 @@ texture=wide",
         write_png(&pack, "block/stone", 32, 32);
         write_png(&pack, "item/compass", 32, 1024);
         write_png(&pack, "gui/sprites/pack_only", 30, 10);
-        // The strip animates in each: a still texture is the whole image, its folder aside.
-        for root in [&defaults, &pack] {
-            let meta = root.join("assets/minecraft/textures/item/compass.png.mcmeta");
-            fs::write(meta, r#"{"animation": {}}"#).unwrap();
-        }
         let atlas = HudAtlas::build_over(
             &horizon_assets::resource_source::ResourceSource::directory(pack.to_path_buf()),
             &horizon_assets::resource_source::ResourceSource::directory(defaults.to_path_buf()),
@@ -7182,63 +5258,6 @@ texture=wide",
             assert_eq!(((r.w, r.h), r.texels(size)), (gui, texels), "{name}");
         }
     }
-    /// A texture the pack cannot decode keeps the default it shadows, rather
-    /// than leaving the sprite out of the atlas (#15523). The overlay is the one
-    /// production resolves: `packs::resources` lays a pack's file over the game's
-    /// own resources, a reload adds the generated sprites on top, and the atlas
-    /// is built over that overlay as its own defaults (`UiResources::load`,
-    /// `stage_pack`). The pack's broken file keeps a whole header at another
-    /// size: the default's own GUI size is kept, not the header's.
-    #[test]
-    fn an_undecodable_pack_texture_keeps_the_default_sprite() {
-        let temp = std::env::temp_dir().join(format!("horizon-broken-skin-{}", std::process::id()));
-        let (defaults, packs_dir) = (temp.join("defaults"), temp.join("packs"));
-        let pack = packs_dir.join("broken-skin");
-        write_png(&defaults, "entity/player/wide/steve", 64, 32);
-        let steve = "assets/minecraft/textures/entity/player/wide/steve.png";
-        let broken = pack.join(steve);
-        fs::create_dir_all(broken.parent().unwrap()).unwrap();
-        write_png(&pack, "entity/player/wide/steve", 128, 128);
-        // A whole IHDR, no image: `png_size` reads it, the decoder refuses it.
-        let bytes = fs::read(&broken).unwrap();
-        fs::write(&broken, &bytes[..100]).unwrap();
-        fs::write(
-            pack.join("pack.mcmeta"),
-            br#"{"pack":{"description":"d","pack_format":97}}"#,
-        )
-        .unwrap();
-        let resolved = crate::packs::resources(
-            ResourceSource::directory(defaults.clone()),
-            &crate::packs::folder(&packs_dir, crate::packs::RESOURCE_FORMAT),
-        )
-        .unwrap();
-        let overlay = horizon_assets::resource_source::ResourceRoot::new(
-            temp.clone(),
-            temp.clone(),
-            resolved,
-        )
-        .with_runtime_textures(
-            [(
-                "assets/horizon/textures/generated.png".to_owned(),
-                crate::resource_source::Resource::bytes(vec![0]),
-            )]
-            .into(),
-            Vec::new(),
-        )
-        .source()
-        .clone();
-        let atlas = HudAtlas::build_over(&overlay, &overlay).unwrap();
-        let _ = fs::remove_dir_all(&temp);
-        let size = (atlas.width, atlas.height);
-        let r = atlas.sprites["entity/player/wide/steve"];
-        assert_eq!(r.texels(size), (64, 32), "the default skin is used");
-        assert_eq!(
-            (r.w, r.h),
-            (64, 32),
-            "and it keeps the default's GUI size, not the broken header's"
-        );
-    }
-
     /// A bitmap font's `file` may be any texture, not only one under
     /// `textures/font`; the atlas packs it so the font can read its glyphs
     /// from there instead of copying them into the run-time region.
@@ -7292,60 +5311,6 @@ texture=wide",
         assert_eq!(atlas.sprites["mymod:gui/container/machine"].w, 176);
         assert!(atlas.sprites.contains_key("gui/container/furnace"));
         assert!(!atlas.sprites.contains_key("mymod:block/machine"));
-    }
-
-    #[test]
-    fn a_packaged_wide_gui_texture_survives_an_atlas_rebuild() {
-        use std::io::Write;
-
-        let tmp = tempfile::tempdir().unwrap();
-        let archive = tmp.path().join("example.hmod");
-        let mut zip = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
-        let mut png = Vec::new();
-        let mut encoder = png::Encoder::new(&mut png, 1230, 216);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        let mut writer = encoder.write_header().unwrap();
-        writer
-            .write_image_data(&[19, 71, 131, 255].repeat(1230 * 216))
-            .unwrap();
-        writer.finish().unwrap();
-        zip.start_file(
-            "assets/example/textures/gui/title/panorama.png",
-            zip::write::SimpleFileOptions::default(),
-        )
-        .unwrap();
-        zip.write_all(&png).unwrap();
-        zip.finish().unwrap();
-
-        for _ in 0..2 {
-            let pack = crate::packs::Pack::mod_layer(
-                "example".into(),
-                crate::packs::Source::Zip(archive.clone()),
-            );
-            let source = crate::packs::resources(ResourceSource::default(), &[pack]).unwrap();
-            let atlas = HudAtlas::build(&source).unwrap();
-            let rect = atlas.sprites["example:gui/title/panorama"];
-            assert_eq!((rect.w, rect.h), (1230, 216));
-            assert_eq!(texel_at(&atlas, rect, 1229, 215), [19, 71, 131, 255]);
-            let mut batch = HudBatch::scratch([320, 240]);
-            batch.sprite_scaled(
-                &atlas,
-                "example:gui/title/panorama",
-                0.0,
-                0.0,
-                320.0,
-                240.0,
-                u32::MAX,
-            );
-            assert_eq!(batch.vertices.len(), 6);
-        }
-        let without_mod = HudAtlas::build(&ResourceSource::default()).unwrap();
-        assert!(
-            !without_mod
-                .sprites
-                .contains_key("example:gui/title/panorama")
-        );
     }
     #[test]
     fn the_default_textures_keep_a_4096_wide_atlas() {
@@ -7450,92 +5415,6 @@ texture=wide",
         let slot = images.iter().find(|i| i.0 == "horizon/map").unwrap();
         assert_eq!((slot.1, slot.2), (128, 128));
         assert!(slot.3.is_empty());
-    }
-    /// Past the models, a mod's other textures lose resolution, the largest
-    /// first and keeping their logical size and shape; vanilla's, the kept
-    /// ones (font sheets) and run-time slots don't.
-    #[test]
-    fn overflowing_mod_textures_are_capped_largest_first() {
-        let mut images = vec![
-            (
-                "big:gui/book".into(),
-                1024,
-                512,
-                [1, 2, 3, 255].repeat(1024 * 512),
-            ),
-            (
-                "gui/panel".into(),
-                512,
-                256,
-                [7, 8, 9, 255].repeat(512 * 256),
-            ),
-            (
-                "big:font/glyphs".into(),
-                256,
-                256,
-                [5, 5, 5, 255].repeat(256 * 256),
-            ),
-            (
-                "big:entity/boss".into(),
-                128,
-                128,
-                [4, 5, 6, 255].repeat(128 * 128),
-            ),
-            ("big:gui/slot".into(), 128, 128, Vec::new()),
-        ];
-        let keep = HashSet::from(["big:font/glyphs".to_owned()]);
-        let mods = HashSet::from(["big".to_owned()]);
-        let mut sizes = HashMap::new();
-        assert!(HudAtlas::layout(&images, 1024).is_err());
-        let (width, placements, free) =
-            HudAtlas::layout_capping_mod_textures(&mut images, &mut sizes, &keep, &mods, 1024)
-                .unwrap();
-        assert_inside(&images, width, &placements, free);
-        let find = |name: &str| images.iter().find(|i| i.0 == name).unwrap().clone();
-        let book = find("big:gui/book");
-        assert_eq!((book.1, book.2), (256, 128));
-        assert_eq!(book.3, [1, 2, 3, 255].repeat(256 * 128));
-        assert_eq!(sizes["big:gui/book"], (1024, 512));
-        // Smaller than the cap that was enough: left as it was.
-        let boss = find("big:entity/boss");
-        assert_eq!((boss.1, boss.2), (128, 128));
-        assert!(!sizes.contains_key("big:entity/boss"));
-        for (name, w, h) in [
-            ("gui/panel", 512, 256),
-            ("big:font/glyphs", 256, 256),
-            ("big:gui/slot", 128, 128),
-        ] {
-            let image = find(name);
-            assert_eq!((image.1, image.2), (w, h), "{name}");
-        }
-    }
-    /// The last cap tried is 16 texels, also when halving would pass below it;
-    /// a namespace no mod owns is never capped.
-    #[test]
-    fn mod_textures_are_capped_down_to_16_texels() {
-        let mut images = vec![
-            (
-                "gui/wide".into(),
-                1000,
-                490,
-                [1, 1, 1, 255].repeat(1000 * 490),
-            ),
-            ("m:gui/dot".into(), 31, 31, [2, 2, 2, 255].repeat(31 * 31)),
-        ];
-        assert!(HudAtlas::layout(&images, 1024).is_err());
-        let mut sizes = HashMap::new();
-        // `m` is no mod's (a resource pack's own namespace): its texture stays whole.
-        let none = HashSet::new();
-        assert!(
-            HudAtlas::layout_capping_mod_textures(&mut images, &mut sizes, &none, &none, 1024)
-                .is_err()
-        );
-        assert!(sizes.is_empty());
-        let mods = HashSet::from(["m".to_owned()]);
-        HudAtlas::layout_capping_mod_textures(&mut images, &mut sizes, &none, &mods, 1024).unwrap();
-        let dot = images.iter().find(|i| i.0 == "m:gui/dot").unwrap();
-        assert_eq!((dot.1, dot.2), (16, 16));
-        assert_eq!(sizes["m:gui/dot"], (31, 31));
     }
     #[test]
     fn fitting_models_keep_their_pixels_and_existing_logical_sizes() {
@@ -8053,100 +5932,6 @@ texture=wide",
     }
 
     #[test]
-    fn gui_scene_overlays_share_depth_without_reordering_runs() {
-        use OverlayDepth::{Tested, ThroughWalls};
-
-        let mut batch = HudBatch::scratch([640, 480]);
-        batch.scale = 2.0;
-        let uv = [[0.0; 2]; 4];
-        let face = |z| [[1.0, 2.0, z], [2.0, 2.0, z], [2.0, 3.0, z], [1.0, 3.0, z]];
-        let clip = [1.0, 2.0, 4.0, 6.0];
-        let scissor = [2, 4, 6, 8];
-        batch.quad([[0.0; 2]; 4], uv, u32::MAX);
-        for z in [3.0, 3.0, -1.0, 7.0, 5.0] {
-            batch.quad_3d(face(z), uv, u32::MAX);
-        }
-        batch.depth_overlays_since(
-            6,
-            12,
-            clip,
-            [(18, Tested), (24, Tested), (30, ThroughWalls), (36, Tested)],
-        );
-        // An adjacent overlay-only scene starts clean even with the same
-        // scissor and the tested mode on both sides of the boundary.
-        batch.quad_3d(face(-f32::MAX), uv, u32::MAX);
-        batch.quad_3d(face(f32::MAX), uv, u32::MAX);
-        batch.depth_overlays_since(36, 36, clip, [(42, Tested), (48, ThroughWalls)]);
-        batch.quad([[0.0; 2]; 4], uv, u32::MAX);
-
-        let scene = |pass, overlay| Blend::DepthScene {
-            clip: scissor,
-            pass,
-            overlay,
-        };
-        let runs = batch.runs();
-        assert_eq!(
-            runs,
-            [
-                (0..6, Blend::Alpha),
-                (6..12, scene(0, None)),
-                (12..24, scene(0, Some(Tested))),
-                (24..30, scene(0, Some(ThroughWalls))),
-                (30..36, scene(0, Some(Tested))),
-                (36..42, scene(1, Some(Tested))),
-                (42..48, scene(1, Some(ThroughWalls))),
-                (48..54, Blend::Alpha),
-            ]
-        );
-        assert_eq!(hud_pass_runs(&runs), (None, 1));
-        assert_eq!(hud_pass_runs(&runs[1..]), (Some(scissor), 4));
-        assert_eq!(hud_pass_runs(&runs[5..]), (Some(scissor), 2));
-        assert_eq!(hud_pass_runs(&runs[7..]), (None, 1));
-        // The overlays don't widen the base scene's range: those behind it clamp to the
-        // far plane, those in front to the near one.
-        assert_eq!(batch.vertices[6].depth, 0.0);
-        assert_eq!(batch.vertices[12].depth, batch.vertices[6].depth);
-        assert_eq!(batch.vertices[18].depth, 1.0);
-        assert_eq!(batch.vertices[24].depth, 0.0);
-        assert_eq!(batch.vertices[30].depth, 0.0);
-        assert_eq!(batch.vertices[36].depth, 0.5);
-        assert_eq!(batch.vertices[42].depth, 0.0);
-    }
-
-    #[test]
-    fn gui_scene_overlays_keep_separate_passes_when_their_base_is_clipped() {
-        let mut batch = HudBatch::scratch([320, 240]);
-        let face = |x| {
-            [
-                [x, 0.0, 0.0],
-                [x + 1.0, 0.0, 0.0],
-                [x + 1.0, 1.0, 0.0],
-                [x, 1.0, 0.0],
-            ]
-        };
-        let clip = [0.0, 0.0, 10.0, 10.0];
-        for _ in 0..2 {
-            let start = batch.vertices.len();
-            batch.quad_3d(face(5.0), [[0.0; 2]; 4], u32::MAX);
-            batch.quad_3d(face(1.0), [[0.0; 2]; 4], u32::MAX);
-            batch.depth_overlays_since(
-                start,
-                start + 6,
-                clip,
-                [(start + 12, OverlayDepth::Tested)],
-            );
-        }
-        batch.clip_since(0, 0.0, 0.0, 4.0, 4.0);
-
-        let runs = batch.runs();
-        assert_eq!(runs.len(), 2);
-        assert_eq!(batch.vertices.len(), 12);
-        let scissor = Some([0, 0, 10, 10]);
-        assert_eq!(hud_pass_runs(&runs), (scissor, 1));
-        assert_eq!(hud_pass_runs(&runs[1..]), (scissor, 1));
-    }
-
-    #[test]
     fn a_gui_models_glint_follows_it_in_its_depth_pass() {
         let mut batch = HudBatch::scratch([640, 480]);
         batch.scale = 2.0;
@@ -8264,17 +6049,12 @@ texture=wide",
                 height: height as f32,
                 patches: Vec::new(),
                 blends: Vec::new(),
-                next_scene_pass: 0,
                 end_portal: EndPortalFill::default(),
                 glint_alpha: 0.75,
                 glint_colour: 0,
                 game_time: 0.0,
-                text_blocks: Vec::new(),
                 blur_at: 0,
                 inline_profiles: Vec::new(),
-                stock_hotbar_origin: None,
-                dynamic_commands: Vec::new(),
-                dynamic_store: None,
             };
             for (image_width, image_height) in [(195, 136), (176, 166), (176, 222)] {
                 assert_eq!(
@@ -8287,386 +6067,88 @@ texture=wide",
             }
         }
     }
-
     #[test]
-    fn reset_matches_fresh_batch_and_retains_buffer_capacity() {
-        let root = two_glyph_font("reset-reuse");
-        let atlas = HudAtlas::build(&ResourceSource::directory(root.clone())).unwrap();
-        let _ = fs::remove_dir_all(&root);
-
-        let scale_a = GuiScale {
-            requested: 2,
-            unicode: false,
-        };
-        let scale_b = GuiScale {
-            requested: 3,
-            unicode: true,
-        };
-        // Downstream callers can still construct `HudBatch` by struct literal using only
-        // its original public fields.
-        let literal = HudBatch {
-            pictures: Vec::new(),
-            vertices: Vec::new(),
-            scale: 1.0,
-            width: 320.0,
-            height: 240.0,
-            patches: Vec::new(),
-            blends: Vec::new(),
-            next_scene_pass: 0,
-            end_portal: EndPortalFill::default(),
-            glint_alpha: 0.75,
-            glint_colour: 0,
-            game_time: 0.0,
-            text_blocks: Vec::new(),
-            blur_at: 0,
-            inline_profiles: Vec::new(),
-            stock_hotbar_origin: None,
-            dynamic_commands: Vec::new(),
-            dynamic_store: None,
-        };
-        assert_eq!(literal.width, 320.0);
-
-        let mut reused = HudBatch::new([1280, 720], scale_a);
-        let mut glyph_scratch = HudGlyphScratch::new();
-        // Frame 1: populate every per-frame buffer and scalar field, including Blend::Depth,
-        // Blend::DepthGlint, Blend::Invert, patches, inline_profiles, and glyph_scratch.
-        reused.text_with_scratch(
-            &atlas,
-            "abbaabbaabba",
-            4.0,
-            6.0,
-            u32::MAX,
-            true,
-            &mut glyph_scratch,
-        );
-        let depth_start = reused.vertices.len();
-        let face = |z: f32| [[0.0, 0.0, z], [0.0, 4.0, z], [4.0, 4.0, z], [4.0, 0.0, z]];
-        let uv = [[0.25, 0.5]; 4];
-        reused.quad_3d(face(1.0), uv, u32::MAX);
-        let glint_start = reused.vertices.len();
-        reused.quad_3d_glint(face(2.0), uv, [[1.0, 2.0]; 4], false);
-        reused.depth_glint_since(depth_start, glint_start, [0.0, 0.0, 8.0, 8.0]);
-        let inv_start = reused.vertices.len();
-        reused.fill(&atlas, 2.0, 3.0, 10.0, 5.0, rgba(10, 20, 30, 255));
-        reused.invert_since(inv_start);
-        reused.patches.push(crate::font::Patch {
-            x: 0,
-            y: 0,
-            width: 1,
-            height: 1,
-            rgba: vec![255; 4],
-        });
-        reused
-            .inline_profiles
-            .push(Arc::new(serde_json::json!({"name": "Alex"})));
-        reused.end_portal = EndPortalFill {
-            sprites: [[0.1, 0.2, 0.3, 0.4], [0.5, 0.6, 0.7, 0.8]],
-            game_time: 12.5,
-        };
-        reused.glint_alpha = 0.25;
-        reused.glint_colour = rgba(12, 34, 56, 255);
-        reused.game_time = 99.0;
-        reused.blur_at = 18;
-
-        let vert_cap = reused.vertices.capacity();
-        let blend_cap = reused.blends.capacity();
-        let patch_cap = reused.patches.capacity();
-        let profile_cap = reused.inline_profiles.capacity();
-        let glyph_cap = glyph_scratch.capacity();
-        let glyph_ptr = glyph_scratch.0.as_ptr();
-        assert!(vert_cap > 0 && blend_cap > 0 && patch_cap > 0 && profile_cap > 0 && glyph_cap > 0);
-        assert!(glyph_scratch.is_empty());
-
-        // Reset for frame 2 with a different window and GUI scale.
-        reused.reset([1920, 1080], scale_b);
-        let fresh = HudBatch::new([1920, 1080], scale_b);
-        assert!(reused.vertices.is_empty());
-        assert!(reused.blends.is_empty());
-        assert!(reused.patches.is_empty());
-        assert!(reused.pictures.is_empty());
-        assert!(reused.inline_profiles.is_empty());
-        assert_eq!(reused.scale, fresh.scale);
-        assert_eq!(reused.width, fresh.width);
-        assert_eq!(reused.height, fresh.height);
-        assert_eq!(reused.end_portal, fresh.end_portal);
-        assert_eq!(reused.glint_alpha, fresh.glint_alpha);
-        assert_eq!(reused.glint_colour, fresh.glint_colour);
-        assert_eq!(reused.game_time, fresh.game_time);
-        assert_eq!(reused.blur_at, fresh.blur_at);
-        assert!(reused.vertices.capacity() >= vert_cap);
-        assert!(reused.blends.capacity() >= blend_cap);
-        assert!(reused.patches.capacity() >= patch_cap);
-        assert!(reused.inline_profiles.capacity() >= profile_cap);
-
-        // Frame 2: draw identical geometry into both the reused (with external glyph scratch)
-        // and fresh batches.
-        let draw_frame = |b: &mut HudBatch, mut scratch: Option<&mut HudGlyphScratch>| {
-            b.fill_gradient(
-                &atlas,
-                (1.0, 2.0, 20.0, 10.0),
-                rgba(255, 0, 0, 255),
-                rgba(0, 0, 255, 128),
-            );
-            if let Some(s) = &mut scratch {
-                b.text_with_scratch(
-                    &atlas,
-                    "ab ba",
-                    8.0,
-                    12.0,
-                    rgba(250, 240, 230, 255),
-                    true,
-                    s,
-                );
-            } else {
-                b.text(&atlas, "ab ba", 8.0, 12.0, rgba(250, 240, 230, 255), true);
-            }
-            let start = b.vertices.len();
-            b.quad_3d(face(1.5), uv, u32::MAX);
-            b.depth_since(start, [1.0, 1.0, 10.0, 10.0]);
-            b.blur_at = b.vertices.len() as u32;
-            let colored = crate::text::Text::colored("ba", 0x00ff00);
-            if let Some(s) = scratch {
-                b.text_styled_with_scratch(&atlas, &colored, 3.0, 5.0, u32::MAX, false, s);
-            } else {
-                b.text_styled(&atlas, &colored, 3.0, 5.0, u32::MAX, false);
-            }
-        };
-        let mut expected = HudBatch::new([1920, 1080], scale_b);
-        draw_frame(&mut reused, Some(&mut glyph_scratch));
-        draw_frame(&mut expected, None);
-
-        assert!(glyph_scratch.is_empty());
-        assert_eq!(glyph_scratch.capacity(), glyph_cap);
-        assert_eq!(glyph_scratch.0.as_ptr(), glyph_ptr);
-        assert_eq!(
-            bytemuck::cast_slice::<HudVertex, u8>(&reused.vertices),
-            bytemuck::cast_slice::<HudVertex, u8>(&expected.vertices),
-        );
-        assert_eq!(reused.blends, expected.blends);
-        assert_eq!(reused.blur_at, expected.blur_at);
-        assert_eq!(reused.runs(), expected.runs());
-    }
-
-    #[test]
-    fn ascii_fast_path_matches_general_bidi_path_bit_for_bit() {
-        let root = two_glyph_font("ascii-bidi-parity");
-        let atlas = HudAtlas::build(&ResourceSource::directory(root.clone())).unwrap();
-        let _ = fs::remove_dir_all(&root);
-
-        let bold_italic = crate::text::Style {
-            color: Some(0x33aa55),
-            shadow_color: Some(0x8020_3040),
-            bold: Some(true),
-            italic: Some(true),
-            underlined: Some(true),
-            strikethrough: Some(true),
-            ..Default::default()
-        };
-        let plain_style = crate::text::Style::color(0xffcc00);
-        let multi_span = crate::text::Text::from_spans(vec![
-            crate::text::Span::new("", plain_style.clone()),
-            crate::text::Span::new("ab", plain_style.clone()),
-            crate::text::Span::new("", bold_italic.clone()),
-            crate::text::Span::new("ba", plain_style.clone()),
-            crate::text::Span::new("ab (12)", bold_italic),
-        ]);
-        let cases = [
-            crate::text::Text::empty(),
-            crate::text::Text::literal("abba"),
-            crate::text::Text::literal("ab (123) - [ba]"),
-            crate::text::Text::styled(
-                "aba",
-                crate::text::Style {
-                    bold: Some(true),
-                    underlined: Some(true),
-                    ..Default::default()
-                },
+    fn small_atlas_preserves_gui_before_reducing_other_sprites() {
+        let mut images = vec![
+            (
+                "entity/large".to_string(),
+                1024,
+                1024,
+                vec![255; 1024 * 1024 * 4],
             ),
-            multi_span,
+            ("gui/panel".to_string(), 512, 256, vec![255; 512 * 256 * 4]),
         ];
-
-        for text in &cases {
-            assert!(is_plain_ltr_ascii(text));
-            for world in [false, true] {
-                for shadow in [false, true] {
-                    for outline in [None, Some((rgba(1, 2, 3, 200), [1.0, -1.0]))] {
-                        let color = rgba(220, 210, 200, 240);
-                        let mut fast_batch = HudBatch::scratch([320, 240]);
-                        let mut fast_glyphs = Vec::new();
-                        let fast_cursor = prepare_glyphs_ascii(
-                            &atlas.font,
-                            text,
-                            10.0,
-                            color,
-                            world,
-                            false,
-                            &mut fast_glyphs,
-                        );
-                        fast_batch.emit_prepared_glyphs(
-                            &atlas,
-                            &fast_glyphs,
-                            20.0,
-                            shadow,
-                            world,
-                            outline,
-                        );
-
-                        let mut general_batch = HudBatch::scratch([320, 240]);
-                        let mut general_glyphs = Vec::new();
-                        let general_cursor = prepare_glyphs_general(
-                            &atlas.font,
-                            text,
-                            10.0,
-                            color,
-                            world,
-                            false,
-                            &mut general_glyphs,
-                            &mut general_batch.inline_profiles,
-                        );
-                        general_batch.emit_prepared_glyphs(
-                            &atlas,
-                            &general_glyphs,
-                            20.0,
-                            shadow,
-                            world,
-                            outline,
-                        );
-
-                        assert_eq!(fast_cursor.to_bits(), general_cursor.to_bits());
-                        assert_eq!(
-                            bytemuck::cast_slice::<HudVertex, u8>(&fast_batch.vertices),
-                            bytemuck::cast_slice::<HudVertex, u8>(&general_batch.vertices),
-                        );
-                    }
-                }
+        let mut full_sizes = HashMap::new();
+        HudAtlas::fit_mobile_atlas(&mut images, &mut full_sizes, &HashMap::new(), 1024).unwrap();
+        let gui = images.iter().find(|i| i.0 == "gui/panel").unwrap();
+        assert_eq!((gui.1, gui.2), (512, 256));
+        assert!(!full_sizes.contains_key("gui/panel"));
+        assert!(full_sizes.contains_key("entity/large"));
+    }
+    #[test]
+    fn a_small_atlas_of_interface_sprites_alone_reduces_them_rather_than_failing() {
+        // What a phone whose GPU takes 4096 sees with the default resources: the interface
+        // alone is over the limit, and the glyphs and the run-time slots keep their size.
+        let image =
+            |name: &str, w: u32, h: u32| (name.to_string(), w, h, vec![255; (w * h * 4) as usize]);
+        let mut images = vec![
+            image("gui/title/background", 1024, 1024),
+            image("gui/panel", 512, 512),
+            image("font/ascii", 256, 256),
+            ("horizon/map0".to_string(), 128, 128, Vec::new()),
+        ];
+        let mut full_sizes = HashMap::new();
+        HudAtlas::fit_mobile_atlas(&mut images, &mut full_sizes, &HashMap::new(), 1024).unwrap();
+        let of = |name: &str| {
+            let i = images.iter().find(|i| i.0 == name).unwrap();
+            (i.1, i.2)
+        };
+        assert!(of("gui/title/background").0 < 1024);
+        // Drawn at its old size, with fewer texels.
+        assert_eq!(full_sizes["gui/title/background"], (1024, 1024));
+        assert_eq!(of("font/ascii"), (256, 256));
+        assert_eq!(of("horizon/map0"), (128, 128));
+        assert!(!full_sizes.contains_key("font/ascii"));
+        assert!(!full_sizes.contains_key("horizon/map0"));
+    }
+    #[test]
+    fn mobile_layout_places_varied_rectangles_without_overlap() {
+        let mut seed = 0x5a17u32;
+        let mut images = Vec::new();
+        for i in 0..160 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let w = 4 + seed % 53;
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let h = 4 + seed % 53;
+            images.push((format!("sprite{i}"), w, h, vec![]));
+        }
+        images.sort_by_key(|image| std::cmp::Reverse((image.2, image.1)));
+        let (width, positions, bottom) = HudAtlas::mobile_layout(&images, 1024).unwrap();
+        for (i, &(x, y)) in positions.iter().enumerate() {
+            let (_, w, h, _) = &images[i];
+            assert!(x + w < width && y + h < bottom);
+            for (j, &(other_x, other_y)) in positions.iter().enumerate().take(i) {
+                assert!(
+                    x + w < other_x
+                        || other_x + images[j].1 < x
+                        || y + h < other_y
+                        || other_y + images[j].2 < y
+                );
             }
         }
-
-        // Plain `&str` `HudBatch::text_with_scratch` fast path matches
-        // `text_styled_with_scratch(&Text::literal(...))` and `text(...)` while reusing
-        // `HudGlyphScratch` capacity across calls.
-        let mut fast_str = HudBatch::scratch([320, 240]);
-        let mut styled_lit = HudBatch::scratch([320, 240]);
-        let mut plain_str = HudBatch::scratch([320, 240]);
-        let mut fast_scratch = HudGlyphScratch::new();
-        let mut styled_scratch = HudGlyphScratch::new();
-        for s in ["", "a", "abba", "ab (123) [ba]"] {
-            for shadow in [false, true] {
-                let adv_fast = fast_str.text_with_scratch(
-                    &atlas,
-                    s,
-                    5.0,
-                    7.0,
-                    rgba(200, 180, 160, 255),
-                    shadow,
-                    &mut fast_scratch,
-                );
-                let adv_styled = styled_lit.text_styled_with_scratch(
-                    &atlas,
-                    &crate::text::Text::literal(s),
-                    5.0,
-                    7.0,
-                    rgba(200, 180, 160, 255),
-                    shadow,
-                    &mut styled_scratch,
-                );
-                let adv_plain =
-                    plain_str.text(&atlas, s, 5.0, 7.0, rgba(200, 180, 160, 255), shadow);
-                assert_eq!(adv_fast.to_bits(), adv_styled.to_bits());
-                assert_eq!(adv_fast.to_bits(), adv_plain.to_bits());
-            }
-        }
-        assert_eq!(
-            bytemuck::cast_slice::<HudVertex, u8>(&fast_str.vertices),
-            bytemuck::cast_slice::<HudVertex, u8>(&styled_lit.vertices),
-        );
-        assert_eq!(
-            bytemuck::cast_slice::<HudVertex, u8>(&fast_str.vertices),
-            bytemuck::cast_slice::<HudVertex, u8>(&plain_str.vertices),
-        );
-        assert!(fast_scratch.is_empty());
-        assert!(styled_scratch.is_empty());
-        assert!(fast_scratch.capacity() >= "ab (123) [ba]".len());
-        assert!(styled_scratch.capacity() >= "ab (123) [ba]".len());
+        assert!(bottom + GLYPH_ROWS <= 1024);
     }
 
     #[test]
-    fn non_ascii_legacy_and_rtl_text_bypass_ascii_fast_path() {
-        let root = two_glyph_font("rtl-legacy-bypass");
-        let atlas = HudAtlas::build(&ResourceSource::directory(root.clone())).unwrap();
-        let _ = fs::remove_dir_all(&root);
-
-        let legacy_span = crate::text::Text::literal("§cab");
-        let rtl_text = crate::text::Text::literal("مرحبا ab");
-        let accented = crate::text::Text::literal("café");
-        let profile = Arc::new(serde_json::json!({"name": "Steve"}));
-        let object_text = crate::text::Text::styled(
-            "\u{fffc}",
-            crate::text::Style {
-                inline_object: Some(crate::text::InlineObject::Player {
-                    profile: Arc::clone(&profile),
-                    hat: false,
-                    fallback: String::new(),
-                }),
-                ..Default::default()
-            },
-        );
-        assert!(!is_plain_ltr_ascii(&legacy_span));
-        assert!(!is_plain_ltr_ascii(&rtl_text));
-        assert!(!is_plain_ltr_ascii(&accented));
-        assert!(!is_plain_ltr_ascii(&object_text));
-
-        // Legacy `§` through `HudBatch::text` still formats color and omits the `§c` code.
-        let mut via_text = HudBatch::scratch([320, 240]);
-        let mut via_legacy = HudBatch::scratch([320, 240]);
-        let adv_a = via_text.text(&atlas, "§cab", 4.0, 8.0, u32::MAX, false);
-        let adv_b = via_legacy.text_styled(
-            &atlas,
-            &crate::text::Text::legacy("§cab"),
-            4.0,
-            8.0,
-            u32::MAX,
-            false,
-        );
-        assert_eq!(adv_a.to_bits(), adv_b.to_bits());
-        assert_eq!(
-            bytemuck::cast_slice::<HudVertex, u8>(&via_text.vertices),
-            bytemuck::cast_slice::<HudVertex, u8>(&via_legacy.vertices),
-        );
-
-        // RTL text takes the general bidi path and matches `text(&str)` identically.
-        assert_ne!(crate::bidi::visual(&rtl_text).as_ref(), &rtl_text);
-        let mut rtl_styled = HudBatch::scratch([320, 240]);
-        let mut rtl_str = HudBatch::scratch([320, 240]);
-        let adv_rtl = rtl_styled.text_styled(&atlas, &rtl_text, 4.0, 8.0, u32::MAX, true);
-        let adv_str = rtl_str.text(&atlas, "مرحبا ab", 4.0, 8.0, u32::MAX, true);
-        assert_eq!(adv_rtl.to_bits(), adv_str.to_bits());
-        assert_eq!(
-            bytemuck::cast_slice::<HudVertex, u8>(&rtl_styled.vertices),
-            bytemuck::cast_slice::<HudVertex, u8>(&rtl_str.vertices),
-        );
-
-        // Inline player object still records its profile and clears `HudGlyphScratch` after draw
-        // so no `InlineObject` `Arc`s are retained between calls while capacity stays warm.
-        let mut obj_batch = HudBatch::scratch([320, 240]);
-        let mut obj_scratch = HudGlyphScratch::new();
-        obj_batch.text_styled_with_scratch(
-            &atlas,
-            &object_text,
-            0.0,
-            0.0,
-            u32::MAX,
-            false,
-            &mut obj_scratch,
-        );
-        assert_eq!(obj_batch.inline_profiles.len(), 1);
-        assert!(obj_scratch.is_empty());
-        assert!(obj_scratch.capacity() >= 1);
-        drop(object_text);
-        obj_batch.inline_profiles.clear();
-        assert_eq!(Arc::strong_count(&profile), 1);
-        obj_scratch.clear();
-        assert!(obj_scratch.is_empty());
-        assert!(obj_scratch.capacity() >= 1);
+    fn mobile_layout_uses_the_gap_below_a_short_neighbour() {
+        let images = vec![
+            ("tall".into(), 512, 500, vec![]),
+            ("short".into(), 500, 250, vec![]),
+            ("below".into(), 250, 240, vec![]),
+        ];
+        let (_, positions, bottom) = HudAtlas::mobile_layout(&images, 1024).unwrap();
+        assert_eq!(positions, [(0, 0), (513, 0), (513, 251)]);
+        assert_eq!(bottom, 501);
+        assert!(bottom + GLYPH_ROWS <= 1024);
     }
 }

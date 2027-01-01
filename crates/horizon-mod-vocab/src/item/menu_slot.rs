@@ -12,7 +12,6 @@ pub enum MenuSlotBacking {
     /// 0..36, the armour 36..40 from feet to head, the off hand 40.
     Player(usize),
     /// Slot `slot` of the block entity at `pos`, through its [`ITEMS`](crate::ITEMS) handler.
-    /// Shares the same `(level, pos, slot)` identity as [`StorageSlot`](crate::StorageSlot).
     BlockEntity {
         /// The level the block entity is in.
         level: LevelRef,
@@ -49,28 +48,4 @@ impl MenuRef {
     pub fn cursor(self) -> ItemPlace {
         ItemPlace::PlayerCursor { menu: self }
     }
-}
-
-/// A slot's role in the client's layout, not its server backing or acceptance rules.
-/// Player indices are hotbar 0..=8, main 9..=35, armour 36..=39 (feet to head),
-/// and off hand 40. Equipment belongs to the open container, never the player.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, horizon_mod_api_macros::Wire)]
-pub enum MenuSlotKind {
-    /// The player inventory index, independent of menu order.
-    Player(u32),
-    /// Storage declared by the layout, including linked storage.
-    Storage,
-    /// A crafting input grid.
-    CraftingGrid,
-    /// An output slot.
-    Result,
-    /// Equipment of the open container, such as a horse saddle.
-    Equipment,
-    /// A role the client layout cannot classify.
-    #[default]
-    Other,
-    /// A machine feed slot, including fuel and brewing stand slots, or a content
-    /// menu slot declared in `inputs`.
-    Input,
 }

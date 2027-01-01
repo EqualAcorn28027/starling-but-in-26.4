@@ -64,17 +64,17 @@ struct CacheBench;
 impl Hooks for CacheBench {
     fn register(&self, r: &mut dyn Registrar, _: &mod_api::RegistrationContext) {
         let kind = r.block_entity_type("holder").blocks(&[]).build();
-        r.block_entity_capability(&COUNTED, &kind, |_, _, _, offer| {
+        r.block_entity_capability(&COUNTED, &kind, |_, _| {
             ASKED.fetch_add(1, Ordering::Relaxed);
-            offer.offer(|_, _| Box::new(Empty(SLOTS.load(Ordering::Relaxed))));
+            Some(Box::new(Empty(SLOTS.load(Ordering::Relaxed))))
         });
         // A block with no block entity, whose provider counts in the same way.
         let lodestone = r.block_key("minecraft:lodestone");
-        r.block_capability(&COUNTED, &lodestone, |_, _, _, _, entity, offer| {
+        r.block_capability(&COUNTED, &lodestone, |_, _, _, entity| {
             ASKED.fetch_add(1, Ordering::Relaxed);
-            if entity.is_none() {
-                offer.offer(|_, _| Box::new(Empty(SLOTS.load(Ordering::Relaxed))));
-            }
+            entity
+                .is_none()
+                .then(|| Box::new(Empty(SLOTS.load(Ordering::Relaxed))) as _)
         });
     }
 }
@@ -144,7 +144,7 @@ fn slots(
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES; runs in an isolated scratch process"]
 fn a_cache_asks_once_while_nothing_changes_and_again_when_invalidated() {
     with_cache_mod(
         "game::native_capability_cache_tests::a_cache_asks_once_while_nothing_changes_and_again_when_invalidated",
@@ -170,7 +170,7 @@ fn a_cache_asks_once_while_nothing_changes_and_again_when_invalidated() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES; runs in an isolated scratch process"]
 fn a_cache_lends_nothing_while_its_level_is_parked_and_asks_again_once_back() {
     with_cache_mod(
         "game::native_capability_cache_tests::a_cache_lends_nothing_while_its_level_is_parked_and_asks_again_once_back",
@@ -199,7 +199,7 @@ fn a_cache_lends_nothing_while_its_level_is_parked_and_asks_again_once_back() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES; runs in an isolated scratch process"]
 fn a_cache_first_asked_while_its_level_is_parked_asks_again_once_in_place() {
     with_cache_mod(
         "game::native_capability_cache_tests::a_cache_first_asked_while_its_level_is_parked_asks_again_once_in_place",
@@ -223,7 +223,7 @@ fn a_cache_first_asked_while_its_level_is_parked_asks_again_once_in_place() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES; runs in an isolated scratch process"]
 fn a_cache_asks_again_when_the_block_state_changes() {
     with_cache_mod(
         "game::native_capability_cache_tests::a_cache_asks_again_when_the_block_state_changes",
@@ -248,7 +248,7 @@ fn a_cache_asks_again_when_the_block_state_changes() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES; runs in an isolated scratch process"]
 fn a_cache_follows_its_block_entity_removed_and_replaced() {
     with_cache_mod(
         "game::native_capability_cache_tests::a_cache_follows_its_block_entity_removed_and_replaced",
@@ -276,7 +276,7 @@ fn a_cache_follows_its_block_entity_removed_and_replaced() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES; runs in an isolated scratch process"]
 fn a_cache_finds_nothing_while_its_chunk_is_unloaded() {
     with_cache_mod(
         "game::native_capability_cache_tests::a_cache_finds_nothing_while_its_chunk_is_unloaded",
@@ -306,7 +306,7 @@ fn a_cache_finds_nothing_while_its_chunk_is_unloaded() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES; runs in an isolated scratch process"]
 fn a_cache_finds_nothing_once_its_level_closes() {
     with_cache_mod(
         "game::native_capability_cache_tests::a_cache_finds_nothing_once_its_level_closes",
@@ -324,7 +324,7 @@ fn a_cache_finds_nothing_once_its_level_closes() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES; runs in an isolated scratch process"]
 fn a_cache_asks_again_when_a_mod_is_switched_off_or_on() {
     with_cache_mod(
         "game::native_capability_cache_tests::a_cache_asks_again_when_a_mod_is_switched_off_or_on",
@@ -350,7 +350,7 @@ fn a_cache_asks_again_when_a_mod_is_switched_off_or_on() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES; runs in an isolated scratch process"]
 fn moves_through_kept_handlers_conserve_every_item_when_some_abort() {
     with_cache_mod(
         "game::native_capability_cache_tests::moves_through_kept_handlers_conserve_every_item_when_some_abort",
@@ -431,7 +431,7 @@ fn moves_through_kept_handlers_conserve_every_item_when_some_abort() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES; runs in an isolated scratch process"]
 fn a_providers_invalidation_counts_once_after_its_commit_and_not_when_aborted() {
     with_cache_mod(
         "game::native_capability_cache_tests::a_providers_invalidation_counts_once_after_its_commit_and_not_when_aborted",
@@ -484,7 +484,7 @@ fn a_providers_invalidation_counts_once_after_its_commit_and_not_when_aborted() 
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES; runs in an isolated scratch process"]
 fn a_block_invalidated_before_its_chunk_unloads_is_asked_again_after_it_reloads() {
     with_cache_mod(
         "game::native_capability_cache_tests::a_block_invalidated_before_its_chunk_unloads_is_asked_again_after_it_reloads",

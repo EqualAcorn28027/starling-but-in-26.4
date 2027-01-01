@@ -3,8 +3,6 @@
 //! like a player (walk, look, break, place, use, click buttons). Actions that
 //! take time run as a task advanced every frame and reply when they finish or
 //! time out, so `horizon-ctl break 10 64 3` returns what the block dropped.
-#[path = "agent_aim.rs"]
-mod aim;
 #[path = "agent_navigation.rs"]
 mod navigation;
 
@@ -16,7 +14,7 @@ use horizon_client::{
     Result,
     block_entity_anim::Ticker,
     items::ItemStack,
-    mobs::{Species, villager_types::type_id},
+    mobs::{Species, render::VILLAGER_TYPES},
     widgets,
 };
 use horizon_core::geometry::Vec3;
@@ -359,33 +357,6 @@ impl Game<'_> {
         }
         json!({ "from": lo, "to": hi, "counts": census, "blocks": list })
     }
-    /// `simulation blocks`: [`Self::blocks_json`] plus each comparator's
-    /// `ComparatorBlockEntity.getOutputSignal` as `[x, y, z, signal]` (tools/redstone_diff.py).
-    /// Only the server's world keeps comparator outputs; a window's copy would read 0.
-    pub(super) fn server_blocks_json(&self, lo: [i32; 3], hi: [i32; 3]) -> Value {
-        let mut value = self.blocks_json(lo, hi);
-        let mut signals = Vec::new();
-        for y in lo[1]..=hi[1] {
-            for z in lo[2]..=hi[2] {
-                for x in lo[0]..=hi[0] {
-                    let state = self.world.block(x, y, z);
-                    if &*self.res.facts().get(state).name != "minecraft:comparator" {
-                        continue;
-                    }
-                    let pos = horizon_core::position::BlockPos::new(x, y, z);
-                    let signal = self
-                        .block_ticks
-                        .comparator_outputs
-                        .get(&pos)
-                        .copied()
-                        .unwrap_or(0);
-                    signals.push(json!([x, y, z, signal]));
-                }
-            }
-        }
-        value["signals"] = json!(signals);
-        value
-    }
     pub(super) fn state_string(&self, state: BlockStateId) -> String {
         self.block_state_string(state).unwrap_or_else(|| "?".into())
     }
@@ -456,9 +427,6 @@ impl Game<'_> {
         if self.player.is_none() {
             return Err("the player has not spawned yet; try wait-ready".into());
         }
-        if self.screen == Screen::Dead {
-            return Err("the player is dead; use: respawn".into());
-        }
         if self.screen != Screen::Playing || self.book.is_some() || self.sign_edit.is_some() {
             return Err(format!(
                 "the {} screen is open; close it first (close, or click-button)",
@@ -500,7 +468,6 @@ impl Game<'_> {
             Screen::ServerLinks => "server-links",
             Screen::ConfirmLink => "confirm-link",
             Screen::DialogWarning => "dialog-warning",
-            Screen::DemoIntro => "demo-intro",
             Screen::CommandBlock => "command-block",
             Screen::BlockEditor => "block-editor",
             Screen::Win => "win",
@@ -508,7 +475,7 @@ impl Game<'_> {
             Screen::Mod => "mod",
             Screen::HudEditor => "hud-editor",
             Screen::Studio => "studio",
-            Screen::Overlay(_) => self.overlay_control_name().unwrap_or("overlay"),
+            Screen::EmoteWheel => "emote-wheel",
         }
     }
     pub(super) fn inventory_counts(&self) -> BTreeMap<String, i64> {
@@ -586,6 +553,8 @@ impl Game<'_> {
         let mut state = json!({
             "dialog": self.dialog_status(),
             "screen": self.screen_label(),
+            // The sign editor's block and side.
+            "sign": self.sign_edit.as_ref().map(|s| json!({ "pos": [s.pos.0, s.pos.1, s.pos.2], "front": s.front })),
             "menu": (self.title.is_some() || self.split_profiles_open() || self.split_setup_open()).then(|| self.title_value()),
             "world": (self.title.is_none()).then(|| match &self.integrated {
                 Some(server) => server.world_name.clone(),
@@ -653,6 +622,7 @@ impl Game<'_> {
         };
         match &title.mode {
             Mode::Main => json!({ "mode": "main", "worlds": worlds() }),
+            Mode::Account(_) => json!({ "mode": "account" }),
             Mode::Select {
                 worlds: list,
                 selected,
@@ -735,16 +705,6 @@ impl Game<'_> {
             Mode::LowDiskSpace { world } => {
                 json!({ "mode": "low-disk-space", "folder": world.folder, "name": world.name })
             }
-            Mode::ConfirmCreation { create } => {
-                let name = match create.as_ref() {
-                    Mode::Create { name, .. } => name.as_str(),
-                    _ => "",
-                };
-                json!({ "mode": "create-world-confirm", "name": name, "warning": "experimental" })
-            }
-            Mode::WorldRequest { world, mods } => {
-                json!({ "mode": "world-request", "folder": world.folder, "name": world.name, "mods": mods })
-            }
             Mode::MissingBiomeRegions { world, missing } => {
                 json!({ "mode": "missing-biome-regions", "folder": world.folder, "name": world.name, "missing": missing.iter().map(|(owner, region)| json!({ "mod": owner, "region": region })).collect::<Vec<_>>() })
             }
@@ -768,7 +728,7 @@ impl Game<'_> {
             Mode::Multiplayer(horizon_client::multiplayer::Screen::Disconnected {
                 reason, ..
             }) => {
-                json!({ "mode": "multiplayer", "disconnected": reason.plain() })
+                json!({ "mode": "multiplayer", "disconnected": reason })
             }
             Mode::Multiplayer(_) => json!({ "mode": "multiplayer" }),
             Mode::Realms(_) => json!({ "mode": "realms" }),
@@ -804,9 +764,8 @@ impl Game<'_> {
             // VillagerData as this game knows it: on a client, what the
             // server's synched data says.
             if matches!(m.species(), Species::Villager | Species::ZombieVillager) {
-                let id = type_id(m);
                 v["villager"] = json!({
-                    "type": id.strip_prefix("minecraft:").unwrap_or(id),
+                    "type": VILLAGER_TYPES[m.extra.variant as usize % VILLAGER_TYPES.len()],
                     "profession": horizon_client::mobs::villager::reported_profession(m),
                     "level": m.extra.villager_level,
                 });
@@ -856,11 +815,11 @@ impl Game<'_> {
             "hotbar": (0..9).map(|i| self.slot_value(i, &self.inventory[i])).collect::<Vec<_>>(),
             "main": (9..36).map(|i| self.slot_value(i, &self.inventory[i])).collect::<Vec<_>>(),
             "armor": armor.iter().enumerate().map(|(i, name)| {
-                let mut v = self.slot_value(560 + i, &self.armor[i]);
+                let mut v = self.slot_value(500 + i, &self.armor[i]);
                 v["part"] = json!(name);
                 v
             }).collect::<Vec<_>>(),
-            "offhand": self.slot_value(564, &self.offhand),
+            "offhand": self.slot_value(504, &self.offhand),
             "carried": self.carried.as_ref().map(|s| self.stack_value(s)),
             "counts": self.inventory_counts(),
         })
@@ -922,7 +881,7 @@ impl Game<'_> {
                 });
             }
             v["slot_ids"] = json!(
-                "0-8 hotbar, 9-35 inventory, 100+ crafting grid (row-major), 200 crafting result, 300+ container, 560-563 armor, 564 offhand, 600+ station"
+                "0-8 hotbar, 9-35 inventory, 100+ crafting grid (row-major), 200 crafting result, 300+ container, 500-503 armor, 504 offhand, 600+ station"
             );
         }
         v
@@ -969,10 +928,62 @@ impl Game<'_> {
         self.pitch = pitch.clamp(-90.0, 90.0);
         Ok(())
     }
-
     /// Aim at a face of `pos` the crosshair can reach; the face hit.
     fn aim_block(&mut self, pos: [i32; 3], face: Option<[i32; 3]>) -> Result<[i32; 3]> {
-        self.aim_block_impl(pos, face)
+        let eye = self.eye_position().ok_or("no player")?;
+        let centre = pos.map(|v| f64::from(v) + 0.5);
+        let mut faces: Vec<[i32; 3]> = match face {
+            Some(f) => vec![f],
+            None => FACES.iter().map(|(_, d)| *d).collect(),
+        };
+        // Faces turned towards the eye first, nearest first.
+        faces.sort_by(|a, b| {
+            let point = |f: &[i32; 3]| [0, 1, 2].map(|i| centre[i] + f64::from(f[i]) * 0.45);
+            dist(eye, point(a)).total_cmp(&dist(eye, point(b)))
+        });
+        // The first other block a ray stopped at, to name what is in the way.
+        let mut in_the_way: Option<[i32; 3]> = None;
+        for f in faces {
+            for inset in [0.45, 0.3, 0.0] {
+                let point = [0, 1, 2].map(|i| centre[i] + f64::from(f[i]) * inset);
+                let (yaw, pitch) = yaw_pitch(eye, point);
+                let dir = super::view_vector(yaw, pitch);
+                let hit = self.clip_ray(eye, dir, self.reach());
+                if let Some(hit) = &hit
+                    && hit.pos == pos
+                    && (face.is_none() || hit.face == f)
+                {
+                    self.yaw = yaw;
+                    self.pitch = pitch;
+                    return Ok(hit.face);
+                }
+                if let Some(hit) = hit
+                    && hit.pos != pos
+                {
+                    in_the_way.get_or_insert(hit.pos);
+                }
+            }
+        }
+        let d = dist(eye, centre);
+        if d > self.reach() + 0.9 {
+            return Err(format!(
+                "block {pos:?} is {d:.1} blocks away, out of reach ({:.1}); goto it first",
+                self.reach()
+            )
+            .into());
+        }
+        if let Some(p) = in_the_way {
+            let name = &self
+                .res
+                .facts()
+                .get(self.world.block(p[0], p[1], p[2]))
+                .name;
+            return Err(format!(
+                "no face of block {pos:?} is visible from here: {name} at {p:?} is in the way"
+            )
+            .into());
+        }
+        Err(format!("no face of block {pos:?} is visible from here").into())
     }
 
     /// `--sneak` on place or interact: hold the sneak key now and click a
@@ -1021,7 +1032,6 @@ impl Game<'_> {
         if self.right {
             let _ = self.agent_mouse(MouseButton::Right, false);
         }
-        self.agent_mouse_holds = [false; 2];
     }
 
     /// Synthesize the pointer moving to GUI pixel (x, y) and a click there.
@@ -1043,10 +1053,20 @@ impl Game<'_> {
         button: MouseButton,
     ) -> Result<()> {
         let id = self.window.as_ref().ok_or("no window yet")?.id();
-        let metrics = self.pointer_metrics().ok_or("no renderer yet")?;
+        let scale = self
+            .renderer
+            .as_ref()
+            .map(|r| {
+                horizon_client::hud::HudBatch::new(
+                    [r.config.width, r.config.height],
+                    self.settings.gui_scale_inputs(),
+                )
+                .scale
+            })
+            .ok_or("no renderer yet")?;
         let device_id = DeviceId::dummy();
         for (i, &(x, y)) in points.iter().enumerate() {
-            let position = metrics.window_position((x, y));
+            let position = self.interface_window_point((x, y), scale);
             self.handle_window_event(
                 event_loop,
                 id,
@@ -1633,9 +1653,19 @@ impl Game<'_> {
                 let (x, y) = (a.f64(0, "X")? as f32, a.f64(1, "Y")? as f32);
                 let steps = a.f64(2, "STEPS")? as f32;
                 let id = self.window.as_ref().ok_or("no window yet")?.id();
-                let metrics = self.pointer_metrics().ok_or("no renderer yet")?;
+                let scale = self
+                    .renderer
+                    .as_ref()
+                    .map(|r| {
+                        horizon_client::hud::HudBatch::new(
+                            [r.config.width, r.config.height],
+                            self.settings.gui_scale_inputs(),
+                        )
+                        .scale
+                    })
+                    .ok_or("no renderer yet")?;
                 let device_id = DeviceId::dummy();
-                let position = metrics.window_position((x, y));
+                let position = self.interface_window_point((x, y), scale);
                 self.handle_window_event(
                     event_loop,
                     id,
@@ -1758,8 +1788,8 @@ impl Game<'_> {
                     .trim_start()
                     .strip_prefix("command")
                     .unwrap_or("")
-                    .trim();
-                let text = text.strip_prefix('/').unwrap_or(text);
+                    .trim()
+                    .trim_start_matches('/');
                 if text.is_empty() {
                     return Err("command TEXT".into());
                 }
@@ -1947,12 +1977,10 @@ impl Game<'_> {
             return;
         }
         if now >= g.deadline {
-            let why = (self.renderer.as_ref().and_then(|r| r.not_drawn()))
-                .map_or("unknown", |n| n.as_str());
-            let error = format!("no frame was drawn to turn the view ({why})");
-            let _ = g
-                .reply
-                .send(json!({ "error": error, "yaw": self.yaw, "pitch": self.pitch }).to_string());
+            let _ = g.reply.send(
+                json!({ "error": "no frame was drawn to turn the view", "yaw": self.yaw, "pitch": self.pitch })
+                    .to_string(),
+            );
             return;
         }
         self.agent.glide = Some(g);
@@ -2369,7 +2397,7 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES and scratch homes"]
     fn region_adoption_agent_state_reports_the_actual_title_mode() {
         crate::game::native_entity_refs::tests::with_game(|game| {
             use horizon_client::title::{Mode, Title, list_worlds};

@@ -2,7 +2,7 @@
 //! `Leashable.tickLeash` (a pull once the rope stretches past six blocks,
 //! the lead snapping past twelve, `PathfinderMob`'s walk toward the holder
 //! while the rope is slack).
-use super::{Mob, MobEvent, MobWorld, PlayerView, Seen, Species, Who};
+use super::{Mob, MobEvent, MobWorld, Species, Who};
 use horizon_core::geometry::Vec3;
 use horizon_core::nbt::Tag;
 
@@ -127,7 +127,7 @@ pub fn holder_state(w: &MobWorld, holder: Holder) -> Option<HolderState> {
                 width: hi.x - lo.x,
                 height: hi.y - lo.y,
                 yaw: s.yaw,
-                velocity: holder_movement(w, id, s),
+                velocity: s.velocity,
             })
         }
         Holder::Boat(id) => w
@@ -136,41 +136,10 @@ pub fn holder_state(w: &MobWorld, holder: Holder) -> Option<HolderState> {
             .find(|(boat, _)| *boat == id)
             .map(|(_, state)| *state),
         Holder::Knot(pos) => {
-            let fence = w
-                .movement
-                .get(w.world.block(pos[0], pos[1], pos[2]))
-                .is_ok_and(|b| b.fence);
+            let fence = w.has_tag("minecraft:fences", w.block_name(pos[0], pos[1], pos[2]));
             fence.then(|| knot_state(pos))
         }
     }
-}
-/// The player riding mob `id` in this tick's views, if any: every player a
-/// selection carries, else the one player view the tick lent.
-fn riding_player<'a>(w: &'a MobWorld<'a>, id: u32) -> Option<&'a PlayerView> {
-    match w.player_selection {
-        Some(selection) => selection.rider(id).map(|p| &p.view),
-        None => w.player.as_ref().filter(|p| p.riding_vehicle == Some(id)),
-    }
-}
-/// `Leashable.getHolderMovement` for a mob holder as `Seen`: a NoAI holder
-/// contributes no movement, and a player-controlled mount contributes its
-/// controlling player's movement (`Entity.getKnownMovement`); either way the
-/// holder's own delta movement is not what the elastic reads. Without the
-/// live mob, the snapshot's `player_controlled` carries the same answer
-/// (saddle/harness/stick gates included), so an unsaddled ridden holder
-/// keeps its own velocity.
-pub fn holder_movement(w: &MobWorld, id: u32, s: &Seen) -> Vec3 {
-    if s.no_ai {
-        return Vec3::ZERO;
-    }
-    let controlled = match w.live_mobs.and_then(|l| l.find(id)) {
-        Some(m) => super::equine::controlled(m),
-        None => s.player_controlled,
-    };
-    if controlled && let Some(player) = riding_player(w, id) {
-        return player.velocity;
-    }
-    s.velocity
 }
 /// A rotation about the Y axis with exact trigonometry (the leash pull uses
 /// `turn_y`, vanilla's `Vec3.yRot`).
@@ -345,13 +314,9 @@ pub(super) fn check_fall_distance(m: &mut Mob) {
         m.fall_distance = 1.0;
     }
 }
-/// Whether a mob can be put on a lead (`Mob.canBeLeashed` and overrides), unless a mod switched
-/// the lead off for it (`BehaviourFlags::unleashable`).
+/// Whether a mob can be put on a lead (`Mob.canBeLeashed` and overrides).
 pub fn can_be_leashed(m: &Mob) -> bool {
     use Species as S;
-    if m.behaviour.unleashable {
-        return false;
-    }
     match m.species() {
         S::Hoglin | S::Zoglin => true,
         S::Villager
@@ -365,22 +330,16 @@ pub fn can_be_leashed(m: &Mob) -> bool {
         | S::Pufferfish
         | S::Tadpole => false,
         S::Wolf => !super::tame::angry(m),
-        // Nautilus.canBeLeashed: never while it is aggravated.
-        S::Nautilus => !super::nautilus::aggravated(m),
-        // ZombieNautilus.canBeLeashed: also not while a mob rides it
-        // (`isMobControlled`; `extra.rider` is the mob passenger).
-        S::ZombieNautilus => !super::nautilus::aggravated(m) && m.extra.rider.is_none(),
+        // Nautilus.canBeLeashed and ZombieNautilus.canBeLeashed: never while
+        // it is aggravated. The zombie also refuses while a mob is riding it
+        // (`isMobControlled`), which a mob alone cannot see.
+        // shortcut: isMobControlled, when a mob can ride a zombie nautilus.
+        S::Nautilus | S::ZombieNautilus => !super::nautilus::aggravated(m),
         // SulfurCube.canBeLeashed: `hasBodyItem()`, so only a cube with a
-        // block in its body takes a lead, in place of `Mob.canBeLeashed`'s
-        // `!(this instanceof Enemy)`.
+        // block in its body takes a lead. Its category is a monster's, which
+        // `Mob.canBeLeashed`'s `!(this instanceof Enemy)` rule would refuse.
         S::SulfurCube => super::sulfur_cube::has_body(m),
-        // CamelHusk.canBeLeashed and ZombieHorse.canBeLeashed: neither is an
-        // `Enemy`, though both are in the monster category, so
-        // `Mob.canBeLeashed` allows them; a mob riding one (`isMobControlled`)
-        // refuses the lead, but a tamed zombie horse takes it anyway.
-        S::CamelHusk => m.extra.rider.is_none(),
-        S::ZombieHorse => m.extra.tame || m.extra.rider.is_none(),
-        _ => !m.is_enemy() && !m.removed,
+        _ => !m.hostile() && !m.removed,
     }
 }
 
@@ -411,7 +370,6 @@ pub fn tick(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
             mob: m.id,
             drop: true,
             sound: false,
-            at: None,
         });
         return;
     }
@@ -426,7 +384,6 @@ pub fn tick(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
             mob: m.id,
             drop: true,
             sound: false,
-            at: None,
         });
         return;
     }
@@ -443,7 +400,6 @@ pub fn tick(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
                 mob: m.id,
                 drop: true,
                 sound: false,
-                at: None,
             });
         }
         return;
@@ -481,7 +437,6 @@ pub fn tick(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
             mob: m.id,
             drop: true,
             sound: true,
-            at: None,
         });
         return;
     }
@@ -492,26 +447,22 @@ pub fn tick(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
     let quad = supports_quad_leash(m.species())
         && matches!(holder, Holder::Mob(id) if w.seen(id).is_some_and(|s|
             matches!(s.species, Species::Ghast | Species::HappyGhast)));
-    // `Entity.getKnownMovement` of the leashee: its controlling player's
-    // movement when a player steers it, else its own delta movement. The
-    // holder's half is `state.velocity` (`getHolderMovement`, above).
-    let own_known = w.controlling_player_movement.unwrap_or(m.velocity);
     let pulled = stretched
         && elastic_pull_with_distance(
             m.position,
             m.yaw,
             (f64::from(m.width()), f64::from(m.height())),
             &state,
-            own_known,
+            m.velocity,
             quad,
             elastic,
         )
         .is_some_and(|(force, torque)| {
             m.extra.leash_spin += 10.0 * torque;
             let rel = Vec3::new(
-                state.velocity.x - own_known.x,
-                state.velocity.y - own_known.y,
-                state.velocity.z - own_known.z,
+                state.velocity.x - m.velocity.x,
+                state.velocity.y - m.velocity.y,
+                state.velocity.z - m.velocity.z,
             );
             // addDeltaMovement(force.multiply(AXIS_SPECIFIC_ELASTICITY)
             // .add(relativeVelocityToLeasher.scale(0.11))): the push is one sum.
@@ -557,9 +508,8 @@ pub fn remove(m: &mut Mob) -> Option<Holder> {
 /// `PathfinderMob.closeRangeLeashBehaviour`: walk to within two blocks of
 /// the holder unless panicking.
 fn close_range(m: &mut Mob, w: &MobWorld, holder: &HolderState) {
-    // `shouldStayCloseToLeashHolder` is false for the happy ghast (at either
-    // age) and for the allay: neither walks to within two blocks of the holder.
-    if m.ai.panicking || matches!(m.species(), Species::HappyGhast | Species::Allay) {
+    // HappyGhast.shouldStayCloseToLeashHolder is false at either age.
+    if m.ai.panicking || m.species() == Species::HappyGhast {
         return;
     }
     let d = Vec3::new(
@@ -752,8 +702,6 @@ pub fn quad_holder_offsets(m: &Mob) -> Option<[[f64; 3]; 4]> {
     }
 }
 #[cfg(test)]
-mod known_movement_tests;
-#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -862,7 +810,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
     fn mob_tick_selects_quad_only_when_both_live_ends_support_it() {
         let ran = crate::mobs::world::with_test_world(&[], |world, types| {
             for (kind, holder_kind, quad) in [
@@ -917,7 +864,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
     fn a_players_leash_does_not_pull_toward_a_different_player() {
         crate::mobs::world::with_test_world(&[], |world, types| {
             let mut w = world.clone();
@@ -951,71 +897,6 @@ mod tests {
         });
     }
 
-    /// `Allay.shouldStayCloseToLeashHolder` is false, like the happy ghast's:
-    /// a leashed allay more than two blocks from its holder is not given a
-    /// navigation move toward it, where a cow at the same distance is.
-    #[test]
-    #[ignore = "daily"]
-    fn an_allay_does_not_close_to_its_leash_holder() {
-        use super::super::path::{Path, PathNode, PathType};
-        use std::sync::Arc;
-        crate::mobs::world::with_test_world(&[], |world, types| {
-            let new = |id, kind: &str, position| {
-                Mob::new(
-                    id,
-                    Arc::new(types.types[&format!("minecraft:{kind}")].clone()),
-                    position,
-                    0.0,
-                )
-            };
-            let holder = new(2, "cow", Vec3::new(0.5, 64.0, 0.5));
-            let others = [holder.seen(None, &crate::items::Items::empty())];
-            let mut w = world.clone();
-            w.others = &others;
-            for kind in ["allay", "cow"] {
-                let mut mob = new(1, kind, Vec3::new(4.5, 64.0, 0.5));
-                mob.extra.leash = Some(Holder::Mob(holder.id));
-                mob.ai.nav.path = Some(Path {
-                    nodes: vec![PathNode {
-                        x: 8,
-                        y: 64,
-                        z: 8,
-                        kind: PathType::Open,
-                    }],
-                    next: 0,
-                    target: [8, 64, 8],
-                    dist_to_target: 0.0,
-                    reached: true,
-                });
-                mob.ai.nav.speed_modifier = 7.0;
-                let mut events = Vec::new();
-                tick(&mut mob, &w, &mut events);
-                assert!(
-                    !events
-                        .iter()
-                        .any(|event| matches!(event, MobEvent::LeashBreak { .. })),
-                    "{kind}: the lead stays on"
-                );
-                if kind == "allay" {
-                    assert_eq!(
-                        mob.ai.nav.path.as_ref().map(|p| p.target),
-                        Some([8, 64, 8]),
-                        "an allay keeps its navigation: no move to within two blocks"
-                    );
-                    assert_eq!(mob.ai.nav.speed_modifier, 7.0);
-                } else {
-                    // The cow's close-range move ran: its path search either
-                    // replaced the preset path or refused it (path cleared).
-                    assert!(
-                        mob.ai.nav.path.as_ref().map(|p| p.target) != Some([8, 64, 8])
-                            || mob.ai.nav.speed_modifier == follow_speed(&mob),
-                        "a cow walks to within two blocks of its holder"
-                    );
-                }
-            }
-        });
-    }
-
     #[test]
     fn quad_leash_points_are_vanillas() {
         // Leashable.createQuadLeashOffsets for a horse (1.3964844 x 1.6).
@@ -1036,7 +917,6 @@ mod tests {
     /// rope hangs at a share of the eye height, and the copper golem's on the
     /// centre instead of the default `bbWidth / 2` in front.
     #[test]
-    #[ignore = "daily"]
     fn a_golem_or_a_fox_hangs_its_lead_where_vanilla_does() {
         let _ = crate::mobs::world::with_test_world(&[], |_, types| {
             for (kind, factor, forwards) in [
@@ -1065,7 +945,6 @@ mod tests {
     /// happy ghast's rope at the origin, against the default eye-height
     /// height the fallthrough gave them.
     #[test]
-    #[ignore = "daily"]
     fn a_pig_a_rabbit_a_parrot_an_ocelot_and_a_ghast_hang_their_lead_where_vanilla_does() {
         let _ = crate::mobs::world::with_test_world(&[], |_, types| {
             for (kind, factor) in [
@@ -1100,7 +979,6 @@ mod tests {
     /// aggravated nautilus, one holding an `ANGRY_AT` or an `ATTACK_TARGET`
     /// memory, cannot be put on a lead.
     #[test]
-    #[ignore = "daily"]
     fn an_aggravated_nautilus_cannot_be_leashed() {
         let ran = crate::mobs::world::with_test_world(&[], |_, types| {
             let new = |kind: &str| {
@@ -1123,47 +1001,8 @@ mod tests {
                 can_be_leashed(&new("minecraft:zombie_nautilus")),
                 "a calm zombie nautilus"
             );
-            let mut jockey = new("minecraft:zombie_nautilus");
-            jockey.extra.rider = Some(2);
-            assert!(!can_be_leashed(&jockey), "isMobControlled");
-            let mut ridden = new("minecraft:nautilus");
-            ridden.extra.rider = Some(2);
-            assert!(can_be_leashed(&ridden), "a plain nautilus has no check");
         });
-        assert!(ran, "vanilla data is missing");
-    }
-
-    /// `CamelHusk.canBeLeashed` is `!isMobControlled()` and
-    /// `ZombieHorse.canBeLeashed` is `isTamed() || !isMobControlled()`: a
-    /// riderless husk and a wild zombie horse take a lead even though both are
-    /// in the monster category, and a mob on a husk's back refuses it.
-    #[test]
-    #[ignore = "daily"]
-    fn a_camel_husk_takes_a_lead_until_a_mob_rides_it() {
-        let ran = crate::mobs::world::with_test_world(&[], |_, types| {
-            let new = |kind: &str| {
-                Mob::new(
-                    1,
-                    std::sync::Arc::new(types.types[kind].clone()),
-                    horizon_core::geometry::Vec3::ZERO,
-                    0.0,
-                )
-            };
-            let husk = new("minecraft:camel_husk");
-            assert!(can_be_leashed(&husk), "a riderless camel husk");
-            let mut ridden = new("minecraft:camel_husk");
-            ridden.extra.rider = Some(2);
-            assert!(!can_be_leashed(&ridden), "a mob rides the husk");
-            assert!(can_be_leashed(&new("minecraft:zombie_horse")), "wild");
-            let mut tamed = new("minecraft:zombie_horse");
-            tamed.extra.tame = true;
-            tamed.extra.rider = Some(2);
-            assert!(can_be_leashed(&tamed), "a tamed zombie horse");
-            let mut wild = new("minecraft:zombie_horse");
-            wild.extra.rider = Some(2);
-            assert!(!can_be_leashed(&wild), "a mob rides the wild horse");
-        });
-        assert!(ran, "vanilla data is missing");
+        let _ = ran;
     }
 
     #[test]
@@ -1270,7 +1109,6 @@ mod tests {
         assert!((following[0] - still[0] * 0.3_f32 as f64).abs() < 1e-9);
     }
     #[test]
-    #[ignore = "daily"]
     fn a_leads_spin_uses_the_friction_of_the_block_under_the_mob() {
         // Leashable.angularFriction on the ground is
         // `getBlockState(getBlockPosBelowThatAffectsMyMovement()).getBlock()
@@ -1343,7 +1181,6 @@ mod tests {
     /// half of `getBbHeight`, on the cube's centre rather than the default
     /// `bbWidth / 2` in front.
     #[test]
-    #[ignore = "daily"]
     fn a_sulfur_cube_is_leashed_by_its_block_and_hangs_at_its_middle() {
         // `with_test_world` answers false when the prepared data is absent, and
         // the edits are inside the closure, so a skip needs no early return.

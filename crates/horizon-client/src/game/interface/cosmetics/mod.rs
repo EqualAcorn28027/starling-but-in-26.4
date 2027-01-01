@@ -33,6 +33,8 @@ pub(super) struct Cosmetics {
     local: bool,
     /// Emotes: those the wheel offers and the one playing (`cosmetics/emotes.rs`).
     emotes: emotes::Emotes,
+    /// The emote wheel (`cosmetics/emote_wheel.rs`).
+    wheel: emote_wheel::Wheel,
 }
 
 /// The emote the player plays, told to the service: the last wish sent (`Some(None)`: stopped),
@@ -427,20 +429,13 @@ fn service<R>(f: impl FnOnce(&mut Seat) -> R) -> R {
 struct Hooks;
 static HOOKS: Hooks = Hooks;
 
-static MAPPINGS: &horizon_hooks::actions::Mappings = &[
-    // The emote wheel (docs/cosmetics.md), on a key vanilla leaves free.
-    ("key.emote", "key.keyboard.b", "multiplayer"),
-];
-
-/// Registers the cosmetics' settings lines, key mappings, and while they are [`enabled`] their hooks and their
-/// rows on the Extras page. The lines and mappings always: a game without cosmetics keeps the Wardrobe's and emoteKey.
+/// Registers the cosmetics' settings lines, and while they are [`enabled`] their hooks and their
+/// rows on the Extras page. The lines always: a game without cosmetics keeps the Wardrobe's.
 pub(super) fn register() -> Result<(), horizon_hooks::TooLate> {
     horizon_hooks::settings::register(&settings::STORE)?;
-    horizon_hooks::actions::register(MAPPINGS)?;
     if enabled() {
         horizon_hooks::register(&HOOKS)?;
         horizon_hooks::pages::register(&settings::SECTION)?;
-        horizon_hooks::screens::register(&emote_wheel::WHEEL)?;
     }
     Ok(())
 }
@@ -539,7 +534,7 @@ impl Seat {
                 Err(_) => o.retry = backoff(o.retry),
             }
         }
-        // One sign-in at a time: Mojang keeps one joined challenge per account.
+        // One sign-in at a time: Mojang keeps one joined server id per account.
         let due = !o.known && o.retry.is_none_or(|(at, _)| Instant::now() >= at);
         if due && o.asking.is_none() && self.mine.sending.is_none() && self.listed.sending.is_none()
         {

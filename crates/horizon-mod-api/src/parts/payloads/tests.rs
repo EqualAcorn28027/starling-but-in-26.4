@@ -18,7 +18,7 @@ impl IPayloadHandler for Handler {
         &self,
         _: PayloadBytes,
         _: &mut dyn IPayloadContext,
-    ) -> Result<(), crate::PayloadHandleError> {
+    ) -> Result<(), mod_api::PayloadHandleError> {
         Ok(())
     }
 }

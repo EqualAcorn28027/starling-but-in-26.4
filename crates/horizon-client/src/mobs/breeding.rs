@@ -1,5 +1,6 @@
 //! Shared breeding inheritance and parent-stream reward decisions.
 use super::{Mob, MobWorld, Species};
+use horizon_core::random::RandomSource;
 
 pub fn draws_parent_variant(species: Species) -> bool {
     matches!(
@@ -27,7 +28,11 @@ pub(super) fn voice_and_experience(
     // finalizeSpawnChildFromBreeding draws XP. Collar mixing uses level RNG.
     // A baby-spawn listener defers both voice and XP until approval.
     let wolf_voice = if m.species() == Species::Wolf && !world.asks_baby_spawn {
-        super::finalize::random_sound_variant(Species::Wolf, &mut m.random)
+        let voices = super::finalize::sound_variants(Species::Wolf);
+        m.random
+            .next_int_bound(voices.len() as i32)
+            .ok()
+            .map(|i| i as u8)
     } else {
         None
     };

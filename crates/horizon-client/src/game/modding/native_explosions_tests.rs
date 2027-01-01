@@ -1,7 +1,7 @@
 //! `LevelRef::explode`'s contract through both mod targets: a native call of the handle method
 //! and a wasm guest's call through the generated forwarder, each on a fresh game, on the stack
-//! a wasm guest runs on. The source and interactions are arismoko/horizon#3929's; the damage type, the
-//! calculator, the effects and the unbounded radius arismoko/horizon#4009's.
+//! a wasm guest runs on. The source and interactions are #3929's; the damage type, the
+//! calculator, the effects and the unbounded radius #4009's.
 #![cfg(test)]
 use crate::game::Game;
 use crate::game::native_entity_refs::tests::{bind_local_player, run_on_guest_stack, with_game};
@@ -107,7 +107,7 @@ fn wasm_explode(game: &mut Game<'_>, level: mod_api::LevelRef, blast: Blast, exp
         })
         .collect::<String>();
     let id = horizon_mod_wasm::fixture::import_id("BackendMut", "level_explode").unwrap();
-    let bytes = wat::parse_str(horizon_mod_wasm::fixture::by_name(&format!(
+    let bytes = wat::parse_str(format!(
         r#"(module
           (@custom "dylink.0" "\01\04\00\00\00\00")
           (import "env" "memory" (memory 1))
@@ -127,7 +127,7 @@ fn wasm_explode(game: &mut Game<'_>, level: mod_api::LevelRef, blast: Blast, exp
         reply = escape(reply.bytes()),
         input_len = input.bytes().len(),
         reply_at = (16384u64 << 32) | reply.bytes().len() as u64,
-    ), &[("BackendMut", "level_explode")]))
+    ))
     .unwrap();
     let module = horizon_mod_wasm::fixture::module(&bytes).unwrap();
     let mut context = Writer::new();

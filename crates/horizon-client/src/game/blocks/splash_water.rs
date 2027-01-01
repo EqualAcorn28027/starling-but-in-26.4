@@ -100,11 +100,6 @@ impl Game<'_> {
         }
         let candle =
             !fire && self.with_level(|b, level, ticks| b.extinguish_candle(level, ticks, at));
-        // `AbstractCandleBlock.extinguish`: the wick smoke (drawn here, on
-        // the client's own turn, as the candle click path draws it).
-        if candle && self.lan_acting.is_none() {
-            self.candle_smoke(pos, state);
-        }
         if !fire
             && !candle
             && let Some(mut lit) = self.lit_campfire(state, &name)
@@ -283,7 +278,7 @@ mod tests {
     /// `AbstractThrownPotion.douseFire` -> `CampfireBlock.douse(entity, ...)`:
     /// the campfire's block change is sourced from the potion's owner.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn a_doused_campfire_posts_block_change_from_the_potion_owner() {
         let mut resources = None;
         let mut game = server_game(&mut resources);
@@ -324,39 +319,5 @@ mod tests {
                 e.borrow()
             );
         });
-    }
-
-    /// `AbstractThrownPotion.douseFire` on a lit candle:
-    /// `AbstractCandleBlock.extinguish` puts it out with its wick smoke.
-    #[test]
-    #[ignore = "daily"]
-    fn a_doused_candle_goes_out_with_its_wick_smoke() {
-        let mut resources = None;
-        let mut game = server_game(&mut resources);
-        let pos = [2, 4, 3];
-        let registry = game.pack.assets.registry;
-        let mut candle = registry
-            .state(registry.default_state("minecraft:candle").unwrap())
-            .unwrap()
-            .clone();
-        candle.properties.insert("lit".into(), "true".into());
-        let lit = registry.id(&candle).unwrap();
-        game.world.set(pos[0], pos[1], pos[2], lit).unwrap();
-        game.particles.requested = Some(Vec::new());
-
-        game.douse_fire(pos, None);
-
-        let after = game.world.block(pos[0], pos[1], pos[2]);
-        let registry = game.pack.assets.registry;
-        assert!(
-            !registry
-                .state(after)
-                .is_some_and(|s| s.properties.get("lit").map(String::as_str) == Some("true")),
-            "the candle is out"
-        );
-        let requested = game.particles.requested.as_ref().unwrap();
-        assert_eq!(requested.len(), 1, "one wick smoke puff for one candle");
-        assert_eq!(requested[0].1, [2.5, 4.5, 3.5]);
-        assert_eq!(requested[0].2, [0.0, f64::from(0.1_f32), 0.0]);
     }
 }

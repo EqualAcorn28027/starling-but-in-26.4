@@ -16,6 +16,7 @@ enum Family {
     Shield,
     Totem,
     Movement,
+    Breathing,
     Goal,
     MountedGoal,
     Knockback,
@@ -224,6 +225,13 @@ impl mod_api::Hooks for Hooks {
     ) {
         self.0.hear(Family::Movement, event.entity == 72);
     }
+    fn living_breathe(
+        &self,
+        _: &dyn mod_api::LoopContext,
+        event: &mut mod_api::LivingBreatheEvent<'_>,
+    ) {
+        self.0.hear(Family::Breathing, event.entity == 72);
+    }
     fn living_use_totem(
         &self,
         host: &mut dyn mod_api::LevelRandomHost,
@@ -279,8 +287,7 @@ fn run_output(family: Family, output: Output) {
         horizon_client::block_contact::HOOKS.set(crate::game::native_hooks::BLOCK_CONTACT_HOOKS);
     static EFFECT: std::sync::Once = std::sync::Once::new();
     EFFECT.call_once(|| {
-        horizon_client::brewing::register_mod_effects_owned([(
-            "borrowed-panic".into(),
+        horizon_client::brewing::register_mod_effects([(
             "borrowed-panic:hit".into(),
             0,
             horizon_client::brewing::Category::Neutral,
@@ -332,7 +339,7 @@ fn run_output(family: Family, output: Output) {
                         let host = game.lan.as_mut().unwrap();
                         for i in 0..host.hub.guests.len() {
                             host.hub.guests.update(i, |g| {
-                                g.dimension = dim.id().into();
+                                g.dimension = dim.id().to_owned();
                                 g.position = if g.conn == 12 {
                                     [1.5, 80.0, 0.5]
                                 } else {
@@ -740,15 +747,15 @@ macro_rules! cases {
         fn $name() { run(Family::$family); }
     )*};
 }
-cases!(damage => Damage, shield => Shield, totem => Totem, movement => Movement, goal => Goal, mounted_goal => MountedGoal, knockback => Knockback, landing => Landing);
+cases!(damage => Damage, shield => Shield, totem => Totem, movement => Movement, breathing => Breathing, goal => Goal, mounted_goal => MountedGoal, knockback => Knockback, landing => Landing);
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn retained_egg() {
     run_output(Family::Damage, Output::Egg);
 }
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn retained_guest() {
     run_output(Family::Damage, Output::Guest);
 }
@@ -765,7 +772,7 @@ impl mod_api::Hooks for ConsumerPanic {
     }
 }
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn retained_consumer_tail() {
     crate::entry::install_client_hooks();
     for dim in [Dim::Overworld, Dim::Nether] {
@@ -832,19 +839,19 @@ fn retained_consumer_tail() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn retained_push() {
     run_output(Family::Damage, Output::Push);
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn retained_conditional_context() {
     run_conditional(false);
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn retained_nested_tail() {
     run_conditional(true);
 }
@@ -964,7 +971,7 @@ fn run_conditional(nested: bool) {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn retained_stale_push_target() {
     let scratch =
         Scratch(std::env::temp_dir().join(format!("horizon-stale-push-{}", std::process::id())));
@@ -994,12 +1001,12 @@ fn retained_stale_push_target() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn retained_mixed_order() {
     run_output(Family::Damage, Output::Mixed);
 }
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn retained_reset() {
     run_output(Family::Damage, Output::Reset);
 }

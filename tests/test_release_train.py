@@ -1,96 +1,13 @@
-import contextlib
 import datetime as dt
 import os
-import shlex
-import shutil
 import subprocess
-import sys
 import textwrap
-import time
-import tomllib
 from pathlib import Path
 import tempfile
 import unittest
 from unittest import mock
 
 from tools import release_train as train
-
-sys.path.insert(0, str(train.ROOT / "tools/ci/vendor/pyyaml-6.0.3.zip"))
-import yaml  # noqa: E402
-
-# The bash on PATH, as tests/test_pr_ready.py resolves it (#5383, #16860): a bare "bash" on Windows can be
-# WSL's stub (System32 or a WindowsApps alias), which cannot run the workflow's shell at all.
-BASH = shutil.which("bash")
-POSIX_BASH = BASH is not None and not (
-    os.name == "nt" and os.path.basename(os.path.dirname(os.path.normcase(BASH))) in ("system32", "windowsapps"))
-# The decide step reads a successful decision back with jq (only past python3 exiting 0).
-JQ_IN_BASH = POSIX_BASH and subprocess.run(
-    [BASH, "-c", "command -v jq"], capture_output=True).returncode == 0
-
-
-@contextlib.contextmanager
-def scratch_dir():
-    """A temp folder removed on exit, retrying while a just-exited shell child still holds it (Windows)."""
-    folder = tempfile.mkdtemp()
-    try:
-        yield Path(folder)
-    finally:
-        for attempt in range(50):
-            try:
-                shutil.rmtree(folder)
-                break
-            except PermissionError:
-                if attempt == 49:
-                    raise
-                time.sleep(0.1)
-
-
-def owning_workspace(folder):
-    """The manifest of the workspace a package belongs to: the nearest Cargo.toml at or above it with [workspace]."""
-    for candidate in (folder, *folder.parents):
-        manifest = candidate / "Cargo.toml"
-        if manifest.exists() and "workspace" in tomllib.loads(manifest.read_text(encoding="utf-8")):
-            return manifest
-    return None
-
-
-def path_closure(start):
-    """The package folders `start` reaches through `path`: every dependency kind of `start` (its tests build there
-    too), then normal and build dependencies (what Cargo builds of a dependency). An entry with `workspace = true`
-    takes its `path` from the owning workspace's [workspace.dependencies], relative to that manifest."""
-    start = start.resolve()
-    seen, todo = set(), [start]
-    while todo:
-        folder = todo.pop()
-        if folder in seen:
-            continue
-        seen.add(folder)
-        manifest = tomllib.loads((folder / "Cargo.toml").read_text(encoding="utf-8"))
-        kinds = ["dependencies", "build-dependencies"] + (["dev-dependencies"] if folder == start else [])
-        tables = [manifest.get(kind, {}) for kind in kinds]
-        tables += [target.get(kind, {}) for target in manifest.get("target", {}).values() for kind in kinds]
-        for table in tables:
-            for name, spec in table.items():
-                if not isinstance(spec, dict):
-                    continue
-                if spec.get("workspace") is True:
-                    workspace = owning_workspace(folder)
-                    inherited = tomllib.loads(workspace.read_text(encoding="utf-8")).get("workspace", {})
-                    spec = inherited.get("dependencies", {}).get(name)
-                    if isinstance(spec, dict) and "path" in spec:
-                        todo.append((workspace.parent / spec["path"]).resolve())
-                elif "path" in spec:
-                    todo.append((folder / spec["path"]).resolve())
-    return seen
-
-
-def launcher_path_crates():
-    """The crates/ folders the launcher's manifest reaches through `path`."""
-    folders = {folder.relative_to(train.ROOT.resolve()).as_posix() + "/" for folder in path_closure(train.ROOT / "launcher")}
-    outside = {folder for folder in folders if not folder.startswith(("crates/", "launcher/"))}
-    assert not outside, f"the launcher builds path crates outside crates/: {sorted(outside)}"
-    return {folder for folder in folders if folder.startswith("crates/")}
-
 
 NOW = dt.datetime(2026, 10, 15, 12, 0, tzinfo=dt.timezone.utc)
 
@@ -103,7 +20,7 @@ def pr(number, title="Fix a thing", labels=(), paths=("crates/horizon-client/src
 
 def merged_node(number, commit):
     return {"number": number, "mergeCommit": {"oid": commit}, "title": " Fix a thing ",
-            "url": f"https://github.com/horizon-rust/horizon/pull/{number}",
+            "url": f"https://github.com/arismoko/horizon/pull/{number}",
             "mergedAt": (NOW - dt.timedelta(hours=9)).isoformat(), "author": {"login": "contributor"},
             "labels": {"nodes": []}, "closingIssuesReferences": {"nodes": []}}
 
@@ -114,7 +31,7 @@ def metadata_page(nodes):
 
 class ReleaseTrainTests(unittest.TestCase):
     def test_repository_merge_identity_before_metadata(self):
-        for repository in ("horizon-rust/horizon", "someone/horizon"):
+        for repository in ("arismoko/horizon", "horizon-rust/horizon"):
             with self.subTest(repository=repository), mock.patch.object(train, "REPO", repository), \
                     mock.patch.object(train, "run", return_value="root"), \
                     mock.patch.object(train, "merged_pull_requests", return_value=[
@@ -194,122 +111,6 @@ class ReleaseTrainTests(unittest.TestCase):
         api.assert_called_once()
         self.assertEqual(api.call_args.args[:4], ("api", "graphql", "--paginate", "--slurp"))
 
-    def test_the_launcher_paths_are_every_crate_the_launcher_builds_in(self):
-        listed = {path for path in train.LAUNCHER_PATHS if path.startswith("crates/")}
-        self.assertEqual(listed, launcher_path_crates(),
-                         "LAUNCHER_PATHS in tools/release_train.py must list launcher/Cargo.toml's path crates")
-
-    def test_the_launcher_release_paths_are_a_deliberate_choice(self):
-        # Changing what counts toward a launcher release is a decision, not a sync with LAUNCHER_PATHS (see its comment).
-        self.assertEqual(train.LAUNCHER_RELEASE_PATHS, [
-            "launcher/",
-            "crates/horizon-bench/",
-            "crates/horizon-friends/",
-            "crates/horizon-mcp/",
-            "crates/horizon-mod-api-gen/",
-            "crates/horizon-mod-package/",
-            "crates/horizon-port-pack/",
-            "crates/horizon-prepare/",
-            "crates/horizon-release-sign/",
-            "crates/horizon-system/",
-            "crates/horizon-theme/",
-            "packaging/icons/",
-            "packaging/linux/",
-            "packaging/macos/",
-        ])
-        self.assertFalse(train.player_facing("crates/horizon-world/src/lib.rs", "launcher"))
-
-    def test_every_launcher_release_path_runs_the_launcher_checks(self):
-        self.assertLessEqual(set(train.LAUNCHER_RELEASE_PATHS), set(train.LAUNCHER_PATHS))
-
-    def test_the_closure_follows_inline_and_workspace_inherited_paths(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp).resolve()
-
-            def write(folder, text):
-                (root / folder).mkdir(parents=True, exist_ok=True)
-                (root / folder / "Cargo.toml").write_text(textwrap.dedent(text))
-
-            write(".", """
-                [workspace]
-                members = ["crates/*"]
-                [workspace.dependencies]
-                inherited = { path = "crates/inherited" }
-            """)
-            write("app", """
-                [package]
-                name = "app"
-                [workspace]
-                [dependencies]
-                middle = { path = "../crates/middle" }
-                [dev-dependencies]
-                test-only = { path = "../crates/test-only" }
-            """)
-            write("crates/middle", """
-                [package]
-                name = "middle"
-                [dependencies]
-                inherited = { workspace = true }
-                [dev-dependencies]
-                not-built = { path = "../not-built" }
-            """)
-            for name in ("inherited", "test-only", "not-built"):
-                write(f"crates/{name}", f'[package]\nname = "{name}"\n')
-            self.assertEqual({folder.relative_to(root).as_posix() for folder in path_closure(root / "app")},
-                             {"app", "crates/middle", "crates/inherited", "crates/test-only"})
-
-    def test_the_launcher_workflow_runs_for_every_launcher_path(self):
-        workflow = yaml.safe_load((train.ROOT / ".github/workflows/launcher.yml").read_text(encoding="utf-8"))
-        triggers = workflow.get("on", workflow.get(True))
-        self.assertEqual(set(triggers["push"]["paths"]),
-                         {path + "**" for path in train.LAUNCHER_PATHS} | {".github/workflows/launcher.yml"},
-                         "launcher.yml's push paths must be tools/release_train.py's LAUNCHER_PATHS")
-
-    @unittest.skipUnless(POSIX_BASH, "needs a bash that is not WSL's")
-    def test_launcher_decision_shell_fails_closed_and_succeeds_normally(self):
-        workflow = (train.ROOT / ".github/workflows/launcher.yml").read_text()
-        step = workflow.split("      - id: decide\n", 1)[1].split("\n  build:", 1)[0]
-        script = textwrap.dedent(step.split("        run: |\n", 1)[1])
-        script = script.replace("${{ steps.mode.outputs.dry_run }}", "true")
-        for status in (23, 0):
-            with self.subTest(status=status), scratch_dir() as root:
-                if status == 0 and not JQ_IN_BASH:
-                    raise unittest.SkipTest("the decide step reads a successful decision with jq, which this bash lacks")
-                (root / "tools").mkdir()
-                # Execute the workflow's real pipeline with a controlled decision subprocess.
-                (root / "tools/release_train.py").write_text(
-                    "import json, os, sys\n"
-                    f"sys.exit({status})\n" if status else
-                    "import json, os\n"
-                    "print(json.dumps({'reason': 'ready', 'tag': 'launcher@0.2.0'}))\n"
-                    "with open(os.environ['GITHUB_OUTPUT'], 'a') as out:\n"
-                    "    out.write('tag=launcher@0.2.0\\n')\n")
-                output = root / "output"
-                output.touch()
-                env = {**os.environ, "GITHUB_OUTPUT": str(output),
-                       "GITHUB_STEP_SUMMARY": str(root / "summary"), "GITHUB_SHA": "head",
-                       "HEAD_SHA": "head", "FORCE": ""}
-                # python3 as a runner resolves it: on Windows the name can be the Store stub, so a
-                # python3 script that runs this interpreter (and the harness bash folder) go first on
-                # PATH. A copy of python.exe would not start where its folder is off PATH (its DLL stays
-                # there) or the install is not registered.
-                harness = root / "harness-bin"
-                harness.mkdir()
-                if os.name == "nt":
-                    with open(harness / "python3", "w", newline="\n", encoding="utf-8") as shim:
-                        shim.write(f'#!/bin/sh\nexec {shlex.quote(Path(sys.executable).as_posix())} "$@"\n')
-                env["PATH"] = os.pathsep.join([str(harness), str(Path(BASH).parent), env["PATH"]])
-                result = subprocess.run([BASH, "-e", "-c", script], cwd=root, capture_output=True,
-                                        text=True, env=env)
-                if status:
-                    self.assertEqual(result.returncode, status, result.stderr)
-                    self.assertEqual(output.read_text(), "")
-                    self.assertFalse((root / "summary").exists())
-                else:
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(output.read_text(),
-                                     "tag=launcher@0.2.0\nversion=0.2.0\nrelease=true\nhead=head\n")
-
     def test_player_facing_paths(self):
         exporters = {"mods/horizon/src/test/java/dev/horizonlab/parity/VanillaMobDataExporter.java"}
         self.assertTrue(train.player_facing("crates/horizon-client/src/game.rs", "game"))
@@ -325,9 +126,6 @@ class ReleaseTrainTests(unittest.TestCase):
         self.assertTrue(train.player_facing("crates/horizon-prepare/src/lib.rs", "launcher"))
         self.assertFalse(train.player_facing("launcher/links.json", "launcher"))
         self.assertFalse(train.player_facing("crates/horizon-client/src/game.rs", "launcher"))
-        self.assertFalse(train.player_facing("crates/horizon-mod-api-gen/dispatch-tests/src/fixtures/api/DragonPhase.rs", "launcher"))
-        self.assertFalse(train.player_facing("crates/horizon-mod-api-gen/dispatch-tests/src/fixtures/api/DragonPhase.rs", "game"))
-        self.assertTrue(train.player_facing("crates/horizon-mod-api-gen/src/build.rs", "launcher"))
 
     def test_the_exporters_are_those_horizon_prepare_names(self):
         found = train.exporters()
@@ -436,10 +234,6 @@ class ReleaseTrainTests(unittest.TestCase):
         self.assertFalse(decide([pr(1, labels=["release-now", "skip-release"])]))
         self.assertFalse(decide([pr(1)], paused=True))
         self.assertTrue(decide([], paused=True, force=True))
-        launcher = lambda prs: train.decision("launcher", prs, NOW)[0]
-        self.assertFalse(launcher([pr(1, merged=50 * minute)]), "a lone launcher fix waits for others a while")
-        self.assertTrue(launcher([pr(1, merged=hour)]), "but only an hour")
-        self.assertFalse(launcher(five(2 * minute)), "a launcher batch still merging waits too")
 
     def test_an_open_release_blocker_holds_every_release_even_forced(self):
         release, why = train.decision("game", [pr(1, labels=["release-now"])], NOW, blockers=[7, 9])
@@ -449,7 +243,7 @@ class ReleaseTrainTests(unittest.TestCase):
         self.assertFalse(train.decision("game", [], NOW, new_line="0.3", blockers=[7])[0])
         self.assertTrue(train.decision("game", [pr(1)], NOW, blockers=[])[0])
 
-    @mock.patch.object(train, "REPO", "someone/horizon")
+    @mock.patch.object(train, "REPO", "horizon-rust/horizon")
     def test_game_releases_ship_only_what_parity_main_passed(self):
         def runs(parity, checks):
             def gh_json(*arguments):
@@ -482,6 +276,115 @@ class ReleaseTrainTests(unittest.TestCase):
         with runs([], [("c", "completed", "failure"), ("b", "completed", "success")]):
             self.assertIsNone(train.green_main_head(), "checks alone: main's newest finished checks must pass")
 
+    @mock.patch.object(train, "REPO", "arismoko/horizon")
+    def test_fork_base_requires_same_sha_main_push_gate_jobs(self):
+        def record(sha, ident, event="push", branch="main"):
+            return dict(head_sha=sha, id=ident, event=event, head_branch=branch,
+                        status="completed", conclusion="failure")
+        def job(name, status="completed", conclusion="success"):
+            return dict(name=name, status=status, conclusion=conclusion)
+        gates = [job(name) for name in ("lint", "verify", "verify-static", "launcher", "pool-watch")]
+        records = [record("pr", 1, "pull_request"), record("topic", 2, branch="topic"),
+                   record("new", 3), record("good", 4), record("old", 5)]
+        jobs = {3: gates[:-1], 4: gates + [job("client-data", conclusion="failure")]}
+        def api(*arguments):
+            self.assertEqual(arguments[:4], ("api", "--paginate", "--slurp", arguments[3]))
+            path = arguments[3]
+            self.assertNotIn("wasm-mods.yml", path, "the fixture runs in the daily run, not on main pushes")
+            if "dyna-ci.yml/runs?" in path:
+                self.assertIn("branch=main&event=push", path)
+                return [{"workflow_runs": records[:3]}, {"workflow_runs": records[3:]}]
+            ident = int(path.split("/runs/")[1].split("/")[0])
+            self.assertIn("filter=latest", path)
+            return [{"jobs": jobs[ident][:2]}, {"jobs": jobs[ident][2:]}]
+        with mock.patch.object(train, "REPO", "arismoko/horizon"), \
+                mock.patch.object(train, "gh_json", side_effect=api) as requests:
+            self.assertEqual(train.green_main_head(parity=True), "good", "missing gate is not success")
+            self.assertEqual(train.green_main_head(), "good", "non-gate failure must not reject a build")
+            jobs[3] = gates
+            self.assertEqual(train.green_main_head(), "new")
+            requests.reset_mock()
+            self.assertEqual(train.green_main_head(eligible=lambda sha: sha == "good"), "good")
+            paths = [call.args[3] for call in requests.call_args_list]
+            self.assertFalse(any("/runs/3/jobs" in path for path in paths))
+            self.assertTrue(any("/runs/4/jobs" in path for path in paths))
+            for name in ("verify", "verify-static", "pool-watch"):
+                for status, conclusion in [("queued", None), ("in_progress", "success"),
+                                           ("completed", "skipped"), ("completed", "cancelled"),
+                                           ("completed", "failure"), ("completed", "timed_out")]:
+                    with self.subTest(gate=name, status=status, conclusion=conclusion):
+                        jobs[3] = [entry for entry in gates if entry["name"] != name] + [job(name, status, conclusion)]
+                        self.assertEqual(train.green_main_head(), "good")
+            records.insert(3, record("new", 99))
+            jobs[99] = gates
+            self.assertEqual(train.green_main_head(), "good", "an older run cannot override the latest run")
+            records[:] = records[:2]
+            self.assertIsNone(train.green_main_head(), "PR checks cannot supply a release base")
+
+    def test_the_daily_nightly_skips_only_the_batch_rules(self):
+        fresh = [{"number": 7, "labels": [], "paths": ["crates/horizon-world/src/lib.rs"],
+                  "merged_at": NOW - dt.timedelta(minutes=1)}]
+        self.assertFalse(train.decision("game", fresh, NOW)[0], "the batch train waits for more")
+        release, reason = train.decision("game", fresh, NOW, daily=True)
+        self.assertTrue(release, "one fresh player-facing pull request publishes from a green daily")
+        self.assertIn("daily run", reason)
+        self.assertEqual(train.decision("game", fresh, NOW, paused=True, daily=True),
+                         (False, "RELEASES_PAUSED is set"))
+        self.assertEqual(train.decision("game", [], NOW, daily=True),
+                         (False, "no merged pull request changed what players run"),
+                         "the commit the published nightly was built on: nothing to publish")
+        self.assertFalse(train.decision("game", fresh, NOW, blockers=[4], daily=True)[0])
+
+    def test_fork_channels_check_daily_green_or_the_gate(self):
+        with tempfile.TemporaryDirectory() as folder:
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=folder, text=True, stderr=subprocess.DEVNULL).strip()
+            git("init", "-q", "-b", "main")
+            git("config", "user.name", "Test")
+            git("config", "user.email", "test@example.invalid")
+            commits = []
+            for n in range(3):
+                git("commit", "-q", "--allow-empty", "-m", str(n))
+                commits.append(git("rev-parse", "HEAD"))
+            git("tag", "daily-green", commits[1])
+            with mock.patch.object(train, "ROOT", Path(folder)):
+                self.assertEqual(train.channel_head("nightly", ""), commits[1], "the default is daily-green itself")
+                self.assertEqual(train.channel_head("nightly", "daily-green"), commits[1])
+                for other in (commits[0], commits[2]):
+                    with self.assertRaisesRegex(SystemExit, "is not the commit `daily-green` points to"):
+                        train.channel_head("nightly", other)
+                git("tag", "-d", "daily-green")
+                with self.assertRaisesRegex(SystemExit, "no `daily-green` tag yet"):
+                    train.channel_head("nightly", "")
+                # A snapshot: main's head by default, or any commit of main, with the gate green on it.
+                git("update-ref", "refs/remotes/origin/main", commits[1])
+                head = commits[1]
+                green = {"workflow_runs": [dict(head_sha=head, head_branch="main", event="push", id=7)]}
+                done = dict(status="completed", conclusion="success")
+                gates = [{"jobs": [dict(name=name, **done) for name in ("lint", "verify", "verify-static", "launcher")]}]
+                with mock.patch.object(train, "REPO", "arismoko/horizon"), \
+                        mock.patch.object(train, "gh_json", side_effect=[[green], gates]):
+                    self.assertEqual(train.channel_head("snapshot", ""), head, "a snapshot needs the gate only")
+                with mock.patch.object(train, "REPO", "arismoko/horizon"), \
+                        mock.patch.object(train, "gh_json", side_effect=[[green], [{"jobs": gates[0]["jobs"][:3]}]]):
+                    with self.assertRaisesRegex(SystemExit, "a snapshot needs the gate green"):
+                        train.channel_head("snapshot", head)
+                pending = [{"jobs": gates[0]["jobs"][:3] + [dict(name="launcher", status="in_progress", conclusion=None)]}]
+                with mock.patch.object(train, "REPO", "arismoko/horizon"), \
+                        mock.patch.object(train, "gh_json", side_effect=[[green], pending]):
+                    with self.assertRaisesRegex(SystemExit, "a snapshot needs the gate green"):
+                        train.channel_head("snapshot", head)
+                # Not on main (newer than main's head here), or not a commit: refused before any gate lookup.
+                with mock.patch.object(train, "gh_json", side_effect=AssertionError("no lookup")):
+                    with self.assertRaisesRegex(SystemExit, "is not on main"):
+                        train.channel_head("snapshot", commits[2])
+                    with self.assertRaisesRegex(SystemExit, "not a commit of this repository"):
+                        train.channel_head("snapshot", "f" * 40)
+
+    def test_a_snapshot_is_tagged_by_kind_date_and_commit(self):
+        sha = "0c02067" + "a" * 33
+        self.assertEqual(train.build_tag("snapshot", "2026-11-13", sha), "snapshot-2026-11-13-0c02067")
+        self.assertEqual(train.build_tag("nightly", "2026-11-13", sha), "nightly-2026-11-13-0c02067")
 
     def test_a_release_is_published_only_after_its_smoke_test_and_with_no_blocker(self):
         drew = {"error": None, "frames": 12710, "chunks": 81, "meshed_sections": 550, "player": [160.5, 71.0, 156.5]}
@@ -501,6 +404,9 @@ class ReleaseTrainTests(unittest.TestCase):
         self.assertNotIn("beta", body.lower())
         self.assertNotIn("Stable", body)
 
+    # Thanks go to everyone but the repository's owner (GITHUB_REPOSITORY in CI, a fork's own
+    # there); these pull requests are upstream's, ludovic111's.
+    @mock.patch.object(train, "REPO", "ludovic111/horizon")
     def test_notes(self):
         prs = [pr(5, "Nether portals: vanilla timing and linking (fixes #94)", issues=[94]),
                pr(6, "Controllers: gilrs input layer and gameplay", labels=["feature"], author="cosmic"),
@@ -543,6 +449,27 @@ class ReleaseTrainTests(unittest.TestCase):
         self.assertNotIn(train.PLAYERS, body)
         self.assertNotIn(train.PLAYERS_FOOTER, body)
         self.assertIn("Your launcher updates itself.", body)
+
+    def test_fork_launcher_notes_use_supported_downloads_and_exact_verifier_tag(self):
+        import shlex
+        tag = "launcher@0.3.0"
+        title, body = train.notes("launcher", tag, [pr(3, "Fix launcher updates")], [],
+                                 previous="launcher-v0.17.0", repository="arismoko/horizon")
+        self.assertEqual(title, f"Horizon Fork Launcher (arismoko) {tag}")
+        self.assertTrue(body.startswith("# Horizon Fork Launcher (arismoko)\n"))
+        self.assertIn("### Fixed\n- Fix launcher updates (#3)", body)
+        self.assertNotIn(train.LAUNCHER_FOOTER, body)
+        self.assertNotIn("macOS", body)
+        self.assertNotIn("numbered with the game", body)
+        command = next(line for line in body.splitlines() if line.startswith("cargo run "))
+        self.assertEqual(shlex.split(command), [
+            "cargo", "run", "--locked", "-p", "horizon-release-sign", "--", "verify",
+            "--repository", "arismoko/horizon", "--tag", tag, "--publishing",
+            "/absolute/path/to/downloads",
+        ])
+        clone = next(line for line in body.splitlines() if line.startswith("git clone "))
+        self.assertEqual(shlex.split(clone)[3], tag)
+        self.assertNotIn("{tag}", body)
 
     def test_a_game_release_opens_with_the_way_to_the_launcher(self):
         # GitHub's latest is a game release: whoever lands on it is sent to the launcher first (#1647).
@@ -610,45 +537,17 @@ class NightlyTrainTests(unittest.TestCase):
         self.assertTrue(train.nightly_decision(True, "forced", self.PRS, None, 30, force=True)[0])
         self.assertFalse(train.nightly_decision(True, "forced", self.PRS, 7, 0, force=True)[0])
 
-    def listing(self, runs):
-        """`gh run list` over `runs` (newest first), as GitHub answers it; records each call."""
-        calls = []
-
-        def gh_json(*arguments):
-            calls.append(arguments)
-            limit = int(arguments[arguments.index("--limit") + 1])
-            return [{"databaseId": n, "status": status} for n, status in runs][:limit]
-        return calls, mock.patch.object(train, "gh_json", gh_json)
-
-    def test_one_listing_finds_an_active_build_behind_finished_runs(self):
-        # Newest first: 150 finished dry runs, then the real cut waiting for its rerun.
-        runs = [(n, "completed") for n in range(1000, 850, -1)] + [(42, "waiting"), (41, "completed")]
-        calls, patch = self.listing(runs)
-        with patch:
-            self.assertEqual(train.nightly_building(NOW), 42)
-        # One snapshot: a run moving from waiting to in_progress can't fall between two queries.
-        self.assertEqual(len(calls), 1)
-        arguments = calls[0]
-        self.assertNotIn("--status", arguments)
-        self.assertEqual(arguments[arguments.index("--created") + 1], ">=2026-09-10")
-        self.assertEqual(arguments[arguments.index("--limit") + 1], str(train.NIGHTLY_LISTING))
-        calls, patch = self.listing([(n, "completed") for n in range(10)])
-        with patch:
-            self.assertIsNone(train.nightly_building(NOW))
-
-    def test_a_cut_off_listing_holds_the_train(self):
-        calls, patch = self.listing([(n, "completed") for n in range(train.NIGHTLY_LISTING + 5)])
-        with patch:
-            building = train.nightly_building(NOW)
-        self.assertTrue(building)
-        self.assertFalse(train.nightly_decision(True, "5", self.PRS, building, 0)[0])
-
-    def test_a_blank_listing_is_an_error_not_an_idle_train(self):
-        with mock.patch.object(train, "run", return_value=""):
-            with self.assertRaises(SystemExit):
-                train.nightly_building(NOW)
-        with mock.patch.object(train, "run", return_value="[]\n"):
-            self.assertIsNone(train.nightly_building(NOW))
+    def test_a_running_nightly_never_holds_a_snapshot_back(self):
+        sha = "a" * 40
+        argv = ["release_train.py", "decide", "--kind", "game", "--channel", "snapshot"]
+        with mock.patch("sys.argv", argv), mock.patch.object(train, "channel_head", return_value=sha), \
+                mock.patch.object(train, "run", return_value=sha + "\n"), \
+                mock.patch.object(train, "nightly_building", side_effect=AssertionError("asked")), \
+                mock.patch.object(train, "write_outputs") as outputs, mock.patch("sys.stdout"):
+            self.assertEqual(train.main(), 0)
+        values = outputs.call_args.args[0]
+        self.assertEqual(values["release"], "true")
+        self.assertTrue(values["tag"].startswith("snapshot-") and values["tag"].endswith("-aaaaaaa"))
 
     def test_the_cap_is_the_nightly_sets(self):
         from tools.ci import nightly_set

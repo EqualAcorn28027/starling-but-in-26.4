@@ -107,7 +107,7 @@ fn step(game: &mut Game<'_>, ticks: u32) {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_hoglin_keeps_attacking_its_attacker_beside_another_hit_hoglin() {
     let mut resources = None;
     let mut game = game(&mut resources);
@@ -152,7 +152,7 @@ fn hurt_time(game: &mut Game<'_>, uuid: &str) -> i32 {
 /// in the next one, and again 41 ticks later. The pig ticks after the hoglin,
 /// so it reads `HurtTime` 9 on the tick of each hit.
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_hoglin_hits_from_its_second_fighting_tick_every_41_ticks() {
     let mut resources = None;
     let mut game = game(&mut resources);
@@ -169,7 +169,7 @@ fn a_hoglin_hits_from_its_second_fighting_tick_every_41_ticks() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn deferred_stronger_hits_do_not_count_hurt_timers_down_twice() {
     use horizon_client::mobs::Damage;
     let mut resources = None;
@@ -208,7 +208,7 @@ fn mob_id(game: &mut Game<'_>, uuid: &str) -> u32 {
 /// the broadcast; a nearer current target stays; a nearer (or equally near)
 /// incoming one replaces a farther one; none current takes the new one.
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_broadcast_target_replaces_only_a_farther_one() {
     use horizon_client::mobs::{Who, piglin::receive_attack_target};
     use horizon_core::geometry::Vec3;
@@ -241,12 +241,11 @@ fn a_broadcast_target_replaces_only_a_farther_one() {
         "pacified"
     );
     m.extra.ints[0] = 0;
-    // A nearer current target stays: the selection is the current target
-    // itself (`setAttackTarget` on it still erases `BREED_TARGET`).
+    // A nearer current target stays.
     m.ai.target = Some(Who::Mob(near));
     assert_eq!(
         receive_attack_target(m, Who::Mob(far), position),
-        Some(Who::Mob(near)),
+        None,
         "nearer current"
     );
     // A nearer incoming target replaces a farther current one.
@@ -268,7 +267,7 @@ fn a_broadcast_target_replaces_only_a_farther_one() {
 /// The broadcast's receivers are the sensed visible adult hoglins
 /// (`NEAREST_VISIBLE_ADULT_HOGLINS`): not a baby, not one behind stone.
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn the_sensed_receivers_are_visible_adult_hoglins() {
     let mut resources = None;
     let mut game = game(&mut resources);
@@ -339,7 +338,7 @@ impl mod_api::Hooks for BroadcastTargetListener {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn hoglin_broadcast_obeys_target_cancellation_and_redirection() {
     use crate::game::native_entity_refs::tests::with_game;
     use horizon_client::mobs::{Mob, MobEvent, Who};
@@ -373,17 +372,11 @@ fn hoglin_broadcast_obeys_target_cancellation_and_redirection() {
                     player: None,
                 }]
             };
-            game.mobs[0].extra.piglin.breed_target = Some(9002);
             game.handle_mob_events(broadcast()).unwrap();
             assert_eq!(state.lock().unwrap().0, 1);
             assert_eq!(
                 game.mobs[0].ai.target, None,
                 "cancellation preserves target"
-            );
-            assert_eq!(
-                game.mobs[0].extra.piglin.breed_target,
-                Some(9002),
-                "cancellation preserves the breed walk"
             );
 
             let epoch = game.native_lifecycle.epoch().unwrap();
@@ -400,15 +393,8 @@ fn hoglin_broadcast_obeys_target_cancellation_and_redirection() {
 
             // A nearer current target and a pacified receiver reject the proposal
             // before listener dispatch, preserving vanilla's broadcast selection.
-            // The nearer current still runs `setAttackTarget` on itself in
-            // vanilla, which erases `BREED_TARGET` though the target stays.
-            game.mobs[0].extra.piglin.breed_target = Some(9002);
             game.handle_mob_events(broadcast()).unwrap();
             assert_eq!(state.lock().unwrap().0, 2);
-            assert_eq!(
-                game.mobs[0].extra.piglin.breed_target, None,
-                "a farther broadcast still erases the breed target"
-            );
             game.mobs[0].ai.target = None;
             game.mobs[0].extra.ints[0] = 200;
             game.handle_mob_events(broadcast()).unwrap();
@@ -481,104 +467,6 @@ fn hoglin_broadcast_obeys_target_cancellation_and_redirection() {
             game.handle_mob_events(broadcast_nearer_player()).unwrap();
             assert_eq!(state.lock().unwrap().0, before + 3);
             assert_eq!(game.lan.as_ref().unwrap().mob_players[&9001], 13);
-            // A farther broadcast from a different player loses to the
-            // nearer current player (guest 13 at two blocks, guest 12 at
-            // four): no target event fires, the binding stays, and only
-            // `BREED_TARGET` is erased. The shared `Who::Player` tag of
-            // the returned current target must not be read as the loser.
-            game.mobs[0].extra.piglin.breed_target = Some(9002);
-            let before_losing = state.lock().unwrap().0;
-            game.handle_mob_events(broadcast_player()).unwrap();
-            assert_eq!(state.lock().unwrap().0, before_losing);
-            assert_eq!(game.mobs[0].ai.target, Some(Who::Player));
-            assert_eq!(game.lan.as_ref().unwrap().mob_players[&9001], 13);
-            assert_eq!(game.mobs[0].extra.piglin.breed_target, None);
-            // Same for a farther mob broadcast against the current player:
-            // the guest binding is not cleared by the losing proposal.
-            game.mobs[0].extra.piglin.breed_target = Some(9002);
-            game.handle_mob_events(broadcast()).unwrap();
-            assert_eq!(state.lock().unwrap().0, before_losing);
-            assert_eq!(game.mobs[0].ai.target, Some(Who::Player));
-            assert_eq!(game.lan.as_ref().unwrap().mob_players[&9001], 13);
-            assert_eq!(game.mobs[0].extra.piglin.breed_target, None);
-        });
-    });
-}
-
-/// `StartHuntingHoglin`'s `broadcastAngerTarget`: the joined piglin's anger
-/// follows the target the hunt event accepted. A listener that redirects
-/// the hunted hoglin to another mob makes the piglin angry at that mob, and
-/// one that cancels leaves it with no target and no anger.
-#[test]
-#[ignore = "daily"]
-fn hunt_hoglin_anger_follows_the_accepted_target() {
-    use crate::game::native_entity_refs::tests::with_game;
-    use horizon_client::mobs::{Mob, MobEvent, Who};
-    use horizon_core::geometry::Vec3;
-
-    let state = Arc::new(std::sync::Mutex::new((0, None, None)));
-    let mods = vec![mod_api::ModEntry::new(
-        "hoglin_target_listener",
-        Box::new(BroadcastTargetListener {
-            state: state.clone(),
-        }),
-    )]
-    .into();
-    mod_platform::testing::with_mods(mods, || {
-        with_game(|game| {
-            game.options.dedicated = Some(Vec::new());
-            let piglin = game
-                .res
-                .mob_types()
-                .get("minecraft:piglin")
-                .unwrap()
-                .clone();
-            let hoglin = game
-                .res
-                .mob_types()
-                .get("minecraft:hoglin")
-                .unwrap()
-                .clone();
-            game.mobs
-                .push(Mob::new(9001, piglin, Vec3::new(0.0, 64.0, 0.0), 0.0));
-            for (id, x) in [(9002, 4.0), (9003, 8.0)] {
-                game.mobs
-                    .push(Mob::new(id, hoglin.clone(), Vec3::new(x, 64.0, 0.0), 0.0));
-            }
-            let hunt = || {
-                vec![
-                    MobEvent::HuntHoglin {
-                        mob: 9001,
-                        target: 9002,
-                    },
-                    MobEvent::PiglinHuntWait { mob: 9001 },
-                ]
-            };
-            use horizon_core::random::RandomSource;
-            let mut control = game.world.random.clone();
-            game.handle_mob_events(hunt()).unwrap();
-            assert_eq!(game.mobs[0].ai.target, None, "cancellation clears");
-            let wait = 600 + control.next_int_bound(1801).unwrap();
-            assert_eq!(game.mobs[0].extra.piglin.hunt_wait, Some(i64::from(wait)));
-            assert_eq!(
-                game.mobs[0].extra.piglin.angry_at, None,
-                "a cancelled hunt leaves no anger"
-            );
-            let epoch = game.native_lifecycle.epoch().unwrap();
-            state.lock().unwrap().1 = Some(mod_api::LivingRef::new(mod_api::EntityRef::new(
-                epoch, 9003,
-            )));
-            game.handle_mob_events(hunt()).unwrap();
-            assert_eq!(game.mobs[0].ai.target, Some(Who::Mob(9003)));
-            assert_eq!(
-                game.mobs[0].extra.piglin.angry_at,
-                Some(Who::Mob(9003)),
-                "the anger follows the accepted target, not the hunted hoglin"
-            );
-            let _ = control.next_int_bound(1801).unwrap(); // anger at the redirected hoglin
-            let wait = 600 + control.next_int_bound(1801).unwrap();
-            assert_eq!(game.mobs[0].extra.piglin.hunt_wait, Some(i64::from(wait)));
-            assert_eq!(game.world.random.next_int(), control.next_int());
         });
     });
 }
@@ -619,7 +507,7 @@ fn place_player(game: &mut Game<'_>, x: f64, z: f64) {
 /// A player on either side is placed and compared like a mob
 /// (`getTargetNearestMe` compares positions, whoever the targets are).
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_broadcast_player_is_compared_by_distance() {
     use horizon_client::mobs::Who;
     let mut resources = None;
@@ -686,7 +574,6 @@ fn host_with_guest(game: &mut Game<'_>, guest_at: [f64; 3]) {
         max_players: 2,
         integrated: false,
         levels: Default::default(),
-        level_seeds: Default::default(),
     };
     game.lan_host(settings, net, hub).unwrap();
     let (tx, _rx) = std::sync::mpsc::channel();
@@ -718,7 +605,7 @@ fn host_with_guest(game: &mut Game<'_>, guest_at: [f64; 3]) {
 /// that a guest's attacker is broadcast to compares that guest, not the
 /// host, and once it takes the guest it is bound to them.
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_guest_broadcast_is_placed_as_the_guest() {
     use horizon_client::mobs::Who;
     let mut resources = None;

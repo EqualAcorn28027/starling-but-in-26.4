@@ -8,10 +8,8 @@ use horizon_client_core::{
 };
 use horizon_items::{banner_layer::BannerLayer, items::ItemStack};
 mod mod_models;
-mod published_shapes;
 pub use mod_api::item::containers::{ModContainer, ModEnergyBuffer, ModFluidTanks};
 pub use mod_models::{ModBlockEntity, ModBlockEntityFields, ModRevision};
-pub use published_shapes::{MAX_BOXES, PublishedShapes, SHAPES_KEY, ShapesRefusal};
 use std::{collections::HashMap, sync::Arc};
 use {
     horizon_core::nbt::{Compound, Tag},
@@ -215,10 +213,6 @@ pub struct SkullSkin {
     /// `PlayerSkin.Patch.body`: the profile's `texture`, a resource pack
     /// texture drawn instead of any skin.
     pub texture: Option<String>,
-    /// `PlayerSkin.Patch.model` decoded beside the texture (`slim` is
-    /// `Some(true)`, `wide` `Some(false)`); a malformed model drops only
-    /// itself, as every patch field drops individually in vanilla.
-    pub slim: Option<bool>,
     pub fallback: &'static str,
 }
 /// `Either<String, UUID>`: the key a `Dynamic` `ResolvableProfile` resolves
@@ -251,9 +245,7 @@ impl Crafter {
 #[derive(Clone, Debug, Default)]
 pub struct Banner {
     pub layers: Vec<BannerLayer>,
-    /// `CustomName` as `ComponentSerialization.CODEC` read it (a plain string or
-    /// a component object), which `MapBanner.fromWorld` keeps as its name.
-    pub name: Option<horizon_core::nbt::Tag>,
+    pub name: Option<String>,
     /// Components not consumed by BannerBlockEntity's implicit fields.
     pub components: horizon_core::nbt::Compound,
 }
@@ -331,13 +323,6 @@ pub struct SignText {
     /// siblings, a list), so its style survives loading, saving and the
     /// network. See `SignText::message` for a line edited since.
     pub saved: [Option<SavedLine>; 4],
-    /// Each line's filtered copy (`filtered_messages`), kept when a loaded
-    /// sign carries one that differs from its messages, so it survives
-    /// loading, saving and the network to a filtering client. `None` where
-    /// the filtered copy is the message itself. Horizon generates no
-    /// filtered copy of its own (an edit clears it), so this is the loaded
-    /// copy only.
-    pub filtered: [Option<SavedLine>; 4],
 }
 /// A sign line's saved component and the text it showed when it was read.
 #[derive(Clone, Debug, PartialEq, Eq)]

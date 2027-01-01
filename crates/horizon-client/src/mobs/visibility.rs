@@ -78,23 +78,12 @@ impl MobWorld<'_> {
     /// visibility, which a mod's `living_visibility` scales last and which
     /// clamps to 0..=10 as vanilla's does.
     pub fn reach_sqr(&self, target: u32, looking: &super::Mob, range: f64) -> f64 {
-        self.seen_reach_sqr(target, looking.id, looking.species(), range)
-    }
-    /// [`reach_sqr`](Self::reach_sqr) for a looking mob known only by its
-    /// snapshot (`Seen`): its id and species are the snapshot's.
-    pub(crate) fn seen_reach_sqr(
-        &self,
-        target: u32,
-        looking_id: u32,
-        looking: Species,
-        range: f64,
-    ) -> f64 {
         let Some(seen) = self.seen(target) else {
             return range * range;
         };
-        let visibility = seen.visibility_percent(looking);
+        let visibility = seen.visibility_percent(looking.species());
         let visibility = match self.mob_hooks {
-            Some(hooks) => hooks.living_visibility_mob(target, looking_id, visibility),
+            Some(hooks) => hooks.living_visibility_mob(target, looking.id, visibility),
             None => visibility,
         };
         (range * visibility.clamp(0.0, 10.0)).max(2.0).powi(2)
@@ -168,7 +157,6 @@ mod tests {
     /// visibility: an invisible zombie with no armour is 7% as visible, so a
     /// golem 10 blocks away does not find it, and one in full armour is.
     #[test]
-    #[ignore = "daily"]
     fn an_invisible_mob_is_found_from_less_far() {
         let invisible = |m: &mut Mob| m.invisible = true;
         let Some(visible) = golem_targets(10.0, |_| {}, None) else {
@@ -189,7 +177,6 @@ mod tests {
 
     /// A mod's visibility answer scales a mob target's range as a player's.
     #[test]
-    #[ignore = "daily"]
     fn a_mods_visibility_scales_a_mobs_range_to_a_mob() {
         assert_ne!(golem_targets(10.0, |_| {}, Some(&HideZombies)), Some(true));
         assert_ne!(

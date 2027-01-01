@@ -214,19 +214,17 @@ fn long_flash_sequence_keeps_only_active_seeds() {
 /// explicitly, separately from other headless device tests (some GPU drivers
 /// fail during concurrent device teardown). Machines without an adapter skip it.
 #[test]
-#[ignore = "daily"]
+#[ignore = "requires GPU; run separately with --ignored --exact"]
 fn retained_gpu_draw_matches_transient_additive_draw() {
     let _gpu = crate::gfx::test_gpu::lock();
     use bytemuck::Zeroable;
-    let Some(adapter) = crate::gfx::test_gpu::adapter() else {
+    let instance = crate::gfx::test_gpu::instance();
+    let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
         eprintln!("no GPU adapter: skipped");
         return;
     };
     eprintln!("lightning differential GPU: {}", adapter.get_info().name);
-    let Some((device, queue)) = crate::gfx::test_gpu::request_device(&adapter, &Default::default())
-    else {
-        return;
-    };
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("Lightning differential shader"),
         source: wgpu::ShaderSource::Wgsl(crate::gfx::entity_shader().into()),
@@ -335,7 +333,6 @@ fn retained_gpu_draw_matches_transient_additive_draw() {
             format,
             usage,
             view_formats: &[],
-            texture_binding_view_dimension: None,
         })
     };
     let white = device
@@ -354,7 +351,6 @@ fn retained_gpu_draw_matches_transient_additive_draw() {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
-                texture_binding_view_dimension: None,
             },
             wgpu::util::TextureDataOrder::LayerMajor,
             &[255; 4],
@@ -401,7 +397,7 @@ fn retained_gpu_draw_matches_transient_additive_draw() {
     bolts[1].seed = -456;
     bolts[1].at[0] -= 32.0;
     bolts[2].at[2] += 20.0;
-    let indices = crate::gfx::Renderer::quad_indices(&device, QUADS * 3).expect("quad indices");
+    let indices = crate::gfx::Renderer::quad_indices(&device, QUADS * 3);
     for frame in 0..4 {
         let camera = DVec3::new(29_999_997.125 + frame as f64, 62.75, -29_999_998.875);
         if frame == 2 {
@@ -533,17 +529,15 @@ fn white_uv_is_inside_the_white_sprite() {
 /// texture that is white everywhere (#3171: the sprite's corner left a few
 /// scattered pixels). Run explicitly, like the test above.
 #[test]
-#[ignore = "daily"]
+#[ignore = "requires GPU; run separately with --ignored --exact"]
 fn bolt_through_the_atlas_white_sprite_is_fully_drawn() {
     let _gpu = crate::gfx::test_gpu::lock();
-    let Some(adapter) = crate::gfx::test_gpu::adapter() else {
+    let instance = crate::gfx::test_gpu::instance();
+    let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
         eprintln!("no GPU adapter: skipped");
         return;
     };
-    let Some((device, queue)) = crate::gfx::test_gpu::request_device(&adapter, &Default::default())
-    else {
-        return;
-    };
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: None,
         source: wgpu::ShaderSource::Wgsl(crate::gfx::entity_shader().into()),
@@ -628,7 +622,6 @@ fn bolt_through_the_atlas_white_sprite_is_fully_drawn() {
                     format: wgpu::TextureFormat::Rgba8Unorm,
                     usage: wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
-                    texture_binding_view_dimension: None,
                 },
                 wgpu::util::TextureDataOrder::LayerMajor,
                 data,
@@ -647,7 +640,7 @@ fn bolt_through_the_atlas_white_sprite_is_fully_drawn() {
     let atlas = texture(ATLAS, &texels);
     // The atlas sampler (gfx.rs): wgpu's default, nearest.
     let sampler = device.create_sampler(&Default::default());
-    let indices = crate::gfx::Renderer::quad_indices(&device, QUADS).expect("quad indices");
+    let indices = crate::gfx::Renderer::quad_indices(&device, QUADS);
     let size = 256;
     let extent = wgpu::Extent3d {
         width: size,
@@ -699,7 +692,6 @@ fn bolt_through_the_atlas_white_sprite_is_fully_drawn() {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
-            texture_binding_view_dimension: None,
         });
         {
             let target = color.create_view(&Default::default());

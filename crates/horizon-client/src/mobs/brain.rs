@@ -1,14 +1,10 @@
 //! Pieces of vanilla's `Brain` that species implemented as brains share:
-//! memories that expire, behaviour durations, walk targets,
-//! `MoveToTargetSink`, and the melee cooldown of the behaviour Horizon runs as a
-//! goal (`melee_attack`).
-use super::{
-    Mob, MobWorld, Who,
-    goals::{Cx, MeleeAttack},
-};
+//! memories that expire, behaviour durations, walk targets and
+//! `MoveToTargetSink`.
+use super::{Mob, MobWorld, Who, goals::Cx};
 use horizon_core::{
     geometry::Vec3,
-    random::{LevelRandom, RandomSource},
+    random::{LegacyRandom, RandomSource},
 };
 
 /// A memory with an expiry (`Brain.setMemoryWithExpiry`): present for the
@@ -52,7 +48,7 @@ impl Timed {
     }
     /// `Behavior.tryStart`'s duration draw from the level random, in Java's
     /// int arithmetic (made even when it cannot vary).
-    pub fn begin(&mut self, lr: &mut LevelRandom, now: i64) {
+    pub fn begin(&mut self, lr: &mut LegacyRandom, now: i64) {
         self.running = true;
         let bound = self.max.wrapping_add(1).wrapping_sub(self.min);
         let d = self.min.wrapping_add(lr.next_int_bound(bound).unwrap_or(0));
@@ -63,39 +59,12 @@ impl Timed {
         now > self.end
     }
 }
-thread_local! {
-    static PAIRS_POOL: std::cell::RefCell<Vec<Vec<(Who, f64)>>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
-fn take_pairs() -> Vec<(Who, f64)> {
-    let mut buf = PAIRS_POOL.with(|pool| {
-        pool.try_borrow_mut()
-            .ok()
-            .and_then(|mut p| p.pop())
-            .unwrap_or_default()
-    });
-    buf.clear();
-    buf
-}
-fn give_pairs(mut buf: Vec<(Who, f64)>) {
-    buf.clear();
-    if buf.capacity() > 4096 {
-        return;
-    }
-    PAIRS_POOL.with(|pool| {
-        if let Ok(mut pool) = pool.try_borrow_mut()
-            && pool.len() < 8
-        {
-            pool.push(buf);
-        }
-    });
-}
-/// [`living_near`] into a reused buffer (its capacity survives the scan):
-/// the same entities, in the same nearest-first (stable) order.
-pub fn living_near_into(m: &Mob, w: &MobWorld, out: &mut Vec<Who>) {
+/// `NearestLivingEntitySensor`'s scan: the living entities (the player
+/// among them) whose boxes meet the follow range around `m`, nearest first.
+pub fn living_near(m: &Mob, w: &MobWorld) -> Vec<Who> {
     let r = m.attrs.follow_range;
     let area = m.bounds().inflate(Vec3::new(r, r, r));
-    let mut found = take_pairs();
+    let mut found: Vec<(Who, f64)> = Vec::new();
     for o in w.others_near(area) {
         if o.id != m.id && o.alive && o.bounds.intersects(area) {
             found.push((Who::Mob(o.id), m.distance_sqr(o.position)));
@@ -108,30 +77,7 @@ pub fn living_near_into(m: &Mob, w: &MobWorld, out: &mut Vec<Who>) {
         found.push((Who::Player, m.distance_sqr(p.position)));
     }
     found.sort_by(|a, b| a.1.total_cmp(&b.1));
-    out.clear();
-    out.extend(found.iter().map(|&(who, _)| who));
-    give_pairs(found);
-}
-/// `NearestLivingEntitySensor`'s scan: the living entities (the player
-/// among them) whose boxes meet the follow range around `m`, nearest first.
-pub fn living_near(m: &Mob, w: &MobWorld) -> Vec<Who> {
-    let mut out = Vec::new();
-    living_near_into(m, w, &mut out);
-    out
-}
-/// The brain's `MeleeAttack.create(cooldown)` for a mob whose cooldown never
-/// varies, as the goal that stands in for that behaviour has to run it:
-/// `MeleeAttack` arms `ATTACK_COOLING_DOWN` with the cooldown and
-/// `MemorySlot.tick` erases it a tick after it reaches zero, so vanilla's hits
-/// come `cooldown + 1` ticks apart. A goal (`MeleeAttackGoal`) counts its own
-/// cooldown down before it tests it, so it has to wait `cooldown + 1`.
-pub fn melee_attack(cooldown: i32) -> MeleeAttack {
-    MeleeAttack::new(1.0, true).interval(cooldown + 1)
-}
-/// `MeleeAttack.create(adult)` and `create(baby)` (`Hoglin`, `Zoglin`):
-/// [`melee_attack`] for a mob whose cooldown depends on its age.
-pub fn melee_attack_by_age(adult: i32, baby: i32) -> MeleeAttack {
-    MeleeAttack::new(1.0, true).intervals(adult + 1, baby + 1)
+    found.into_iter().map(|(w, _)| w).collect()
 }
 /// A random duration in `min..=max` (`Behavior`'s end time).
 pub fn duration(m: &mut Mob, min: i32, max: i32) -> i32 {
@@ -296,10 +242,6 @@ pub fn write_frog(m: &Mob, map: &mut Compound) {
         memories.remove(&"minecraft:is_pregnant".into());
     }
 }
-
-#[cfg(test)]
-#[path = "melee_cooldown_tests.rs"]
-mod melee_cooldown_tests;
 
 #[cfg(test)]
 mod tests {

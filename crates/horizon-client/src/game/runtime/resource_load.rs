@@ -25,6 +25,9 @@ pub(super) const STAGE_LINES: [&str; 10] = [
 pub(super) struct Progress {
     pub(super) value: Arc<AtomicU32>,
     pub(super) lines: &'static [&'static str],
+    /// A line in place of the stage's, while a step outside the stages runs (a content mods'
+    /// build).
+    note: Arc<std::sync::Mutex<Option<String>>>,
 }
 impl Progress {
     pub(super) fn new() -> Self {
@@ -34,25 +37,32 @@ impl Progress {
         Self {
             value: Arc::new(AtomicU32::new(0)),
             lines,
+            note: Default::default(),
         }
     }
     pub(super) fn set(&self, stage: u32) {
         self.value.store(stage, Ordering::Relaxed);
     }
+    pub(super) fn note(&self, line: Option<String>) {
+        *self
+            .note
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = line;
+    }
+    pub(super) fn noted(&self) -> Option<String> {
+        self.note
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
     pub(super) fn fraction(&self) -> f32 {
         self.value.load(Ordering::Relaxed) as f32 / (self.lines.len() - 1) as f32
     }
-    pub(super) fn line(&self) -> &'static str {
-        self.lines[(self.value.load(Ordering::Relaxed) as usize).min(self.lines.len() - 1)]
-    }
-    /// The checkpoint once: its stage, line and fraction all describe one value.
-    pub(super) fn checkpoint(&self) -> (u32, &'static str, f32) {
-        let value = self.value.load(Ordering::Relaxed);
-        (
-            value,
-            self.lines[(value as usize).min(self.lines.len() - 1)],
-            value as f32 / (self.lines.len() - 1) as f32,
-        )
+    pub(super) fn line(&self) -> String {
+        self.noted().unwrap_or_else(|| {
+            self.lines[(self.value.load(Ordering::Relaxed) as usize).min(self.lines.len() - 1)]
+                .to_owned()
+        })
     }
 }
 
@@ -72,13 +82,6 @@ pub(super) fn synchronous_startup(options: &Options) -> bool {
         || std::env::var_os("HORIZON_HOT_PATHS").is_some()
         || std::env::var_os("HORIZON_COMMAND_SCRIPT").is_some()
         || std::env::var_os("HORIZON_NET_REPORT").is_some()
-}
-
-/// Whether this run owns the player's device-loss marker (`gfx::safe_start`): a visible client
-/// window an ordinary launch started. Scripted, offscreen, server and split-screen guest runs
-/// sharing the folder neither write it nor take it.
-pub(super) fn owns_device_loss_marker(options: &Options) -> bool {
-    !options.offscreen && !options.split_guest && !synchronous_startup(options)
 }
 
 /// The local world a client's launch opens at once (`--world`,
@@ -160,40 +163,13 @@ pub(super) struct CoreTables {
     pub(super) environment: Environment,
     pub(super) collision: Arc<BlockCollisionRegistry<'static>>,
 }
-pub(super) type BehaviourSources = (
-    serde_json::Value,
-    Vec<horizon_client::blocks::GameplayProjection>,
-);
 /// The block facts and the tables read from them.
 pub(super) struct GameplayTables {
-    /// The parsed `block-behaviours.json` and the gameplay projection, kept
-    /// for `rest.behaviours` when the block facts were decoded from the
-    /// sources. `None` when they came from the snapshot: the behaviours then
-    /// load by themselves, from their own snapshot or the sources.
-    pub(super) behaviour_sources: Option<BehaviourSources>,
+    pub(super) behaviour_json: serde_json::Value,
     pub(super) facts: BlockFacts,
+    pub(super) gameplay_projection: Vec<horizon_client::blocks::GameplayProjection>,
     pub(super) light: LightTables,
     pub(super) motion: MotionResources,
-}
-
-/// `occlusion.nbt`, read once: the face visibility and the light tables both
-/// resolve it, and each used to decode it on its own thread.
-type SharedOcclusion = std::sync::OnceLock<
-    std::result::Result<horizon_world::collision::CachedCollisionRegistry<'static>, String>,
->;
-
-fn shared_occlusion<'a>(
-    root: &std::path::Path,
-    registry: &'static horizon_world::registry::BlockRegistry,
-    shared: &'a SharedOcclusion,
-) -> std::result::Result<&'a horizon_world::collision::CachedCollisionRegistry<'static>, String> {
-    shared
-        .get_or_init(|| {
-            startup::time("core.occlusion", || models::load_occlusion(root, registry))
-                .map_err(|e| e.to_string())
-        })
-        .as_ref()
-        .map_err(Clone::clone)
 }
 
 /// [`CoreTables`] at `root`. Every table reads the block registry; past it,
@@ -205,12 +181,11 @@ fn shared_occlusion<'a>(
 pub(super) fn load_core(
     resources: &horizon_assets::resource_source::ResourceRoot,
     additional_data: &[Arc<horizon_client::datapack::DataPack>],
-    load_role: mods::LoadRole,
+    role: execution_role::ExecutionRole,
     parallel: bool,
     progress: &Progress,
     launch_world: Option<&str>,
 ) -> std::result::Result<std::result::Result<CoreTables, String>, String> {
-    let role = load_role.execution;
     let root = resources.prepared();
     let headless = !role.is_client();
     // The model library reads every file under `assets/` and needs no
@@ -243,11 +218,8 @@ pub(super) fn load_core(
         Err(e) => return Ok(Err(e.to_string())),
     };
     progress.set(1);
-    let item_data =
-        Arc::new(mods::load_item_data(root, role, load_role.owning).map_err(|e| e.to_string())?);
+    let item_data = Arc::new(mods::load_item_data(root, role).map_err(|e| e.to_string())?);
     let registry = assets.registry;
-    let occlusion = SharedOcclusion::default();
-    let occlusion = &occlusion;
     let entity_models_for_render = entity_models.clone();
     let (render, gameplay, visibility, biomes, environment, collision) = std::thread::scope(
         |scope| {
@@ -296,22 +268,15 @@ pub(super) fn load_core(
                 if headless {
                     return Ok(horizon_world::block_render::FaceVisibility::empty());
                 }
-                let occlusion = shared_occlusion(root, registry, occlusion)?;
                 startup::time("core.visibility", || {
-                    models::load_visibility_with_occlusion(root, occlusion)
+                    models::load_visibility(root, registry)
                 })
                 .map_err(|e| e.to_string())
             });
             let biomes = Step::spawn(scope, parallel, "biomes", || {
                 let biomes = Arc::new(
-                    startup::time("core.biomes", || {
-                        if headless {
-                            Biomes::load_for_server(resources)
-                        } else {
-                            Biomes::load(resources)
-                        }
-                    })
-                    .map_err(|e| e.to_string())?,
+                    startup::time("core.biomes", || Biomes::load(resources))
+                        .map_err(|e| e.to_string())?,
                 );
                 // A launch that names a world: its data preload needs only the
                 // block registry and the biomes, so it starts here rather than
@@ -337,7 +302,7 @@ pub(super) fn load_core(
                 startup::time("core.collision", || collisions::load(root, registry))
                     .map_err(|e| e.to_string())
             });
-            let gameplay = gameplay_tables(root, assets, parallel, progress, occlusion);
+            let gameplay = gameplay_tables(root, assets, parallel, progress);
             (
                 render.join(),
                 gameplay,
@@ -376,41 +341,24 @@ pub(super) fn gameplay_tables(
     assets: &Assets,
     parallel: bool,
     progress: &Progress,
-    occlusion: &SharedOcclusion,
 ) -> std::result::Result<GameplayTables, String> {
     let facts_step = startup::step("core.block_facts");
-    // The game folder's snapshot when it matches this build and these
-    // sources: parsing the two documents below is most of this step.
-    let (facts, behaviour_sources) = match BlockFacts::load_snapshot(root, assets.registry) {
-        Some(facts) => (facts, None),
-        None => {
-            // Stamps of the sources before they are read, so the background
-            // snapshot store can skip its write if they change under the
-            // load (metadata only; the hash stays on the store's thread).
-            let stamps_before = horizon_world::level::data::snapshots::source_stamps(root).ok();
-            // Read whole, then parsed from the buffer: `serde_json::from_reader`
-            // pulls through a `BufReader` and is measurably slower on a file this
-            // size than one read plus `from_slice`, which is how `BlockFacts` next
-            // door already reads its own. Same value either way.
-            let behaviour_json: serde_json::Value =
-                horizon_world::json_file::read(&root.join("block-behaviours.json"))
-                    .map_err(|e| e.to_string())?;
-            let (facts, gameplay_projection) =
-                BlockFacts::load_with_projection(root, assets.registry, &behaviour_json, parallel)
-                    .map_err(|e| e.to_string())?;
-            if let Some(stamps_before) = &stamps_before {
-                facts.store_snapshot(root, assets.registry, stamps_before);
-            }
-            (facts, Some((behaviour_json, gameplay_projection)))
-        }
-    };
+    // Read whole, then parsed from the buffer: `serde_json::from_reader`
+    // pulls through a `BufReader` and is measurably slower on a file this
+    // size than one read plus `from_slice`, which is how `BlockFacts` next
+    // door already reads its own. Same value either way.
+    let behaviour_json: serde_json::Value =
+        horizon_world::json_file::read(&root.join("block-behaviours.json"))
+            .map_err(|e| e.to_string())?;
+    let (facts, gameplay_projection) =
+        BlockFacts::load_with_projection(root, assets.registry, &behaviour_json, parallel)
+            .map_err(|e| e.to_string())?;
     drop(facts_step);
     progress.set(2);
     let (light, motion) = std::thread::scope(|scope| {
         let light = Step::spawn(scope, parallel, "light", || {
-            let occlusion = shared_occlusion(root, assets.registry, occlusion)?;
             startup::time("core.light", || {
-                LightTables::load_with_occlusion(occlusion, &facts)
+                LightTables::load(root, assets.registry, &facts)
             })
             .map_err(|e| e.to_string())
         });
@@ -419,7 +367,7 @@ pub(super) fn gameplay_tables(
             let conditions = horizon_world::conditions::LoadConditions::new(inventory.server_ids());
             let mut motion =
                 MotionResources::load_with_conditions(root, assets, &facts, &conditions)?;
-            // arismoko/horizon#812: the attribute types mods declare come first, appended
+            // #812: the attribute types mods declare come first, appended
             // after every vanilla attribute in the sorted catalog order, so
             // the rows below may name a mod's own new attribute and the
             // network ids stay the same on every side running these mods.
@@ -428,17 +376,17 @@ pub(super) fn gameplay_tables(
                 motion.attributes =
                     std::sync::Arc::new(with_mod_attributes(&motion.attributes, declared)?);
             }
-            // arismoko/horizon#3728: then the bounds mods widen, on vanilla's attributes and
+            // #3728: then the bounds mods widen, on vanilla's attributes and
             // the declared ones alike, before anything reads a definition.
             let widenings = mod_api::__private::attribute_bounds_widenings();
             if !widenings.is_empty() {
                 motion.attributes =
                     std::sync::Arc::new(with_mod_widened_bounds(&motion.attributes, widenings)?);
             }
-            // arismoko/horizon#845: a mod's declared attribute sets
+            // #845: a mod's declared attribute sets
             // (`EntityAttributeCreationEvent`) become their entity types' rows
             // in the live attribute map's catalog — the one record the mob
-            // logic and the attribute sync read (arismoko/horizon#1493) — built from the
+            // logic and the attribute sync read (#1493) — built from the
             // template's row, as the type's content row is.
             for declaration in mod_api::__private::entity_attribute_declarations() {
                 motion.attributes = std::sync::Arc::new(
@@ -454,7 +402,7 @@ pub(super) fn gameplay_tables(
                         })?,
                 );
             }
-            // arismoko/horizon#846: then the attributes mods add to existing types
+            // #846: then the attributes mods add to existing types
             // (`EntityAttributeModificationEvent`, fired after the creation
             // event), on the same catalog rows.
             let modifications = mod_api::__private::entity_attribute_modifications();
@@ -472,12 +420,13 @@ pub(super) fn gameplay_tables(
     Ok(GameplayTables {
         light: light?,
         motion: motion?,
-        behaviour_sources,
+        behaviour_json,
         facts,
+        gameplay_projection,
     })
 }
 
-/// The catalog with the attribute types mods declared (arismoko/horizon#812,
+/// The catalog with the attribute types mods declared (#812,
 /// `Registrar::declare_attribute`), appended after every vanilla attribute:
 /// `Catalog::with_attributes` sorts them by declaring mod id, then attribute
 /// id, and refuses a duplicate, naming it.
@@ -531,7 +480,7 @@ pub(super) fn with_mod_attributes(
         .map_err(|error| format!("mod attribute declarations: {error}"))
 }
 
-/// The catalog with the attribute bounds mods widened (arismoko/horizon#3728,
+/// The catalog with the attribute bounds mods widened (#3728,
 /// `Registrar::widen_attribute_bounds`): the union of every ask, whatever the
 /// load order. An unknown attribute, or a range without the attribute's
 /// default, refuses the load, naming the mod.
@@ -554,7 +503,7 @@ pub(super) fn with_mod_widened_bounds(
 }
 
 /// The catalog with the attributes mods add to existing entity types
-/// (arismoko/horizon#846, `EntityAttributeModificationEvent`), in registration order, so a
+/// (#846, `EntityAttributeModificationEvent`), in registration order, so a
 /// later addition of the same attribute wins. An unknown attribute or a type
 /// without a row refuses the load, naming the type.
 pub(super) fn with_mod_attribute_additions(
@@ -577,7 +526,7 @@ pub(super) fn with_mod_attribute_additions(
 
 /// Each mob type mods added attributes to takes its grown catalog row
 /// (`with_mod_attribute_additions`) as its attribute map and spawn fields, as
-/// a declared set's type does (arismoko/horizon#845), so a new mob of the type spawns with
+/// a declared set's type does (#845), so a new mob of the type spawns with
 /// what the live map answers. A type with no mob type (the player) builds
 /// its map from the catalog alone.
 pub(super) fn take_modified_attribute_rows(
@@ -601,33 +550,6 @@ pub(super) fn take_modified_attribute_rows(
 /// the launch opens, whose data is preloaded meanwhile.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn load_resources(
-    resolved: horizon_assets::resource_source::ResourceRoot,
-    additional_data: Vec<Arc<horizon_client::datapack::DataPack>>,
-    launch_world: Option<&str>,
-    vanilla_root: &std::path::Path,
-    settings: &Settings,
-    started: Instant,
-    menu: bool,
-    role: impl Into<mods::LoadRole>,
-    progress: &Progress,
-    publish: &mut dyn FnMut(UiResources, &std::path::Path),
-) -> Result<Loaded> {
-    load_resources_with_source(
-        resolved,
-        additional_data,
-        launch_world,
-        vanilla_root,
-        settings,
-        started,
-        menu,
-        role,
-        progress,
-        &mut |ui, root, _| publish(ui, root),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn load_resources_with_source(
     mut resolved: horizon_assets::resource_source::ResourceRoot,
     additional_data: Vec<Arc<horizon_client::datapack::DataPack>>,
     launch_world: Option<&str>,
@@ -635,16 +557,10 @@ pub(super) fn load_resources_with_source(
     settings: &Settings,
     started: Instant,
     menu: bool,
-    role: impl Into<mods::LoadRole>,
+    role: execution_role::ExecutionRole,
     progress: &Progress,
-    publish: &mut dyn FnMut(
-        UiResources,
-        &std::path::Path,
-        &horizon_assets::resource_source::ResourceSource,
-    ),
+    publish: &mut dyn FnMut(UiResources, &std::path::Path),
 ) -> Result<Loaded> {
-    let load_role: mods::LoadRole = role.into();
-    let role = load_role.execution;
     let mut root = resolved.prepared().to_path_buf();
     let headless = !role.is_client();
     let (runtime_sprites, texture_atlases) = if headless {
@@ -657,16 +573,11 @@ pub(super) fn load_resources_with_source(
     };
     resolved = client_reload::stage_runtime_sprites(resolved, &runtime_sprites);
     resolved = client_reload::stage_texture_atlases(resolved, &texture_atlases);
-    // Battery Mode is a client's: a dedicated server keeps its pools whole. Fixed
-    // here, before any pool size is read or a pool starts; a later change waits
-    // for the next launch.
-    horizon_threads::sizing::set_battery(settings.horizon.battery && !headless);
     let threads = settings.horizon.worker_threads();
     // One pool of workers for every level's streaming, the client's and the
     // server thread's (horizon_threads::jobs), sized before any world opens.
     horizon_threads::jobs::configure(threads);
     horizon_client::sprites::set_texture_budget(settings.horizon.texture_budget_mib);
-    horizon_client::sprites::set_pbr_budget(settings.horizon.pbr_budget_mib);
     horizon_client::sprites::set_labpbr_maps(shader_packs::picks_material_pack(settings));
     // Stage A: the menu bundle (atlas and panorama). With a loading screen it is
     // published at once so the title screen can appear while the world bundle
@@ -693,15 +604,13 @@ pub(super) fn load_resources_with_source(
     // in either starts both again with the game's own resources
     // (Minecraft.rollbackResourcePacks).
     let parallel = threads > 1;
-    let mut offer = |ui: UiResources,
-                     root: &std::path::Path,
-                     source: &horizon_assets::resource_source::ResourceSource| {
+    let mut offer = |ui: UiResources, root: &std::path::Path| {
         if menu {
             log::info!(
                 "Horizon: UI bundle ready after {} ms",
                 started.elapsed().as_millis()
             );
-            publish(ui, root, source);
+            publish(ui, root);
             None
         } else {
             Some(ui)
@@ -716,17 +625,10 @@ pub(super) fn load_resources_with_source(
                 // it waits for the core that loaded.
                 let early = launch_world.filter(|_| root == vanilla_root);
                 startup::time("core", || {
-                    load_core(
-                        &resolved,
-                        &additional_data,
-                        load_role,
-                        parallel,
-                        progress,
-                        early,
-                    )
+                    load_core(&resolved, &additional_data, role, parallel, progress, early)
                 })
             });
-            let ui = load_ui(resolved.source()).map(|ui| offer(ui, &root, resolved.source()));
+            let ui = load_ui(resolved.source()).map(|ui| offer(ui, &root));
             (ui, core.join())
         });
         let failure = match (ui, core) {
@@ -768,8 +670,9 @@ pub(super) fn load_resources_with_source(
         visibility,
         gameplay:
             GameplayTables {
-                behaviour_sources,
+                behaviour_json,
                 facts,
+                gameplay_projection,
                 light,
                 motion,
             },
@@ -813,15 +716,7 @@ pub(super) fn load_resources_with_source(
             visibility,
             api_values::mod_tint_values(assets.registry)?,
         )
-        .map(|tables| {
-            // The packs' Polytone colormaps only tint what a client draws
-            // (terrain, particles); a server skips the scan of their files.
-            if headless {
-                tables
-            } else {
-                tables.with_polytone_colormaps(resolved.source(), assets.registry)
-            }
-        })
+        .map(|tables| tables.with_polytone_colormaps(resolved.source(), assets.registry))
     })?);
     let pack_step = startup::step("pack.assemble");
     let mut pack = PackResources::assemble(
@@ -832,8 +727,6 @@ pub(super) fn load_resources_with_source(
         item_renderer,
         biomes.clone(),
         Arc::new(light),
-        item_data.defaults(),
-        !headless,
     );
     pack.additional_data = additional_data.into();
     drop(pack_step);
@@ -862,7 +755,6 @@ pub(super) fn load_resources_with_source(
             threads,
         },
         rest: std::sync::OnceLock::new(),
-        block_entity_reach: std::sync::OnceLock::new(),
     };
     let resources = Arc::new(resources);
     if menu {
@@ -889,7 +781,8 @@ pub(super) fn load_resources_with_source(
                     &resource_root,
                     &resources,
                     &assets,
-                    behaviour_sources.as_ref(),
+                    &behaviour_json,
+                    &gameplay_projection,
                     entity_models.as_deref(),
                     item_defaults.as_ref(),
                     visibility,
@@ -919,7 +812,8 @@ pub(super) fn load_resources_with_source(
             &resolved,
             &resources,
             &assets,
-            behaviour_sources.as_ref(),
+            &behaviour_json,
+            &gameplay_projection,
             entity_models.as_deref(),
             item_defaults.as_ref(),
             visibility,
@@ -939,19 +833,15 @@ pub(super) fn load_resources_with_source(
     let prepared_at = Instant::now();
     let (game_cpu, renderer_cpu) = if menu {
         let (game_cpu, renderer_cpu) = std::thread::scope(|scope| {
-            // A role with no window never uploads these textures (a server
-            // prepares none); `build_renderer` prepares its own when handed none.
-            let textures = (!headless).then(|| {
-                Step::spawn(scope, parallel, "textures", || {
-                    startup::time("handoff.renderer_textures", || {
-                        prepare_renderer_textures(&pack)
-                    })
+            let textures = Step::spawn(scope, parallel, "textures", || {
+                startup::time("handoff.renderer_textures", || {
+                    prepare_renderer_textures(&pack)
                 })
             });
             let game_cpu = startup::time("handoff.game_cpu", || {
                 GameCpuResources::load(&resolved, entity_models.as_deref())
             });
-            (game_cpu, textures.map(|textures| textures.join()))
+            (game_cpu, textures.join())
         });
         let game_cpu = match game_cpu {
             Ok(game_cpu) => game_cpu,
@@ -966,7 +856,7 @@ pub(super) fn load_resources_with_source(
             "Horizon: handoff CPU resources prepared on worker in {} ms",
             prepared_at.elapsed().as_millis()
         );
-        (Some(game_cpu), renderer_cpu)
+        (Some(game_cpu), Some(renderer_cpu))
     } else {
         (None, None)
     };
@@ -1007,17 +897,15 @@ pub(super) fn load_resources_with_source(
 /// Write the prepared folder's `horizon-data.bin` when it has none the game
 /// can use: on a thread of its own, at idle priority, once the start is done.
 /// This start has just read the folder's files (they are in the disk cache);
-/// the next starts read them from one file (arismoko/horizon#1961).
+/// the next starts read them from one file (#1961).
 pub(super) fn write_prepared_files(root: PathBuf) {
     use horizon_core::prepared_files;
     if prepared_files::open(&root).is_some() || !root.join("horizon-resources.json").is_file() {
         return;
     }
-    let pending = horizon_core::background_writes::begin();
     let spawned = horizon_guest_stack::builder()
         .name("Prepared data file".into())
         .spawn(move || {
-            let _pending = pending;
             horizon_threads::idle_current();
             let started = Instant::now();
             match prepared_files::write(&root) {
@@ -1035,53 +923,4 @@ pub(super) fn write_prepared_files(root: PathBuf) {
             horizon_core::prepared_files::FILE_NAME
         );
     }
-}
-
-/// `--warm-cache`: the loads a start does that keep a snapshot in the game folder's
-/// `.horizon-cache` (the behaviours, the registry, the block facts, the network recipes and
-/// `horizon-data.bin`), then wait for the writers that run beside them. A snapshot that is
-/// valid for this build and these sources is read, not written again.
-pub(super) fn prepare_caches(
-    options: &Options,
-    settings: &Settings,
-    vanilla_root: PathBuf,
-    started: Instant,
-) -> Result<()> {
-    let selected_root =
-        packs::startup_root(&vanilla_root, &settings.resource_packs, &[], &options.mods)
-            .or_else(|_| mods::content_root(&vanilla_root, &options.mods))?;
-    let loaded = load_resources(
-        selected_root,
-        pack_finders::data_packs(&options.mods),
-        None,
-        &vanilla_root,
-        settings,
-        started,
-        false,
-        mods::LoadRole::startup(options.execution_role),
-        &Progress::new(),
-        &mut |_, _| {},
-    )?;
-    // Finish the data file first: `sync_data` fingerprints the resources root for the
-    // recipe snapshot's key, top-level files included, so a `horizon-data.bin` created
-    // afterwards would invalidate the snapshot just written and the next start would
-    // build it again. An existing file skips the write, as on an ordinary start.
-    write_prepared_files(vanilla_root);
-    let data_file_done =
-        horizon_core::background_writes::wait_idle(std::time::Duration::from_secs(300));
-    // The data a world's first entry reads, where the recipe snapshot is made.
-    lan::sync::sync_data(
-        &loaded.root,
-        &loaded.resources.core.item_data,
-        &horizon_world::loot::PackOverlay::NONE,
-    )?;
-    // A writer still pending after five minutes fails the run: the launcher discards this
-    // process's output and checks only its exit status, so a warning here would read as a
-    // prepared cache. Snapshots already written stay written.
-    if !data_file_done
-        || !horizon_core::background_writes::wait_idle(std::time::Duration::from_secs(300))
-    {
-        return Err("some cache files were still being written after five minutes".into());
-    }
-    Ok(())
 }

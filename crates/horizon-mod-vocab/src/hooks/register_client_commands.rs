@@ -7,13 +7,12 @@ pub trait Hooks {
     /// Asked when a connection starts and again when the server sends its
     /// own tree, so the chat box colours, completes and lists them as the
     /// game's own; a name the game already has keeps that command's
-    /// behaviour. Each usage's `level` is checked against the local player's
-    /// permission level: below it, the usage is neither completed nor run.
+    /// behaviour. A client command has no operator level: one with a nonzero
+    /// `level` is left out.
     #[hook(
         side = "client",
         contract = "collect",
         out = "commands",
-        version = 2,
         neoforge = "RegisterClientCommandsEvent"
     )]
     fn register_client_commands();

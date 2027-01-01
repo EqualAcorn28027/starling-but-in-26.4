@@ -2,6 +2,10 @@
 use super::Game;
 
 impl Game<'_> {
+    /// Damage of a given type to the player from a point.
+    pub(super) fn mob_hits_player_kind(&mut self, amount: f32, from: [f64; 3], kind: &str) {
+        self.mob_hits_player(amount, from, kind);
+    }
     /// Damage whose causing mob is known (`cause`, or none): not guessed
     /// from the mob nearest to `from`.
     pub(super) fn mob_hits_player_caused(
@@ -13,14 +17,6 @@ impl Game<'_> {
     ) {
         self.hurt_player_from(amount, Some(from), kind, Some(cause), false);
     }
-    /// An attack's hit on the player: [`mob_hits_player`](Self::mob_hits_player),
-    /// whose landed hit then runs the post-attack effects (the player's
-    /// Thorns), as the attacks that call `EnchantmentHelper.doPostAttackEffects`
-    /// after `hurtServer` (`Mob.doHurtTarget`, `AbstractArrow.onHitEntity`...).
-    pub(super) fn attack_hits_player(&mut self, amount: f32, from: [f64; 3], kind: &str) -> bool {
-        self.combat.post_attack = true;
-        self.mob_hits_player(amount, from, kind)
-    }
     pub(super) fn mob_hits_player(
         &mut self,
         amount: f32,
@@ -31,7 +27,7 @@ impl Game<'_> {
     }
     /// [`mob_hits_player`](Self::mob_hits_player) whose hit was a creative
     /// player's, which passes the victim's invulnerability
-    /// (`DamageSource.isCreativePlayer`, arismoko/horizon#916).
+    /// (`DamageSource.isCreativePlayer`, #916).
     pub(in crate::game) fn mob_hits_player_from(
         &mut self,
         amount: f32,

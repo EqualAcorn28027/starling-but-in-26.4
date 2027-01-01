@@ -158,8 +158,8 @@ Retain keys to avoid formatting identifiers on hot paths.
 Use `level.recipe_for(host, &recipe_type, &inputs)` to find a matching recipe.
 Use `RecipeInput::Crafting { width, height, slots }` for `minecraft:crafting`
 (row-major slots, dimensions 1 through 3), `Single(stack)` for smelting, blasting,
-smoking, campfire cooking and stonecutting, `Smithing { template, base, addition }`
-for `minecraft:smithing`, or `Brewing { input, reagent }` for `minecraft:brewing`. Recipe **types** are not serializers: shaped and shapeless
+smoking, campfire cooking and stonecutting, or `Smithing { template, base, addition }`
+for `minecraft:smithing`. Recipe **types** are not serializers: shaped and shapeless
 files both belong to `minecraft:crafting`, and transform/trim both belong to smithing.
 
 The server uses the same engine matchers and assembled outputs as its menus,
@@ -210,10 +210,6 @@ rule and its current value by namespaced id. Both native and wasm mods can use
 these reads. Saved values and a new world's create-screen choices are installed
 before the first server hook, without firing `game_rule_changed` for loading.
 Level reads use the same store once the requested level exists.
-`ServerHost::game_rule_default(id)` returns the rule's default (what Bukkit calls
-`GameRule#getDefault`) as `Option<GameRuleValue>`, `None` for an unknown id. It ignores
-the current value, so a mod can tell whether a rule was changed. It is not per level:
-there is one server-wide rule store.
 
 `mod_api::GameRuleValue` owns the `Bool(bool)` and `Int(i32)` cases, in that order.
 `level.game_rule(host, id)` returns `Result<Option<GameRuleValue>, LevelReadError>`:
@@ -221,8 +217,7 @@ there is one server-wide rule store.
 means the side or phase cannot read it. `level.game_rules(host)` returns the typed
 result containing every available rule, not an optional list. Use the boolean-key getter for a retained `BoolGameRuleKey`.
 
-`GameRuleDecl` records a mod's rule name, category and `GameRuleDefault`: either `Bool(value)`
-or `Int { default, min, max }`. Category references
+`GameRuleDecl` records a mod's boolean rule name, category and default. Category references
 resolve after all declarations; invalid declarations refuse installation without a partial table.
 
 ## Opaque NBT metadata
@@ -302,19 +297,9 @@ resolve to vanilla or custom named sprite providers without parsing identifiers 
 ## Placement and loot snapshots
 
 `mod_api::PlacementContext` owns the placement inputs, including world-space click
-coordinates and its `source: PlacementSource` (`PlacementSource::Player { yaw, pitch, sneaking }`
-for a player placement, or `PlacementSource::Directional { direction }` for a non-player
-directional placement such as a dispenser). Its `item` is `Option<ItemKey>`: `None` is a
+coordinates and the placer view/flags. Its `item` is `Option<ItemKey>`: `None` is a
 real empty hand, including falling-block placement contexts, not an invented air
-item. Nonempty items resolve through the load-owned item table.
-
-`ItemPart::placement_context` can return a source on the server before replacement is
-resolved. At this point `pos` is `hit_pos` and `replace_clicked` is provisional.
-Return `None` to keep the original source or let another part answer. For example,
-`Some(PlacementSource::Directional { direction: Direction::East })` uses east-facing
-placement rules and fails on a solid target rather than shifting to its neighbour.
-`BlockPart::state_for_placement` sees the selected source and resolved destination.
-The game applies the returned block state.
+item. Nonempty items resolve through the load-owned item table. The game applies the returned block state.
 
 The `snapshots` module owns placement inputs and loot-roll facts. Placement and tool
 items are resolved `ItemKey`s. Loot context entities, damage sources, tools, biome,
@@ -351,11 +336,6 @@ authoritative tags are applied or if the relevant registry mapping is unavailabl
 refused if the runtime cannot allocate a name slot. No lookup stringifies a retained key.
 Block enumeration returns `BlockKey` values, including blocks no mod requested. An unresolved
 member returns `None` for the entire list, not a partial result.
-The other direction, the tags a member is in (`Holder.tags()`), is `tags.item_tags(item_key)`,
-`tags.block_tags(block_key)` and `tags.fluid_tags(fluid_key)`: the tags whose merged members hold
-it, sorted by tag name (`tags.name(tag_key)` gives a key's name back), an empty list for a member of none, and `None` as for the member reads.
-Each call walks that registry's tags, so a mod that asks often (a filter matching `c:ingots/*`)
-caches the answer until the next `tags_updated`.
 The engine `TagRegistry`, `StackData`, `StackView` and `DisplayContext` are not API types.
 
 ## Scoped Parts
@@ -396,16 +376,3 @@ unknown items and empty tags return `Ok(None)`. Result objects retain their
 
 `KeyConflictContext`, `FireworkShape` and `JarInputsError` are API-owned values.
 `JarInputsError` carries owned diagnostics and the original-jar identity.
-
-## Checking an entity type id
-
-`host.entity_type_exists(id)` answers whether `id` is a registered entity type (`EntityType.byString`), with its
-namespace as written: `minecraft:zombie` is in, `zombie` and an unknown id are not. It reads the entity-type registry
-the world loads, so it answers `false` before a world has loaded it. Use it to check configured ids (for example
-whitelist or blacklist entries, which the game drops when unknown) before a mod acts on them.
-
-`host.entity_type_is_enemy(id)` and `host.entity_type_is_animal(id)` answer `instanceof Enemy` and
-`instanceof Animal` for the type's entities, which the type's class decides, not its category: the hoglin is both, the
-zombie horse is in the monster category and only an `Animal`, the shulker and the slime are enemies, the ender dragon is
-one too, fish, dolphins, villagers and golems are neither. A spawn-control mod counts and matches its hostile and
-passive mobs by them. Both read the world's mob types and answer `false` for any other id.

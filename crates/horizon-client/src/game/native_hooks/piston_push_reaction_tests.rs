@@ -168,7 +168,8 @@ fn exercise(
         if client {
             b.client_tick_block_entities(&mut level, &mut ticks);
         } else {
-            b.tick_level_blocks(&mut level, &mut ticks);
+            b.tick_scheduled(&mut level, &mut ticks);
+            b.run_block_events(&mut level, &mut ticks);
             b.tick_block_entities(&mut level, &mut ticks);
         }
     }
@@ -205,7 +206,8 @@ fn exercise(
             if client {
                 b.client_tick_block_entities(&mut level, &mut ticks);
             } else {
-                b.tick_level_blocks(&mut level, &mut ticks);
+                b.tick_scheduled(&mut level, &mut ticks);
+                b.run_block_events(&mut level, &mut ticks);
                 b.tick_block_entities(&mut level, &mut ticks);
             }
         }
@@ -224,7 +226,7 @@ fn exercise(
     }
 }
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn piston_push_reaction_parts_cache_reload_and_replay() {
     const NAME: &str = "game::native_hooks::piston_push_reaction_tests::piston_push_reaction_parts_cache_reload_and_replay";
     const FLAG: &str = "HORIZON_PISTON_REACTION_CASE";
@@ -436,7 +438,7 @@ impl Hooks for PayloadUser {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn piston_push_reaction_real_block_entity_payload_lifecycle() {
     const NAME: &str = "game::native_hooks::piston_push_reaction_tests::piston_push_reaction_real_block_entity_payload_lifecycle";
     const FLAG: &str = "HORIZON_PISTON_PAYLOAD_CASE";
@@ -511,7 +513,6 @@ fn piston_push_reaction_real_block_entity_payload_lifecycle() {
             });
             let mut slots = vec![None; 27];
             slots[4] = Some(ItemStack {
-                stack_id: horizon_core::provenance::StackId::NONE,
                 item: "minecraft:diamond".into(),
                 count: 7,
                 damage: 0,
@@ -648,7 +649,7 @@ impl Hooks for TagUser {
     }
 }
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn piston_push_reaction_client_received_tags_refresh_the_cache() {
     const NAME: &str = "game::native_hooks::piston_push_reaction_tests::piston_push_reaction_client_received_tags_refresh_the_cache";
     if run_fresh_cases(NAME, "HORIZON_PISTON_TAG_CASE", &["client"]) {
@@ -718,7 +719,7 @@ fn piston_push_reaction_client_received_tags_refresh_the_cache() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn piston_push_reaction_position_state_opens_ticks_and_saves() {
     const NAME: &str = "game::native_hooks::piston_push_reaction_tests::piston_push_reaction_position_state_opens_ticks_and_saves";
     const FLAG: &str = "HORIZON_PISTON_POSITION_CASE";
@@ -1129,7 +1130,7 @@ fn piston_push_reaction_position_state_opens_ticks_and_saves() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn piston_push_reaction_unowned_vanilla_data_stays_refused() {
     const NAME: &str = "game::native_hooks::piston_push_reaction_tests::piston_push_reaction_unowned_vanilla_data_stays_refused";
     if run_fresh_cases(NAME, "HORIZON_PISTON_UNOWNED_CASE", &["comparator"]) {

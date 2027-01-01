@@ -1,12 +1,10 @@
 use horizon_perf_format::v1::{
-    Capture, ClientSettings, GameRules, HorizonOptions, Machine, Options, Overhead, Settings, Side,
-    Start, Stop,
+    Capture, GameRules, HorizonOptions, Machine, Options, Overhead, Settings, Side, Start, Stop,
 };
 
 use super::rows::{
-    BuildInfo, ClientSettingsInfo, GameRulesInfo, HorizonOptionsInfo, MachineInfo, MetaRow,
-    ModInfo, OptionsInfo, OverheadInfo, Row, Sections, SettingsInfo, StartInfo, StopInfo,
-    TimingRow,
+    BuildInfo, GameRulesInfo, HorizonOptionsInfo, MachineInfo, MetaRow, ModInfo, OptionsInfo,
+    OverheadInfo, Row, Sections, SettingsInfo, StartInfo, StopInfo, TimingRow,
 };
 use super::{Ctx, QueryError, Reply, fine, num, opt_num};
 use crate::wire::{KindName, SideName, Unit};
@@ -75,7 +73,6 @@ fn start_info(s: &Start) -> StartInfo {
         settings: s.settings.as_ref().map(settings_info),
         game_rules: s.game_rules.as_ref().map(game_rules_info),
         horizon_options: s.horizon_options.as_ref().map(horizon_options_info),
-        client_settings: s.client_settings.as_ref().map(client_settings_info),
         mods: s
             .mods
             .iter()
@@ -138,17 +135,6 @@ fn horizon_options_info(h: &HorizonOptions) -> HorizonOptionsInfo {
     }
 }
 
-fn client_settings_info(c: &ClientSettings) -> ClientSettingsInfo {
-    ClientSettingsInfo {
-        render_distance: c.render_distance,
-        simulation_distance: c.simulation_distance,
-        lod_distance: c.lod_distance,
-        far_detail: c.far_detail.clone(),
-        graphics_preset: c.graphics_preset.clone(),
-        horizon_preset: c.horizon_preset.clone(),
-    }
-}
-
 fn settings_info(s: &Settings) -> SettingsInfo {
     SettingsInfo {
         view_distance: s.view_distance,
@@ -175,7 +161,6 @@ fn overhead_info(o: &Overhead) -> OverheadInfo {
         dropped_samples: o.dropped_samples,
         dropped_messages: o.dropped_messages,
         timeline_stopped_t: opt_num(o.timeline_stopped_t),
-        effective_cpu_hz: opt_num(o.effective_cpu_hz),
     }
 }
 

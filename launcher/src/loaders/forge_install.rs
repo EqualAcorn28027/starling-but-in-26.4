@@ -122,15 +122,12 @@ fn fetch_libraries(
                 .map_err(|e| format!("{url} {e}"))
                 .and_then(|body| write_file(file, &body));
                 if let Err(e) = got {
-                    failed
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .get_or_insert(e);
+                    failed.lock().unwrap().get_or_insert(e);
                 }
             });
         }
     });
-    match failed.into_inner().unwrap_or_else(|e| e.into_inner()) {
+    match failed.into_inner().unwrap() {
         Some(e) => Err(e),
         None => Ok(later),
     }

@@ -11,15 +11,12 @@ use crate::{
 use horizon_core::random::{LegacyRandom, RandomSource};
 use horizon_world::loot::PackOverlay;
 use horizon_world::native_load_context::LoopContext;
-#[cfg(test)]
-mod grindstone_part_tests;
 mod models;
 pub use models::{AnvilResult, EnchantmentRow};
 use serde_json::Value;
 use std::{collections::HashSet, fs, path::Path, sync::Arc};
 
 /// Everything the workstation menus read, loaded once with the resources.
-#[derive(Clone)]
 pub struct StationData {
     /// The same registry `Items` carries (`Items::enchantments`).
     pub enchantments: std::sync::Arc<Enchantments>,
@@ -59,15 +56,7 @@ impl StationData {
             enchantments: std::sync::Arc::clone(&items.enchantments),
             recipes: StationRecipes::from_sources(root, items, sources),
             brewing: {
-                // The stand brews from the same resolved files as the typed
-                // snapshots, so a mod kind's load answer and component rules
-                // mean the same in both.
-                let resolved: Vec<(String, Value)> = sources
-                    .recipes
-                    .iter()
-                    .map(|recipe| (recipe.name.clone(), (*recipe.resolved).clone()))
-                    .collect();
-                let mut brewing = crate::brewing::Brewing::from_sources(resolved, items);
+                let mut brewing = crate::brewing::Brewing::load(root, items, overlay);
                 let added = |key| sources.property_additions.get(key).into_iter().flatten();
                 brewing.reagents.extend(added("brewing_reagent").cloned());
                 brewing.inputs.extend(added("brewing_input").cloned());
@@ -75,7 +64,7 @@ impl StationData {
             },
             trades: crate::merchant::Trades::load(root, overlay),
             professions: Arc::new(crate::mobs::villager::ResolvedProfessions::vanilla()),
-            banners: crate::banner::Banners::load_with_overlay(root, overlay, defaults),
+            banners: crate::banner::Banners::load(root, defaults),
             recipe_index: crate::recipe_book::RecipeIndex::from_recipes(recipes),
         }
     }
@@ -243,29 +232,6 @@ pub fn max_damage(items: &Items, stack: &ItemStack) -> i32 {
 fn damage_value(items: &Items, stack: &ItemStack) -> i32 {
     (stack.damage.min(i32::MAX as u32) as i32).clamp(0, max_damage(items, stack).max(0))
 }
-/// `ItemStack.isDamaged`: `isDamageableItem` and a clamped damage above zero.
-/// A patch removing `minecraft:damage` or `minecraft:max_damage` (or adding
-/// `minecraft:unbreakable`, which `is_damageable` already refuses) leaves the
-/// stack undamaged whatever its stored damage field says, and a patched
-/// `minecraft:max_damage` of zero clamps the damage to zero.
-pub fn is_damaged(items: &Items, stack: &ItemStack) -> bool {
-    if stack.data().is_some_and(|d| {
-        d.other("!minecraft:damage").is_some() || d.other("!minecraft:max_damage").is_some()
-    }) {
-        return false;
-    }
-    is_damageable(items, stack) && damage_value(items, stack) > 0
-}
-/// The `item.durability` line of an advanced tooltip (`ItemStack.addDetailsToTooltip`):
-/// `getMaxDamage - getDamageValue` and `getMaxDamage` of a damaged stack, from
-/// the stack's own `max_damage` rather than its item's.
-pub fn durability(items: &Items, stack: &ItemStack) -> Option<(i32, i32)> {
-    let damage = damage_value(items, stack);
-    is_damaged(items, stack).then(|| {
-        let max = max_damage(items, stack);
-        (max - damage, max)
-    })
-}
 /// `ItemStack.setDamageValue`: stored clamped to `[0, max_damage]`.
 fn set_damage_value(items: &Items, stack: &mut ItemStack, damage: i32) {
     stack.damage = damage.clamp(0, max_damage(items, stack).max(0)) as u32;
@@ -317,86 +283,46 @@ fn can_store_enchantments(stack: &ItemStack) -> bool {
 pub fn increased_repair_cost(cost: u32) -> u32 {
     (u64::from(cost) * 2 + 1).min(i32::MAX as u64) as u32
 }
-/// A written name component (`custom_name` / `item_name`) as text, retaining
-/// the component as written: selector, score and nbt contents keep their form
-/// (the source `Text::from` retains) instead of decoding to a literal or to
-/// empty, as `component::name_text`'s renderer decode does. A plain string
-/// keeps its legacy formatting, as `name_text` reads it.
-fn written_name_text(component: &horizon_core::nbt::Tag) -> crate::text::Text {
-    match component {
-        horizon_core::nbt::Tag::String(s) => {
-            crate::text::Text::untrusted_legacy(&s.to_string_lossy())
-        }
-        t => crate::text::Text::from(crate::scoreboard::tag_to_json(t)),
+/// `ItemStack.getHoverName`: the custom name, a potion's or tipped arrow's
+/// contents, a written book's title, the `item_name` component, else the
+/// item's or head owner's name.
+pub fn hover_name(names: &crate::creative::Names, stack: &ItemStack) -> String {
+    if let Some(name) = stack.custom_name() {
+        return name;
     }
-}
-/// `ItemStack.getHoverName` as a text component, in vanilla order:
-/// 1. `minecraft:custom_name` as written (no rarity colour or italics),
-/// 2. `WrittenBookItem.getName`: a non-blank written book title,
-/// 3. `Item.getName` overrides: potion/tipped-arrow contents, shield base colour,
-///    lodestone compass, player head owner,
-/// 4. `minecraft:item_name` (or empty when removed with `!minecraft:item_name`),
-/// 5. ominous banner's name,
-/// 6. the item's default `minecraft:item_name` / description key as a translatable.
-pub fn hover_name_text(names: &crate::creative::Names, stack: &ItemStack) -> crate::text::Text {
-    if let Some(component) = stack.data().and_then(|d| d.custom_name.as_ref()) {
-        return written_name_text(component);
+    if let Some(key) = crate::brewing::contents_name_key(stack) {
+        return names
+            .display_get(&key)
+            .unwrap_or_else(|| names.display_item(&stack.item));
     }
-    // `WrittenBookItem.getName`: a non-blank title beats `item_name`.
     if let Some(title) = stack
         .data()
         .and_then(|d| d.written.as_ref())
         .map(|w| w.title.as_str())
-        .filter(|t| !horizon_core::java_character::is_blank(t))
+        .filter(|t| !t.trim().is_empty())
     {
-        return crate::text::Text::literal(title);
+        return title.to_owned();
     }
-    // `PotionItem.getName` / `TippedArrowItem.getName`: contents name beats `item_name`.
-    if let Some(key) = crate::brewing::contents_name_key(stack) {
-        return crate::text::Text::translate(&key, &[]);
-    }
-    // `ShieldItem.getName`: a shield's base colour names it over `item_name`.
-    if &*stack.item == "minecraft:shield"
-        && let Some(color) = stack.data().and_then(|d| d.base_color.as_deref())
-    {
-        return crate::text::Text::translate(&format!("item.minecraft.shield.{color}"), &[]);
-    }
-    // `CompassItem.getName`: a lodestone tracker names it over `item_name`.
-    if &*stack.item == "minecraft:compass"
-        && stack
-            .data()
-            .is_some_and(|d| d.other("minecraft:lodestone_tracker").is_some())
-    {
-        return crate::text::Text::translate("item.minecraft.lodestone_compass", &[]);
-    }
-    // `PlayerHeadItem.getName`: a profile's name, else the item name.
     if let Some(head) = crate::item_tooltip::player_head_name(stack) {
-        return head.text();
+        // `PlayerHeadItem.getName`: a profile's name, else the item name.
+        return head.title(&|key| names.display_get(key));
     }
-    // `Item.getName`: `getOrDefault(ITEM_NAME, EMPTY)`.
-    if let Some(component) = stack.data().and_then(|d| d.other("minecraft:item_name")) {
-        return written_name_text(component);
+    if let Some(name) = stack.item_name() {
+        return name;
     }
     if stack
         .data()
         .is_some_and(|d| d.other("!minecraft:item_name").is_some())
     {
-        return crate::text::Text::empty();
+        // `Item.getName` is `getOrDefault(ITEM_NAME, EMPTY)`.
+        return String::new();
     }
     if stack.data().is_some_and(|d| d.ominous_banner) {
-        return crate::text::Text::translate("block.minecraft.ominous_banner", &[]);
+        return names
+            .display_get("block.minecraft.ominous_banner")
+            .unwrap_or_else(|| "Ominous Banner".to_owned());
     }
-    names.default_item_text(&stack.item)
-}
-/// `ItemStack.getHoverName`: plain text rendered from [`hover_name_text`].
-pub fn hover_name(names: &crate::creative::Names, stack: &ItemStack) -> String {
-    if crate::lang::current().is_some() {
-        hover_name_text(names, stack).plain()
-    } else if let Some(lang) = names.fallback_language() {
-        crate::lang::scoped_arc(lang, || hover_name_text(names, stack).plain())
-    } else {
-        hover_name_text(names, stack).plain()
-    }
+    names.display_item(&stack.item)
 }
 /// `AnvilMenu.createResult`. `name` is the rename box text (None = untouched).
 pub fn anvil_result(
@@ -502,7 +428,7 @@ pub fn anvil_result(
         }
     }
     match name {
-        Some(n) if !horizon_core::java_character::is_blank(n) => {
+        Some(n) if !n.trim().is_empty() => {
             if n != hover_name {
                 naming_cost = 1;
                 price += 1;
@@ -560,37 +486,30 @@ pub fn anvil_result(
 
 /// `ItemStack.getMaxStackSize`: the stack's `MAX_STACK_SIZE` component (a
 /// removed one is vanilla's default of 1), else the item's default.
-fn max_stack_size(context: &LoopContext, items: &Items, stack: &ItemStack) -> u32 {
-    crate::menu::item_max_stack(Some(context), items, stack)
+fn max_stack_size(items: &Items, stack: &ItemStack) -> u32 {
+    crate::menu::item_max_stack(items, stack)
 }
-/// `GrindstoneMenu` slot filter: damageable or enchanted, with the damageable test
-/// `ItemStack.canGrindstoneRepair`'s ([`can_grindstone_repair`]).
+/// `GrindstoneMenu` slot filter: damageable or enchanted, the damage as the parts of the
+/// stack's item answer `can_grindstone_repair`.
 pub fn grindstone_accepts(context: &LoopContext, items: &Items, stack: &ItemStack) -> bool {
-    stack.has_any_enchantments() || can_grindstone_repair(context, items, stack)
+    can_grindstone_repair(context, items, stack) || stack.has_any_enchantments()
 }
-/// `ItemStack.canGrindstoneRepair`: vanilla's answer, whether the stack is damageable, then
-/// the parts of its item (`ItemPart::can_grindstone_repair`). An item with no such part keeps
-/// vanilla's answer at the cost of one table lookup.
+/// `IItemExtension.canGrindstoneRepair`: whether the grindstone repairs `stack` as a damageable
+/// item, `isDamageableItem` unless the parts of its item answer otherwise.
 pub fn can_grindstone_repair(context: &LoopContext, items: &Items, stack: &ItemStack) -> bool {
     let mut can_repair = is_damageable(items, stack);
-    crate::native_client_hooks::can_grindstone_repair(context, stack, &mut can_repair);
+    native_can_grindstone_repair(context, stack, &mut can_repair);
     can_repair
 }
-/// Whether the grindstone repairs `stack` as a damageable item
-/// (`IItemExtension.canGrindstoneRepair`) is being decided: `can_repair` starts with vanilla's
-/// answer and the parts of the stack's item may change it. Asked inside the grindstone menu on
-/// both sides.
+/// The parts of `stack`'s item answer whether the grindstone repairs it: `can_repair` arrives
+/// with `isDamageableItem` and leaves with their answer.
 #[inline(never)]
 pub fn native_can_grindstone_repair(
     context: &LoopContext,
-    stack: &mod_api::ItemStack,
+    stack: &ItemStack,
     can_repair: &mut bool,
 ) {
-    mod_api::dispatch_can_grindstone_repair(
-        &horizon_client_render::api_context::LoopReader(context).context(),
-        stack,
-        can_repair,
-    );
+    crate::native_client_hooks::can_grindstone_repair(context, stack, can_repair);
 }
 fn remove_non_curses(e: &Enchantments, mut item: ItemStack) -> ItemStack {
     let kept: Levels = item
@@ -619,8 +538,7 @@ fn remove_non_curses(e: &Enchantments, mut item: ItemStack) -> ItemStack {
     item.tidy();
     item
 }
-/// `GrindstoneMenu.computeResult`. `context` is the loop the menu runs in, which
-/// `can_grindstone_repair` is given.
+/// `GrindstoneMenu.computeResult`.
 pub fn grindstone_result(
     context: &LoopContext,
     e: &Enchantments,
@@ -645,7 +563,7 @@ pub fn grindstone_result(
                 + durability * 5 / 100;
             let mut count = 1;
             if !can_grindstone_repair(context, items, a) {
-                let stack_max = max_stack_size(context, items, a);
+                let stack_max = max_stack_size(items, a);
                 if stack_max < 2 || a != b {
                     return None;
                 }
@@ -738,41 +656,15 @@ pub enum Smithing {
 }
 #[derive(Clone, Debug)]
 pub struct Stonecutting {
-    /// Empty for a choice a client read from a server's packet.
     pub id: String,
     pub input: Ingredient,
     pub result: ItemStack,
-    /// A server's choice whose input names an item tag before this client
-    /// received the server's item tags: it lists for no input until they come.
-    pub waiting: bool,
 }
 /// One canonical parse shared by the station tables and the mod recipe view.
 #[derive(Clone, Debug)]
 pub(crate) enum ParsedStationRecipe {
     Smithing(Smithing),
     Stonecutting(Stonecutting),
-    Brewing {
-        input: crate::crafting::PotionIngredient,
-        reagent: crate::crafting::PotionIngredient,
-        result: ItemStack,
-    },
-}
-/// One `PotionIngredient` file object, as the brewing loader reads it: the
-/// `item` ingredient and the `potion_contents.potions` filter, if any.
-fn potion_ingredient(v: &Value, items: &Items) -> Option<crate::crafting::PotionIngredient> {
-    let potions = match &v["potion_contents"]["potions"] {
-        Value::String(s) => Some(vec![crate::crafting::qualified(s)]),
-        Value::Array(a) => Some(
-            a.iter()
-                .filter_map(|x| x.as_str().map(crate::crafting::qualified))
-                .collect(),
-        ),
-        _ => None,
-    };
-    Some(crate::crafting::PotionIngredient {
-        ingredient: Ingredient::parse(&v["item"], items)?,
-        potions,
-    })
 }
 impl ParsedStationRecipe {
     pub(crate) fn parse(id: String, v: &Value, items: &Items) -> Option<Self> {
@@ -819,18 +711,7 @@ impl ParsedStationRecipe {
                 id,
                 input: Ingredient::parse(&v["ingredient"], items)?,
                 result: crate::crafting::Template::parse(&v["result"])?.create(),
-                waiting: false,
             })),
-            // `BrewingRecipe`'s codec: `input`/`reagent` are
-            // `PotionIngredient`s (`item` plus an optional `potion_contents`
-            // predicate) and `output` an `ItemStackTemplate`.
-            "minecraft:brewing" => Some(Self::Brewing {
-                input: potion_ingredient(&v["input"], items)?,
-                reagent: potion_ingredient(&v["reagent"], items)?,
-                // `recipe_result` requires the template's item; an empty
-                // `output` fails the file instead of publishing an air result.
-                result: crate::crafting::recipe_result(&v["output"])?,
-            }),
             _ => None,
         }
     }
@@ -865,19 +746,10 @@ impl ParsedStationRecipe {
                 addition: addition.clone(),
                 pattern: pattern.clone(),
             },
-            Self::Brewing {
-                input,
-                reagent,
-                result,
-            } => crate::crafting::RecipeRule::Brewing {
-                input: input.clone(),
-                reagent: reagent.clone(),
-                result: result.clone(),
-            },
         }
     }
 }
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct StationRecipes {
     pub smithing: Vec<Smithing>,
     /// Sorted by recipe id, the registry order vanilla lists them in.
@@ -888,8 +760,6 @@ pub struct StationRecipes {
     /// addition).
     smithing_additions: [HashSet<String>; 3],
     item_limits: std::collections::HashMap<Arc<str>, (u32, u32)>,
-    /// `Items::component_defaults`, which an assembled result's patch leaves out.
-    prototypes: Arc<std::collections::HashMap<String, horizon_core::nbt::Compound>>,
 }
 impl StationRecipes {
     pub fn load(
@@ -916,8 +786,6 @@ impl StationRecipes {
                     stonecutting.push(recipe.clone())
                 }
                 ParsedStationRecipe::Stonecutting(_) => {}
-                // The brewing stand's table is `StationData::brewing`'s own load.
-                ParsedStationRecipe::Brewing { .. } => {}
             }
         }
         let mut trim_materials = Vec::new();
@@ -961,7 +829,6 @@ impl StationRecipes {
                 .iter()
                 .map(|(id, info)| (id.clone(), (info.max_stack, info.max_damage)))
                 .collect(),
-            prototypes: items.component_defaults.clone(),
             smithing_additions: [
                 added("smithing_template"),
                 added("smithing_base"),
@@ -1064,14 +931,7 @@ impl StationRecipes {
                         && b.test_in(context, base)
                         && optional_matches(a, addition)
                     {
-                        // `applyComponents` keeps no value equal to the prototype.
-                        let mut output = result.over(base, 0);
-                        if base.count == 1 && output.count == 1 {
-                            output.stack_id = base.stack_id;
-                        }
-                        if let Some(prototype) = self.prototypes.get(&*output.item) {
-                            item_data::drop_prototype_values(&mut output, prototype);
-                        }
+                        let output = result.over(base, 0);
                         let (mut max_stack, mut max_damage) = self
                             .item_limits
                             .get(&output.item)
@@ -1203,9 +1063,9 @@ mod tests {
     use crate::enchant::tests::{sample, sample_items};
     use horizon_core::nbt::Tag;
 
-    /// The loop a menu under test runs in: no mods, so every part keeps vanilla's answer.
-    fn context() -> &'static LoopContext {
-        crate::test_resources::server_loop_context()
+    /// A server's loop context, as the grindstone's menu gives its rules.
+    fn loop_context() -> Arc<LoopContext> {
+        crate::test_resources::loop_context(horizon_world::native_load_context::LoopSide::Server)
     }
 
     fn sword(ench: &[(&str, u32)]) -> ItemStack {
@@ -1287,14 +1147,17 @@ mod tests {
             book
         };
         let one = enchanted_book(Some(Tag::Int(1)));
-        assert!(grindstone_result(context(), &e, &items, Some(&one), Some(&one)).is_none());
+        assert!(grindstone_result(&loop_context(), &e, &items, Some(&one), Some(&one)).is_none());
         // A removed component is vanilla's default of one, not the item's 64.
         let removed = enchanted_book(None);
-        assert!(grindstone_result(context(), &e, &items, Some(&removed), Some(&removed)).is_none());
+        assert!(
+            grindstone_result(&loop_context(), &e, &items, Some(&removed), Some(&removed))
+                .is_none()
+        );
         // Two plain books still combine to a count of two.
         let mut book = ItemStack::new("minecraft:book", 1);
         book.enchant("minecraft:sharpness", 1);
-        let out = grindstone_result(context(), &e, &items, Some(&book), Some(&book)).unwrap();
+        let out = grindstone_result(&loop_context(), &e, &items, Some(&book), Some(&book)).unwrap();
         assert_eq!(out.count, 2);
         assert!(!out.has_any_enchantments());
     }
@@ -1467,7 +1330,7 @@ mod tests {
         let items = sample_items();
         let a = worn("minecraft:diamond_sword", 100, 90);
         let b = worn("minecraft:diamond_sword", 200, 190);
-        let out = grindstone_result(context(), &e, &items, Some(&a), Some(&b)).unwrap();
+        let out = grindstone_result(&loop_context(), &e, &items, Some(&a), Some(&b)).unwrap();
         assert_eq!(
             out.data().unwrap().other("minecraft:max_damage"),
             Some(&horizon_core::nbt::Tag::Int(200))
@@ -1498,7 +1361,7 @@ mod tests {
         a.damage = 819;
         let mut b = ItemStack::new("minecraft:diamond_sword", 1);
         b.damage = 602;
-        let out = grindstone_result(context(), &e, &items, Some(&a), Some(&b)).unwrap();
+        let out = grindstone_result(&loop_context(), &e, &items, Some(&a), Some(&b)).unwrap();
         assert_eq!(
             out.data().and_then(|d| d.other("minecraft:max_damage")),
             None
@@ -1507,7 +1370,7 @@ mod tests {
         assert_eq!(out.damage, 0);
         // A larger patched MAX_DAMAGE on the second stack still wins and is written.
         let b = worn("minecraft:diamond_sword", 2000, 1990);
-        let out = grindstone_result(context(), &e, &items, Some(&a), Some(&b)).unwrap();
+        let out = grindstone_result(&loop_context(), &e, &items, Some(&a), Some(&b)).unwrap();
         assert_eq!(
             out.data().unwrap().other("minecraft:max_damage"),
             Some(&horizon_core::nbt::Tag::Int(2000))
@@ -1624,30 +1487,6 @@ mod tests {
             apply_enchantment(&e, &items, 99, 2, 30, &ItemStack::new("minecraft:book", 1)).unwrap();
         assert_eq!(&*books.item, "minecraft:enchanted_book");
         assert!(!books.stored_enchantments().is_empty());
-    }
-
-    #[test]
-    fn provenance_anvil_and_grindstone_preserve_the_base_sword() {
-        let enchantments = sample();
-        let items = sample_items();
-        let mut base = sword(&[("minecraft:sharpness", 2)]);
-        base.stack_id = horizon_core::provenance::StackId::from_raw(123);
-        let enchanted = anvil_result(
-            &enchantments,
-            &items,
-            Some(&base),
-            Some(&book(&[("minecraft:sharpness", 2)])),
-            None,
-            "Diamond Sword",
-            false,
-        )
-        .result
-        .unwrap();
-        assert!(enchanted.stack_id.same_id(base.stack_id));
-        let cleaned =
-            grindstone_result(context(), &enchantments, &items, Some(&enchanted), None).unwrap();
-        assert!(cleaned.stack_id.same_id(base.stack_id));
-        assert!(cleaned.enchantments().is_empty());
     }
 
     #[test]
@@ -1884,91 +1723,6 @@ mod tests {
             Some(Tag::compound(Vec::<(&str, Tag)>::new())),
         );
         assert_eq!(hover_name(&crate::creative::Names::default(), &sword), "");
-        assert_eq!(
-            hover_name_text(&crate::creative::Names::default(), &sword).plain(),
-            ""
-        );
-    }
-
-    /// `hover_name_text` returns vanilla components in vanilla order, choosing
-    /// `block.*` vs `item.*` without consulting any language file.
-    #[test]
-    fn hover_name_text_returns_vanilla_components_language_independently() {
-        let names = crate::creative::Names::default()
-            .with_item_defaults(std::iter::empty(), ["minecraft:stone"]);
-        let stack = |snbt: &str| item_data::parse_stack(snbt).unwrap().unwrap();
-        let json = |s: &ItemStack| hover_name_text(&names, s).component();
-
-        let renamed = stack(
-            r#"{id:"minecraft:diamond_sword",count:1,components:{"minecraft:custom_name":{text:"Blade",color:"gold"}}}"#,
-        );
-        assert_eq!(
-            json(&renamed),
-            serde_json::json!({"text": "Blade", "color": "gold"}),
-            "custom name keeps its style with no italic added"
-        );
-
-        let potion = stack(
-            r#"{id:"minecraft:potion",count:1,components:{"minecraft:potion_contents":{potion:"minecraft:strong_healing"}}}"#,
-        );
-        assert_eq!(
-            json(&potion),
-            serde_json::json!({"translate": "item.minecraft.potion.effect.healing"}),
-            "potion returns a translatable key, not a resolved string"
-        );
-
-        let book = stack(
-            r#"{id:"minecraft:written_book",count:1,components:{"minecraft:written_book_content":{title:"Log",author:"A"}}}"#,
-        );
-        assert_eq!(json(&book), serde_json::json!({"text": "Log"}));
-
-        let blank_book = stack(
-            r#"{id:"minecraft:written_book",count:1,components:{"minecraft:written_book_content":{title:"  ",author:"A"}}}"#,
-        );
-        assert_eq!(
-            json(&blank_book),
-            serde_json::json!({"translate": "item.minecraft.written_book"})
-        );
-
-        let stone = stack(r#"{id:"minecraft:stone",count:1}"#);
-        assert_eq!(
-            json(&stone),
-            serde_json::json!({"translate": "block.minecraft.stone"}),
-            "block item uses block.* from block registry even with empty language map"
-        );
-
-        let diamond = stack(r#"{id:"minecraft:diamond",count:1}"#);
-        assert_eq!(
-            json(&diamond),
-            serde_json::json!({"translate": "item.minecraft.diamond"})
-        );
-
-        // Selector and score contents keep their written form instead of
-        // decoding to a literal or to empty.
-        let selector = stack(
-            r#"{id:"minecraft:stick",count:1,components:{"minecraft:custom_name":{selector:"@a"}}}"#,
-        );
-        assert_eq!(json(&selector), serde_json::json!({"selector": "@a"}));
-
-        let scored = stack(
-            r##"{id:"minecraft:stick",count:1,components:{"minecraft:item_name":{score:{name:"#hover",objective:"points"}}}}"##,
-        );
-        assert_eq!(
-            json(&scored),
-            serde_json::json!({"score": {"name": "#hover", "objective": "points"}})
-        );
-
-        // A known prototype whose `item_name` was removed reads empty, not
-        // the description-key fallback (which serves callers with no
-        // prototype data, as `diamond` above shows).
-        let diamond_id = "minecraft:diamond".to_owned();
-        let diamond_proto = serde_json::json!({"minecraft:max_stack_size": 64});
-        let unnamed = crate::creative::Names::default()
-            .with_item_defaults([(&diamond_id, &diamond_proto)], std::iter::empty::<&str>());
-        assert_eq!(
-            hover_name_text(&unnamed, &diamond).component(),
-            serde_json::json!({"text": ""})
-        );
     }
 
     /// Grindstone: transmuting an empty enchanted book to a book drops the
@@ -1983,7 +1737,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        let out = grindstone_result(context(), &e, &items, Some(&book), None).unwrap();
+        let out = grindstone_result(&loop_context(), &e, &items, Some(&book), None).unwrap();
         assert_eq!(&*out.item, "minecraft:book");
         assert_eq!(out.enchantment_level("minecraft:sharpness"), 1);
         assert!(
@@ -2004,7 +1758,7 @@ mod tests {
             "!minecraft:repair_cost",
             Some(Tag::compound(Vec::<(&str, Tag)>::new())),
         );
-        let out = grindstone_result(context(), &e, &items, Some(&book), None).unwrap();
+        let out = grindstone_result(&loop_context(), &e, &items, Some(&book), None).unwrap();
         assert_eq!(out.repair_cost(), 0);
         assert!(
             out.data()
@@ -2206,12 +1960,12 @@ mod tests {
         let e = sample();
         let items = sample_items();
         let s = sword(&[("minecraft:sharpness", 3)]);
-        let out = grindstone_result(context(), &e, &items, Some(&s), None).unwrap();
+        let out = grindstone_result(&loop_context(), &e, &items, Some(&s), None).unwrap();
         assert!(out.enchantments().is_empty());
         assert_eq!(out.repair_cost(), 0);
         assert!(out.extra.is_none());
         let b = grindstone_result(
-            context(),
+            &loop_context(),
             &e,
             &items,
             None,
@@ -2219,7 +1973,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(&*b.item, "minecraft:book");
-        assert!(grindstone_result(context(), &e, &items, Some(&sword(&[])), None).is_none());
+        assert!(grindstone_result(&loop_context(), &e, &items, Some(&sword(&[])), None).is_none());
         let mut r = LegacyRandom::new(5);
         // min cost of Sharpness III = 23; ceil(23/2)=12 -> 12..23.
         let xp = grindstone_experience(&e, &mut r, Some(&s), None);
@@ -2242,43 +1996,19 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert!(grindstone_result(context(), &e, &items, Some(&zero), Some(&plain)).is_none());
-        let out =
-            grindstone_result(context(), &e, &items, Some(&zero), Some(&zero.clone())).unwrap();
+        assert!(
+            grindstone_result(&loop_context(), &e, &items, Some(&zero), Some(&plain)).is_none()
+        );
+        let out = grindstone_result(
+            &loop_context(),
+            &e,
+            &items,
+            Some(&zero),
+            Some(&zero.clone()),
+        )
+        .unwrap();
         assert_eq!(out.count, 2);
         assert!(!out.has_any_enchantments());
-    }
-
-    /// `/give @s minecraft:diamond_sword[max_damage=800,damage=300]` lists
-    /// 500 / 800, not the sword's own 1261 / 1561.
-    #[test]
-    fn the_durability_line_uses_the_stacks_max_damage() {
-        let root = std::env::temp_dir().join(format!("horizon-durability-{}", std::process::id()));
-        fs::create_dir_all(&root).unwrap();
-        fs::write(
-            root.join("items.json"),
-            r#"{"minecraft:diamond_sword":{"minecraft:max_stack_size":1,"minecraft:max_damage":1561,"minecraft:damage":0}}"#,
-        )
-        .unwrap();
-        let items = Items::catalog(
-            &root,
-            &PackOverlay::NONE,
-            &horizon_world::item_defaults::read(&root).unwrap(),
-        )
-        .unwrap();
-        let give = |components: &str| {
-            let snbt =
-                format!(r#"{{id:"minecraft:diamond_sword",count:1,components:{components}}}"#);
-            item_data::parse_stack(&snbt).unwrap().unwrap()
-        };
-        let patched = give(r#"{"minecraft:max_damage":800,"minecraft:damage":300}"#);
-        assert_eq!(durability(&items, &patched), Some((500, 800)));
-        let plain = give(r#"{"minecraft:damage":300}"#);
-        assert_eq!(durability(&items, &plain), Some((1261, 1561)));
-        // Not damaged, or unbreakable: no line.
-        assert_eq!(durability(&items, &give("{}")), None);
-        let unbreakable = give(r#"{"minecraft:damage":300,"minecraft:unbreakable":{}}"#);
-        assert_eq!(durability(&items, &unbreakable), None);
     }
 
     /// `ItemStack.isDamageableItem` asks for the DAMAGE component too, so a
@@ -2320,9 +2050,12 @@ mod tests {
         // `/give @s minecraft:stick[minecraft:max_damage=10,minecraft:max_stack_size=1]`
         let patched = stick(r#"{"minecraft:max_damage":10,"minecraft:max_stack_size":1}"#);
         assert_eq!(patched.damage, 0);
-        assert!(!grindstone_accepts(context(), &items, &patched));
+        assert!(!grindstone_accepts(&loop_context(), &items, &patched));
         // Two of them are not one "repaired" stick.
-        assert!(grindstone_result(context(), &e, &items, Some(&patched), Some(&patched)).is_none());
+        assert!(
+            grindstone_result(&loop_context(), &e, &items, Some(&patched), Some(&patched))
+                .is_none()
+        );
         // The anvil's combine gate refuses a non-damageable stack
         // (`AnvilMenu.java:151`), so its enchantments do not merge either.
         let (a, b) = (sharp(patched.clone()), sharp(patched.clone()));
@@ -2335,10 +2068,16 @@ mod tests {
         let explicit = stick(
             r#"{"minecraft:max_damage":10,"minecraft:max_stack_size":1,"minecraft:damage":0}"#,
         );
-        assert!(grindstone_accepts(context(), &items, &explicit));
+        assert!(grindstone_accepts(&loop_context(), &items, &explicit));
         // So the grindstone merges two into one and the anvil combines them.
-        let merged =
-            grindstone_result(context(), &e, &items, Some(&explicit), Some(&explicit)).unwrap();
+        let merged = grindstone_result(
+            &loop_context(),
+            &e,
+            &items,
+            Some(&explicit),
+            Some(&explicit),
+        )
+        .unwrap();
         assert_eq!((merged.count, merged.damage), (1, 0));
         let (a, b) = (sharp(explicit.clone()), sharp(explicit.clone()));
         assert_eq!(
@@ -2351,17 +2090,17 @@ mod tests {
         let sword = item_data::parse_stack(r#"{id:"minecraft:diamond_sword",count:1}"#)
             .unwrap()
             .unwrap();
-        assert!(grindstone_accepts(context(), &items, &sword));
+        assert!(grindstone_accepts(&loop_context(), &items, &sword));
         let mut removed = sword.clone();
         removed.data_mut().set_other(
             "!minecraft:damage",
             Some(Tag::compound(Vec::<(&str, Tag)>::new())),
         );
-        assert!(!grindstone_accepts(context(), &items, &removed));
+        assert!(!grindstone_accepts(&loop_context(), &items, &removed));
         // An enchanted book is accepted for its enchantments, not its damage.
         let mut book = ItemStack::new("minecraft:enchanted_book", 1);
         book.enchant("minecraft:sharpness", 1);
-        assert!(grindstone_accepts(context(), &items, &book));
+        assert!(grindstone_accepts(&loop_context(), &items, &book));
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -2381,24 +2120,7 @@ mod tests {
     }
 
     #[test]
-    fn brewing_empty_output_fails_the_parse() {
-        let items = Items::for_tests(Default::default());
-        let json = serde_json::json!({"type":"minecraft:brewing","input":{"item":"minecraft:potion"},"reagent":{"item":"minecraft:nether_wart"},"output":{}});
-        assert!(ParsedStationRecipe::parse("test:brew".into(), &json, &items).is_none());
-        let json = serde_json::json!({"type":"minecraft:brewing","input":{"item":"minecraft:potion"},"reagent":{"item":"minecraft:nether_wart"},"output":{"id":"minecraft:potion","count":2,"components":{"minecraft:potion_contents":{"potion":"minecraft:awkward"}}}});
-        let rule = ParsedStationRecipe::parse("test:brew".into(), &json, &items)
-            .unwrap()
-            .rule();
-        let crate::crafting::RecipeRule::Brewing { result, .. } = rule else {
-            panic!("wrong rule")
-        };
-        assert_eq!(result.item.as_ref(), "minecraft:potion");
-        assert_eq!(result.count, 2);
-        assert_eq!(result.potion(), Some("minecraft:awkward"));
-    }
-
-    #[test]
-    fn provenance_smithing_transform_omitted_slots_match_empty_and_preserve_identity() {
+    fn smithing_transform_omitted_slots_match_empty() {
         let items = Items::for_tests(Default::default());
         let json = serde_json::json!({"type":"minecraft:smithing_transform","base":"minecraft:stone","result":"minecraft:diamond"});
         let parsed = ParsedStationRecipe::parse("test:smith".into(), &json, &items).unwrap();
@@ -2417,15 +2139,14 @@ mod tests {
             smithing: vec![recipe],
             ..Default::default()
         };
-        let mut base = ItemStack::new("minecraft:stone", 1);
-        base.stack_id = horizon_core::provenance::StackId::from_raw(123);
+        let base = ItemStack::new("minecraft:stone", 1);
         let ench = Enchantments::default();
         let ctx = crate::test_resources::server_loop_context();
-        let output = stations
-            .smithing_result(ctx, &ench, None, Some(&base), None)
-            .unwrap();
-        assert_eq!(&*output.item, "minecraft:diamond");
-        assert!(output.stack_id.same_id(base.stack_id));
+        assert!(
+            stations
+                .smithing_result(ctx, &ench, None, Some(&base), None)
+                .is_some()
+        );
         assert!(
             stations
                 .smithing_result(ctx, &ench, Some(&base), Some(&base), None)
@@ -2571,7 +2292,6 @@ mod tests {
             brewing: &brewing,
             banners: &banners,
             station_recipes: &stations,
-            stonecutting: None,
             enchantments: &e,
             names: &names,
             trade: None,
@@ -2580,7 +2300,6 @@ mod tests {
             can_equip: None,
             known_recipes: None,
             slot_rules: None,
-            item_names: None,
         };
         let mut menu = menu::Menu::new(menu::Kind::Smithing);
         menu.set_slot(&env, 1, Some(base));

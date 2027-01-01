@@ -1,17 +1,16 @@
 //! Validated flat packages and launcher-owned horizon-mixins input.
 use super::{Bundle, MANIFEST};
-use horizon_platform::mod_package::mod_surface::uses::USES_FILE;
-use horizon_platform::mod_package::{manifest, Package};
+use horizon_mod_package::mod_surface::uses::USES_FILE;
+use horizon_mod_package::{manifest, Package};
 use std::{fs, path::Path};
 
-type Files = std::collections::BTreeMap<String, Vec<u8>>;
-
 pub(super) fn read(dir: &Path) -> Result<Option<Bundle>, String> {
-    Ok(read_files(dir)?.map(|(bundle, _)| bundle))
-}
-
-fn read_files(dir: &Path) -> Result<Option<(Bundle, Files)>, String> {
-    for old in manifest::LEGACY_PATHS {
+    for old in [
+        "horizon-native.json",
+        "horizon-mixin.toml",
+        "native",
+        "rust",
+    ] {
         if dir.join(old).exists() {
             return Err(format!("{}: unsupported package path {old}", dir.display()));
         }
@@ -20,7 +19,9 @@ fn read_files(dir: &Path) -> Result<Option<(Bundle, Files)>, String> {
         return Ok(None);
     }
     let package = Package::read(dir)?;
-    if package.manifest.native.is_none() {
+    if package.manifest.native.is_none()
+        && (package.manifest.wasm.is_none() || package.manifest.inject.is_empty())
+    {
         return Ok(None);
     }
     if let Some(state) = package
@@ -34,12 +35,11 @@ fn read_files(dir: &Path) -> Result<Option<(Bundle, Files)>, String> {
             &[("mod", &package.manifest.id), ("state", &state.id)],
         ));
     }
-    let files = package.directory_files(dir)?;
-    let bundle = Bundle {
+    package.directory_files(dir)?;
+    Ok(Some(Bundle {
         manifest: package.manifest,
         dir: dir.to_owned(),
-    };
-    Ok(Some((bundle, files)))
+    }))
 }
 
 /// Generate tool input in the build's incoming copy, never in a modder's project.
@@ -82,55 +82,28 @@ pub(super) fn tool_manifest(bundle: &Bundle) -> Result<(), String> {
     .map_err(|e| e.to_string())
 }
 
-/// The copied package and its compatibility metadata must identify the same installed build.
-pub(super) fn checked_files(bundle: &Bundle) -> Result<Files, String> {
-    let files = Package::read(&bundle.dir)?.directory_files(&bundle.dir)?;
-    Ok(with_uses(&bundle.dir, files))
+fn checked_files(bundle: &Bundle) -> Result<std::collections::BTreeMap<String, Vec<u8>>, String> {
+    Package::read(&bundle.dir)?.directory_files(&bundle.dir)
 }
 
-fn with_uses(dir: &Path, mut files: Files) -> Files {
-    if let Ok(table) = fs::read(dir.join(USES_FILE)) {
-        files.insert(USES_FILE.to_owned(), table);
-    }
-    files
-}
-
-/// Consent and the build record cover precisely the source bytes written here. Compatibility
-/// metadata belongs to the installed version key, but not the Mods page's source digest.
-pub(super) fn source_digest(files: &Files) -> String {
-    super::digest(
-        files
-            .iter()
-            .filter(|(name, _)| name.as_str() != USES_FILE)
-            .map(|(name, bytes)| (name.as_str(), bytes.as_slice())),
-    )
-}
-
-/// Consume the validated package one mod at a time; don't keep whole packs in memory.
-pub(super) fn snapshot(
-    dir: &Path,
-    copy_to: Option<&Path>,
-    digests: &mut std::collections::HashMap<String, String>,
-) -> Result<Option<Bundle>, String> {
-    let Some((mut bundle, files)) = read_files(dir)? else {
-        return Ok(None);
-    };
-    let id = &bundle.manifest.id;
-    if digests.contains_key(id) {
-        return Err(format!("Duplicate native mod id {id:?}."));
-    }
-    digests.insert(id.clone(), source_digest(&files));
-    if let Some(root) = copy_to {
-        bundle.dir = root.join(id);
-        copy_files(&bundle.dir, with_uses(dir, files))?;
-    }
-    Ok(Some(bundle))
+pub(super) fn files(bundle: &Bundle) -> Result<Vec<(String, std::path::PathBuf)>, String> {
+    Ok(checked_files(bundle)?
+        .into_keys()
+        .map(|name| {
+            let path = bundle.dir.join(&name);
+            (name, path)
+        })
+        .collect())
 }
 
 /// The package's files and its uses table, which is no source file: a copy is judged against
 /// another game build as the package was.
 pub(super) fn copy(bundle: &Bundle, to: &Path) -> Result<(), String> {
-    copy_files(to, checked_files(bundle)?)
+    let mut files = checked_files(bundle)?;
+    if let Ok(table) = fs::read(bundle.dir.join(USES_FILE)) {
+        files.insert(USES_FILE.to_owned(), table);
+    }
+    copy_files(to, files)
 }
 
 /// Only code enters the tool; runtime resource packs stay with the package.
@@ -158,38 +131,36 @@ fn copy_files(to: &Path, files: impl IntoIterator<Item = (String, Vec<u8>)>) -> 
 ///
 /// A package that can't be read stops the scan, naming the mod: every enabled native mod compiles
 /// into one game binary, and every other native refusal stops that build the same way. Leaving
-/// one mod out would quietly build a different set than the player enabled. The one exception is
-/// an installed `.hmod` in the format from before the SDK, which [`super::stage_installed`] leaves
-/// out with a warning in the build log: it can never build.
+/// one mod out would quietly build a different set than the player enabled.
 pub(super) fn checked_bundles(folder: &Path) -> Result<Vec<Bundle>, String> {
-    let paths = horizon_platform::mod_package::find(folder)
+    let paths = horizon_mod_package::find(folder)
         .into_iter()
-        .chain(horizon_platform::mod_package::find(
+        .chain(horizon_mod_package::find(
             &folder
                 .parent()
                 .unwrap_or(folder)
-                .join(horizon_platform::mod_package::mod_list::DIR),
+                .join(horizon_mod_package::mod_list::DIR),
         ));
-    if let Some((id, error)) = horizon_platform::mod_package::selection::package_errors(paths)
+    if let Some((id, error)) = horizon_mod_package::selection::package_errors(paths)
         .into_iter()
         .next()
     {
         return Err(format!("{id}: {error}"));
     }
     let found = super::scan_bundles(folder)?;
-    let wasm: Vec<_> = horizon_platform::mod_package::find(folder)
+    let wasm: Vec<_> = horizon_mod_package::find(folder)
         .into_iter()
-        .chain(horizon_platform::mod_package::find(
+        .chain(horizon_mod_package::find(
             &folder
                 .parent()
                 .unwrap_or(folder)
-                .join(horizon_platform::mod_package::mod_list::DIR),
+                .join(horizon_mod_package::mod_list::DIR),
         ))
-        .filter_map(|path| horizon_platform::mod_package::Package::read(&path).ok())
+        .filter_map(|path| horizon_mod_package::Package::read(&path).ok())
         .filter(|package| package.manifest.wasm.is_some())
         .collect();
     for bundle in &found {
-        let dependent = horizon_platform::mod_package::Package::read(&bundle.dir)?;
+        let dependent = horizon_mod_package::Package::read(&bundle.dir)?;
         for library in &wasm {
             if !dependent
                 .manifest
@@ -264,7 +235,7 @@ mod mixed_tests {
             format!(
                 "{}[wasm]\nsha512='{}'\ntoolchain='t'\nbuilt_with='t'\n",
                 header("lib"),
-                horizon_platform::mod_package::manifest::sha512_of(module),
+                horizon_mod_package::manifest::sha512_of(module),
             ),
         )
         .unwrap();
@@ -305,7 +276,7 @@ mod state_tests {
     fn native_state_is_refused_before_staging() {
         let dir = super::super::tests::dir("state-refusal");
         super::super::tests::write_bundle(&dir, "stateful", "");
-        let path = dir.join(horizon_platform::mod_package::manifest::MANIFEST);
+        let path = dir.join(horizon_mod_package::manifest::MANIFEST);
         let mut text = std::fs::read_to_string(&path).unwrap();
         text.push_str("\n[[native.state]]\nid='autosave'\ntarget='game::Game'\nty='u32'\ninitial='0'\nconstructor=[]\n");
         std::fs::write(path, text).unwrap();

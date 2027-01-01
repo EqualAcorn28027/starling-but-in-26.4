@@ -87,7 +87,7 @@ impl Game<'_> {
         if let Some(kind) = mob {
             // MobBucketItem.checkExtraContent: the mob from the bucket calls
             // out, then ENTITY_PLACE.
-            if let Some(id) = self.spawn_bucket_mob(kind, target) {
+            if let Some(id) = self.spawn_mob_at(kind, target, true) {
                 self.mob_placed(id, stack)?;
             }
             self.post_block_game_event(

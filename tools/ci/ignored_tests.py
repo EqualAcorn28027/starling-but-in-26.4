@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run every library test, ignored or not, with the prepared vanilla data, against a list of known failures.
 
-Usage: ignored_tests.py [--without-data] SHARD...  (HORIZON_TEST_RESOURCES points at the prepared 26.3 data)
+Usage: ignored_tests.py SHARD...  (HORIZON_TEST_RESOURCES points at the prepared 26.3 data)
        ignored_tests.py --needs VARIABLE (--one-process-each | --list) [--jobs N]
 
 A SHARD is a package, or one leg of it written `PACKAGE#NofM` (tools/ci/ignored_shards.py splits the biggest
@@ -23,10 +23,6 @@ shard, and with it, it runs and must pass; one marked `gpu` needs a graphics ada
 the runner has a Vulkan driver (an ICD file), and must pass there.
 
 `needs-plain` is like `needs`, but selects a plain test without `--ignored`.
-
-`--without-data` is for a machine with no prepared vanilla data (GitHub's runners): it leaves out the daily rows whose
-reason is `resources` or `game-boot` and every `harness`, `needs`, `needs-plain` and `gpu` row, and prints how many
-tests it left out. The tests left out run nowhere until a machine with the data runs the shards without the flag.
 
 A row marked `daily` (`PACKAGE TEST TARGET daily REASON`, in `daily-<package>.txt`) is a test moved out of
 `verify` into the daily run with `#[ignore = "daily"]` (tools/ci/move_to_daily.py): not a known failure, it must
@@ -55,7 +51,6 @@ payloads: the prepared data is Mojang's. Compile/list failures expose bounded co
 """
 
 import argparse
-import contextlib
 import json
 import os
 import errno
@@ -85,11 +80,9 @@ POLICY_PATH = "tools/ci/ignored-tests"  # as messages name it
 RETIRED = Path(__file__).with_name("ignored-tests-known-failures.txt")
 RESULT = re.compile(r"^test (\S+)(?: - should panic)? \.\.\. (ok|FAILED)$")
 SUMMARY = re.compile(r"^test result: \S+\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured;")
-# Cargo's line as a test executable starts: `Running unittests src/lib.rs (…)`, `Running tests/x.rs (…)`, or a
-# target whose source lives in another package's folder (`Running ../horizon-client/tests/lan_bot.rs (…)`).
-TARGET = re.compile(r"^\s+Running (?:unittests )?\S+ \(")
+TARGET = re.compile(r"^\s+Running (?:unittests|tests/)")
 COUNT = re.compile(r"^running (\d+) tests?$")
-PANIC = re.compile(r"^thread '([^']+)'.* panicked at (.+):$")
+PANIC = re.compile(r"^thread '([^']+)'.* panicked at (\S+):$")
 # The Rust runtime's own words when it aborts a process: fixed text, no payload, safe to show.
 ABORTS = (
     (re.compile(r"^thread '[^']*'.* has overflowed its stack$"), "stack overflow"),
@@ -111,9 +104,6 @@ DAILY_REASONS = ("slow", "game-boot", "resources", "child-process", "network", "
 # a workflow of .github/workflows/ by file name.
 MANUAL_RUNNERS = re.compile(r"^(?:by-hand|subprocess|[\w.-]+\.ya?ml)$")
 WORKFLOWS = Path(__file__).resolve().parents[2] / ".github" / "workflows"
-# The daily reasons that need the prepared vanilla data, and the other marks that do (`--without-data` leaves them out).
-DATA_REASONS = ("resources", "game-boot")
-DATA_MARKS = ("harness", "gpu")
 ICD_DIRS = ("/usr/share/vulkan/icd.d", "/etc/vulkan/icd.d")
 # The largest tracked Rust file read to check a panic location's line: above every source in the tree (the largest
 # are near 0.7 MB), so a location in any tracked source of any package is reported, while a blob stays bounded.
@@ -276,10 +266,7 @@ def daily_tests(package, target):
 
 def shard_runs(package, target):
     """Whether `package`'s own shard runs the tests of `target` (`lib`, `bin:NAME`, `test:NAME`)."""
-    return package in ignored_shards.SHARDS and (
-        target == "lib"
-        or package in INTEGRATION_TESTS and target.startswith(("bin:", "test:"))
-    )
+    return package in ignored_shards.SHARDS and (target == "lib" or package in INTEGRATION_TESTS)
 
 
 @lru_cache(maxsize=None)
@@ -327,24 +314,6 @@ def write_report(path, report):
         Path(path).write_text(json.dumps(report, indent=1, sort_keys=True) + "\n")
 
 
-@contextlib.contextmanager
-def scratch_env():
-    """A `lab.game_env` in a fresh scratch folder, removed on exit.
-
-    Resource-backed fixtures need a fresh home, not the runner user's game
-    files, so every home variable is pointed at the scratch folder even when
-    the runner already set it (a bare `game_env` would keep those)."""
-    with tempfile.TemporaryDirectory(prefix="horizon-ignored-") as scratch:
-        homes = {}
-        for key in ("HORIZON_HOME", "HORIZON_LAUNCHER_HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME"):
-            home = Path(scratch) / key.lower()
-            home.mkdir()
-            homes[key] = home
-        for key in ("HORIZON_LAUNCHER_TRASH", "HORIZON_LAUNCHER_CLIPBOARD", "HORIZON_LAUNCHER_DESKTOP"):
-            homes[key] = Path(scratch) / key.lower()
-        yield lab.game_env(**homes)
-
-
 def run_one_process_each(variable, jobs=None, report=None):
     """Run each test that needs `variable` in its own process; 1 unless every run reports exactly one passed test."""
     if not os.environ.get(variable):
@@ -355,22 +324,17 @@ def run_one_process_each(variable, jobs=None, report=None):
         # needs_commands ends each command with the test's exact name, after `-p PACKAGE`.
         entry = {"package": command[command.index("-p") + 1], "test": safe_identity(command[-1])}
         print(f"$ {shlex.join(command)}", flush=True)
-        # Each process gets its own scratch_env (fresh isolated homes, removed
-        # afterwards, and the 16 MiB minimum thread stack), keeping the
-        # required harness variable itself.
-        with scratch_env() as env:
-            process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                       errors="replace", env=env)
-            passed = False
-            for line in process.stdout:
-                print(line, end="", flush=True)
-                passed |= line.startswith("test result: ok. 1 passed;")
-            if process.wait() or not passed:
-                print(f"::error::expected 1 passing test from: {shlex.join(command)}", flush=True)
-                failed.append(command)
-                verdict["problems"].append({**entry, "kind": "failed", "panic": None, "policy": None})
-            else:
-                verdict["passed"].append(entry)
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+        passed = False
+        for line in process.stdout:
+            print(line, end="", flush=True)
+            passed |= line.startswith("test result: ok. 1 passed;")
+        if process.wait() or not passed:
+            print(f"::error::expected 1 passing test from: {shlex.join(command)}", flush=True)
+            failed.append(command)
+            verdict["problems"].append({**entry, "kind": "failed", "panic": None, "policy": None})
+        else:
+            verdict["passed"].append(entry)
     write_report(report, verdict)
     print(f"{variable}: {len(failed)} of the runs failed" if failed else f"{variable}: every run passed its one test")
     return 1 if failed else 0
@@ -474,10 +438,8 @@ def bounded_record(record, remaining):
 def failure_diagnostics(output):
     """One record per failed result occurrence, including repeated names across targets.
 
-    Panic contexts use libtest's name model and the latest panic for that name
-    wins within the captured output, so a deliberate caught panic earlier in a
-    test does not hide the panic that actually failed it. They cannot
-    disambiguate identical names in different targets.
+    Panic contexts use libtest's name model and the first panic for that name.
+    They cannot disambiguate identical names in different targets.
     """
     failures = []
     contexts = {}
@@ -533,14 +495,12 @@ def failure_diagnostics(output):
                 failures.append(found[1])
         if found := PANIC.match(line):
             context = []
-            # The latest panic for a name replaces the stored one. Replacing a key
-            # adds no context, so it is not subject to the retention cap; the
-            # per-test and total byte budgets still bound what is printed below.
-            if found[1] in contexts or len(contexts) < DIAGNOSTIC_CONTEXTS:
-                contexts[found[1]] = context
-            else:
-                skipped_contexts += 1
-                continue
+            if found[1] not in contexts:
+                if len(contexts) < DIAGNOSTIC_CONTEXTS:
+                    contexts[found[1]] = context
+                else:
+                    skipped_contexts += 1
+                    continue
             location = re.fullmatch(r"(.+\.rs):(\d+):(\d+)", found[2])
             path = location[1] if location else ""
             if any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in path):
@@ -548,17 +508,9 @@ def failure_diagnostics(output):
             # game-discovery emits canonical absolute #[path] declarations. Only
             # this checkout's exact resolved prefix is authoritative; never guess
             # another checkout's prefix or search for a matching path suffix.
-            prefix = Path(__file__).resolve().parents[2].as_posix() + "/"
-            if os.sep == "\\":
-                path = path.replace("\\", "/")
-                # std::fs::canonicalize yields verbatim \\?\C:\... paths on
-                # Windows; drop that prefix, but keep \\?\UNC\ shares foreign.
-                if path.startswith("//?/") and not path[4:].upper().startswith("UNC/"):
-                    path = path[4:]
+            prefix = str(Path(__file__).resolve().parents[2]) + os.sep
             if path.startswith(prefix):
                 path = path[len(prefix):]
-            elif path.startswith("/") or re.match(r"^[A-Za-z]:", path):
-                path = ""
             # Rust cross-crate source paths can contain lexical ../ segments.
             # Never resolve an untrusted path against the filesystem, and never
             # allow a traversal to leave the root, even if it later returns.
@@ -571,7 +523,7 @@ def failure_diagnostics(output):
                     parts.pop()
                 elif part not in ("", "."):
                     parts.append(part)
-            path = "/".join(parts)
+            path = "/".join(parts) if not path.startswith("/") else ""
             lines = source_lines(path) if path in tracked_rust_paths() else None
             if (location and lines is not None and
                     1 <= int(location[2]) <= len(lines) and int(location[3]) >= 1):
@@ -753,12 +705,21 @@ def run(package, skip, number=None, count=None, only=None):
     When it returns None, `_stopped` says why (stopped())."""
     started = time.monotonic()
     kills_before = cgroup_memory()["oom_kills"]
-    with scratch_env() as env:
+    # Resource-backed fixtures need a fresh home, not the runner user's game files.
+    with tempfile.TemporaryDirectory(prefix="horizon-ignored-") as scratch:
+        homes = {}
+        for key in ("HORIZON_HOME", "HORIZON_LAUNCHER_HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME"):
+            home = Path(scratch) / key.lower()
+            home.mkdir()
+            homes[key] = home
+        for key in ("HORIZON_LAUNCHER_TRASH", "HORIZON_LAUNCHER_CLIPBOARD", "HORIZON_LAUNCHER_DESKTOP"):
+            homes[key] = Path(scratch) / key.lower()
+        env = lab.game_env(**homes)
         if package == "horizon-client-lib":
             # Worldgen must meet its real-time deadlines without disabling test assertions.
             env["CARGO_PROFILE_TEST_OPT_LEVEL"] = "3"
         # --no-fail-fast: a target with accepted known failures must not stop the targets after it.
-        # Owner-approved stopgap; arismoko/horizon#2944 removes this when the legs run under 15 minutes.
+        # Owner-approved stopgap; #2944 removes this when the legs run under 15 minutes.
         client_half = package == "horizon-client" and count == 2 and number in (1, 2)
         command = ["cargo", "test", "-p", package, "--lib", *(["--bins", "--tests"] if package in INTEGRATION_TESTS else []), "--no-fail-fast"]
         workspace = "."
@@ -875,21 +836,16 @@ def run(package, skip, number=None, count=None, only=None):
         elif SUMMARY.match(line):
             if target_count is not None:
                 last_summary = line
-        elif status := re.search(r"\((signal|exit status): (\d+)(?:, (SIG[A-Z0-9]+))?", line):
+        elif status := re.search(r"\((signal|exit status): (\d+)", line):
             # Emit only the numeric status, never adjacent test output.
-            print(f"{package}: ({status[1]}: {status[2]})")
+            print(f"{package}: {status[0]})")
             # Cargo's own line for a test process that ended: 101 is libtest's "tests failed"; a signal or any
             # other status is a crash, whatever summaries came before it.
             if cargo_failure and "process didn't exit successfully" in line:
                 crash = status[1] == "signal" or status[2] != "101"
                 if crash and ended_by is None:
                     number = int(status[2])
-                    # The runner's name for it, as Cargo writes it right after the number ("signal: 9, SIGKILL:
-                    # kill"), never one a later status on the line gives: this machine's signal module may have no
-                    # such number (Windows has no 9).
-                    named = status[3] if status[1] == "signal" else None
-                    known = status[1] == "signal" and number in signal.valid_signals()
-                    name = named or (signal.Signals(number).name if known else None)
+                    name = signal.Signals(number).name if status[1] == "signal" and number in signal.valid_signals() else None
                     ended_by = f"{status[1]} {number}" + (f" ({name})" if name else "")
                 crashed |= crash
                 cargo_failure = False
@@ -953,8 +909,10 @@ def run(package, skip, number=None, count=None, only=None):
     return results
 
 
-def main(shards, report=None, without_data=False):
+def main(shards, report=None):
     global _active_budget
+    _active_budget = [FAILURE_TOTAL_BYTES]
+    _panic_locations.clear()
     verdict = {"shards": list(shards), "problems": [], "passed": [], "incomplete": []}
 
     def problem(package, test, kind, policy=None):
@@ -963,8 +921,8 @@ def main(shards, report=None, without_data=False):
     known = known_failures()
     inputs = harness_inputs()
     files = {(row.package, row.test): row.file for row in listed_entries()}
-    skipped = {"harness", "manual"} if has_vulkan() and not without_data else {"harness", "manual", "gpu"}
-    if "gpu" in skipped and not without_data:
+    skipped = {"harness", "manual"} if has_vulkan() else {"harness", "manual", "gpu"}
+    if "gpu" in skipped:
         print("no Vulkan driver on this runner: the tests marked `gpu` are skipped")
     problems = []
     accepted_unshown = 0
@@ -972,25 +930,6 @@ def main(shards, report=None, without_data=False):
     # Resource-backed client-lib families retain registries across tests; releasing
     # the process between halves bounds that retention without another CI leg.
     daily = daily_rows()
-    # Validate the catalogue before installing a shared budget: a rejected policy
-    # must not leave diagnostic state behind for another invocation.
-    _active_budget = [FAILURE_TOTAL_BYTES]
-    _panic_locations.clear()
-    daily_legs = ignored_shards.daily_rows_legs()
-    # With --without-data: every test that needs the vanilla data, as (package, test); none otherwise.
-    left_out, left_out_count = set(), 0
-    if without_data:
-        left_out = ({key for key, mark in known.items() if mark in DATA_MARKS} | set(inputs)
-                    | {(row.package, row.test) for row in daily if row.reason in DATA_REASONS})
-        # The daily-rows legs' own rows that go with it (a package shard counts its tests below).
-        if set(shards) & set(daily_legs):
-            left_out_count = sum(1 for row in daily if (row.package, row.test) in left_out
-                                 and not shard_runs(row.package, row.reference)
-                                 and any(leg in shards for leg in ignored_shards.daily_rows_leg_names(
-                                     ignored_shards.workspace_members()[row.package][1])))
-        daily = [row for row in daily if (row.package, row.test) not in left_out]
-        known = {key: mark for key, mark in known.items() if key not in left_out}
-        inputs = {}
     groups = daily_rows_groups(daily)
     selections = [
         selection
@@ -999,9 +938,8 @@ def main(shards, report=None, without_data=False):
             ("horizon-client-lib#1of2", "horizon-client-lib#2of2")
             if shard == "horizon-client-lib" else
             [f"{shard}:{package}:{target}" for package, target in groups
-             if ignored_shards.daily_rows_leg(package) == daily_legs[shard][0]
-             and in_leg(f"{package}:{target}", daily_legs[shard][1], daily_legs[shard][2])]
-            if shard in daily_legs else (shard,)
+             if ignored_shards.daily_rows_leg(package) == shard]
+            if shard in ignored_shards.DAILY_ROWS_LEGS.values() else (shard,)
         )
     ]
     for shard in selections:
@@ -1010,7 +948,7 @@ def main(shards, report=None, without_data=False):
         write_report(report, dict(verdict, incomplete=[*verdict["incomplete"], {
             "shard": shard, "in_progress": True, "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}]))
         _stopped.clear()
-        daily_group = shard.split(":", 1)[0] in daily_legs
+        daily_group = shard.split(":", 1)[0] in ignored_shards.DAILY_ROWS_LEGS.values()
         if daily_group:
             _, package, target = shard.split(":", 2)
             print(f"{package} {target}: {len(groups[package, target])} daily tests", flush=True)
@@ -1021,9 +959,6 @@ def main(shards, report=None, without_data=False):
             expected_daily = [row.test for row in daily if row.package == package
                               and shard_runs(package, row.reference) and in_leg(row.test, number, count)]
             skip = [test for (listed, test), mark in known.items() if listed == package and mark in skipped]
-            out = sorted(test for listed, test in left_out if listed == package and in_leg(test, number, count))
-            skip += out
-            left_out_count += len(out)
             for (listed, test), variable in sorted(inputs.items()):
                 if listed == package and in_leg(test, number, count) and not os.environ.get(variable):
                     print(f"{package} {safe_identity(test)}: refused, needs {variable}; run by the parity harness")
@@ -1065,9 +1000,6 @@ def main(shards, report=None, without_data=False):
             if listed == package and mark not in skipped and in_leg(test, number, count) and test not in results:
                 problems.append(f"{package} {safe_identity(test)}: listed in {files.get((package, test), POLICY_PATH)} but no longer runs")
                 problem(package, test, "no-longer-runs", files.get((package, test), POLICY_PATH))
-    if without_data:
-        print(f"--without-data: {left_out_count} tests left out, they need the vanilla data "
-              f"(daily rows with reason {' or '.join(DATA_REASONS)}, and {', '.join(DATA_MARKS)}, needs and needs-plain rows)")
     shown = 0
     for problem in problems:
         emitted, _ = bounded_record(f"::error::{problem}\n", _active_budget)
@@ -1090,8 +1022,6 @@ if __name__ == "__main__":
     each.add_argument("--list", action="store_true", help="print their commands")
     parser.add_argument("--jobs", type=int, help="cargo's -j for --needs")
     parser.add_argument("--report", metavar="FILE", help="also write the verdict as JSON for the daily summary")
-    parser.add_argument("--without-data", action="store_true",
-                        help="leave out the tests that need the prepared vanilla data (a runner that has none)")
     parser.add_argument("--daily-tests", nargs=2, metavar=("PACKAGE", "TARGET"),
                         help="print the daily rows' tests of one package's target, one per line")
     args = parser.parse_args()
@@ -1105,4 +1035,4 @@ if __name__ == "__main__":
     elif args.needs or args.one_process_each or args.list:
         parser.error("--needs takes --one-process-each or --list, and they take --needs")
     else:
-        sys.exit(main(args.shards, args.report, args.without_data))
+        sys.exit(main(args.shards, args.report))

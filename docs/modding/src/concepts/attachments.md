@@ -76,6 +76,10 @@ can make the next live mutation copy row metadata and shared pointers once;
 retaining many batches keeps their old bindings alive. Values from an incompatible Rust type domain report `TypeMismatch` rather than
 falling back to saved decoding.
 
+
+
+For injection listeners, see [The typed API from injection listeners](injections/typed-api.md).
+
 ## Holders and persistence
 
 Use `Holder::Level`, `Holder::Chunk([x, z])`, `Holder::BlockEntity([x, y, z])`,
@@ -95,18 +99,6 @@ Unknown mods' saved entries survive load and save without being decoded. Level
 attachments use the dimension's `data/horizon/attachments.dat` SavedData
 file, not `level.dat`.
 
-A chunk's saved attachments load when its chunk arrives and go back to disk when it
-leaves, so a mod reads and writes chunk attachments in `chunk_load` (each arriving
-chunk, `new` when just generated) and level attachments in `level_load` (its
-dimension's level opening, before any of its chunks), addressing the holder as
-`Holder::Chunk([x, z])` or `Holder::Level`. A level's saved attachments load with
-its level.
-
-On the server, `Holder::Level` addresses the host's current level. A runtime level
-opened while parked fires `level_load` with `event.dimension` naming that level, so a
-write through `Holder::Level` there changes the current level's attachments instead;
-see [runtime levels](../how-to/world/runtime-levels.md).
-
 ## Synchronization
 
 You cannot supply a holder-aware default, custom copy handler, conditional serialization,
@@ -124,16 +116,8 @@ when it starts seeing it: a chunk sent (with its block entities), a level joined
 re-entered, an entity tracked, and its own player. The wire form is the codec's compound, so `sync` requires
 a codec.
 
-Values travel on `horizon:attachment_sync`, an engine declaration in the negotiated
-payload table (play, to the client, version 1, optional): only a client whose connection
-offered it is sent values, so a vanilla client is sent none. A message is prepared against
-the player's current connection epoch and published at the root commit, in order with the
-player's other packets; a rolled-back edit sends nothing, and a message prepared before a
-reconfiguration never reaches the new one. Its size is bounded by the connection's frame
-limits, not by a cap of its own. A message with a namespace or name over 256 UTF-16 code
-units, a value that cannot be written, or one past the frame limits is not sent, and the
-refusal is logged by name once per connection; the player stays joined. A full outgoing
-queue closes that player's connection.
+Only Horizon clients are sent values. A message with a namespace or name over 256
+UTF-16 code units, a value that cannot be written or a payload past 1 MiB is not sent.
 
 On a client, `Host::attachments` returns a copy of what the server synced, which `get`
 decodes; `set` and `remove` change only that copy, which is dropped when the chunk,

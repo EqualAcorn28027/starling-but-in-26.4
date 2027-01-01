@@ -3,7 +3,6 @@
 
 use std::borrow::Cow;
 
-use horizon_core::random::RandomSource;
 use mod_api::{HookId, Identifier, SoundSource};
 
 use super::Game;
@@ -114,11 +113,10 @@ impl Game<'_> {
         }
     }
 
-    /// `ClientLevel.playLocalSound`: reserve one level draw before the hooks,
-    /// even if they cancel. `LocalPlayer.playSound` asks AtEntity but still
-    /// creates a positional, not entity-bound, instance.
+    /// A client-local level request without a packet seed. LocalPlayer.playSound
+    /// asks AtEntity but still creates a positional, not entity-bound, instance.
     pub(super) fn play_client_local_sound(&mut self, sound: LevelSound<'_>) {
-        let seed = self.particles.level_random().next_long();
+        let seed = self.audio.next_sound_seed();
         let at = sound.at;
         if let Some(heard) = self.ask_level_sound(self.dim.id(), sound) {
             self.audio.play_on_seeded(
@@ -365,7 +363,6 @@ mod tests {
             max_players: 3,
             integrated: true,
             levels: game.level_shapes,
-            level_seeds: game.levels.runtime.seeds(),
         };
         let settings = LanSettings {
             port: 0,
@@ -380,7 +377,7 @@ mod tests {
     /// tick, in vanilla's source: a goat's ram (the mobs' `BoundSound`) and
     /// a dispenser shearing a snow golem. Each reaches the players once.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn entity_bound_sites_ask_at_their_entity() {
         let heard = Arc::default();
         let mods = vec![mod_api::ModEntry::new(
@@ -459,7 +456,7 @@ mod tests {
     /// sound bound to an entity at that entity; the players get the mod's
     /// sound, and none for a cancelled one.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn a_mod_changes_and_cancels_level_sounds() {
         let heard = Arc::default();
         let mods = vec![mod_api::ModEntry::new(
@@ -488,7 +485,6 @@ mod tests {
                     max_players: 3,
                     integrated: true,
                     levels: game.level_shapes,
-                    level_seeds: game.levels.runtime.seeds(),
                 };
                 let settings = LanSettings {
                     port: 0,

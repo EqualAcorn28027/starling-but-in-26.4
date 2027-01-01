@@ -12,8 +12,6 @@ pub(super) struct HookSources {
     /// A `()` constant named after each hook a mod may cancel, which `#[listener(receive_cancelled)]`
     /// names so that the option on any other hook fails to compile.
     pub cancel_hooks: String,
-    /// `(HookId::X, "x"),` for each client-side hook: what a `side = "server"` mod may not hear.
-    pub client_hooks: String,
     pub hook_count: usize,
 }
 
@@ -64,7 +62,6 @@ pub(super) fn emit<'a>(
     let mut hook_ids = String::new();
     let mut hook_constants = String::new();
     let mut cancel_hooks = String::new();
-    let mut client_hooks = String::new();
     let mut hook_count = 0;
     let mut traits = String::new();
     let mut dispatch = String::new();
@@ -253,7 +250,6 @@ pub(super) fn emit<'a>(
                 name == "cancel" && ty.to_token_stream().to_string() == "& mut bool"
             });
         let cancel_out = if collect_cancel { Some("cancel") } else { out };
-        let sticky_cancel = name == "registered_player_command";
         let result = if collect_cancel {
             " -> Flow".to_owned()
         } else if let Some((_, ty)) = &output {
@@ -331,9 +327,6 @@ pub(super) fn emit<'a>(
                     "& ItemStack" => {
                         format!("{table}(|| super::content::registry_keys::item_id({key}.item()))")
                     }
-                    "& PlacementContext" if table == "item" => format!(
-                        "item(|| {key}.item.and_then(super::content::registry_keys::item_id))"
-                    ),
                     "BlockEntityTypeKey" if table == "block_entity" => format!(
                         "block_entity_kind(|| super::content::registry_keys::block_entity_type_name({key}))"
                     ),
@@ -362,9 +355,6 @@ pub(super) fn emit<'a>(
                 "pub const {name}: Option<super::HookId> = Some(super::HookId::{hook_id});\n"
             ));
             hook_count += 1;
-            if hook.side == Side::Client {
-                client_hooks.push_str(&format!("(HookId::{hook_id}, \"{name}\"),\n"));
-            }
         }
         // A mod listener may still be told of a cancelled event, and see and clear its cancel; a
         // part never is.
@@ -397,7 +387,7 @@ pub(super) fn emit<'a>(
         let mut inits = Vec::new();
         let mut write_back = String::new();
         // The fields an isolated dispatch rolls back to the requested values on a listener's
-        // unwind (arismoko/horizon#2414 ruling), each with whether the event holds it behind a `&mut`.
+        // unwind (#2414 ruling), each with whether the event holds it behind a `&mut`.
         let mut rollback: Vec<(String, bool)> = Vec::new();
         let stack_outputs: Vec<_> = args
             .iter()
@@ -435,7 +425,7 @@ pub(super) fn emit<'a>(
                 surface_calls.insert(
                     name.as_str(),
                     format!(
-                        "&mut crate::game::host::draw::{}::new(self, {name})",
+                        "&mut crate::game::host::draw::{} {{ game: self, surface: {name} }}",
                         context.game_struct()
                     ),
                 );
@@ -462,9 +452,7 @@ pub(super) fn emit<'a>(
             if collect_cancel && name == "cancel" {
                 continue;
             }
-            let ty_str = ty.to_token_stream().to_string();
-            let mutable_entity = ty_str == "& mut ModBlockEntity";
-            let optional_mutable_entity = ty_str == "Option < & mut ModBlockEntity >";
+            let mutable_entity = ty.to_token_stream().to_string() == "& mut ModBlockEntity";
             // An answered collect hook's mods each push plain entries into their own batch;
             // dispatch, not the mod, names the mod on each.
             let batch_entry =
@@ -476,8 +464,6 @@ pub(super) fn emit<'a>(
                     .flatten();
             let field_ty = if mutable_entity {
                 syn::parse_quote!(ModBlockEntityView<'_>)
-            } else if optional_mutable_entity {
-                syn::parse_quote!(Option<ModBlockEntityView<'_>>)
             } else if let Some(entry) = batch_entry {
                 syn::parse_quote!(&mut Vec<#entry>)
             } else {
@@ -512,8 +498,6 @@ pub(super) fn emit<'a>(
                 write_back.push_str(&format!("*{name} = {event}.{name};"));
             } else if mutable_entity {
                 inits.push(format!("{name}: ModBlockEntityView::new({name})"));
-            } else if optional_mutable_entity {
-                inits.push(format!("{name}: {name}.map(ModBlockEntityView::new)"));
             } else if batch_entry.is_some() {
                 inits.push(format!("{name}: &mut {batch}"));
             } else {
@@ -526,13 +510,7 @@ pub(super) fn emit<'a>(
                     "{name}: a cancel hook's event has its own `cancelled` field"
                 ));
             }
-            fields.push_str("/// Whether the event is cancelled: by the game or an earlier listener, or by this one\n/// setting it. Only a listener that receives cancelled events (`#[listener(receive_cancelled)]`)\n");
-            fields.push_str(if sticky_cancel {
-                "/// sees `true`. Once handled, the command skips ordinary parsing even if a later listener clears this field.\n"
-            } else {
-                "/// sees `true`, and setting it back to `false` lets the game's behaviour run.\n"
-            });
-            fields.push_str("pub cancelled: bool,\n");
+            fields.push_str("/// Whether the event is cancelled: by the game or an earlier listener, or by this one\n/// setting it. Only a listener that receives cancelled events (`#[listener(receive_cancelled)]`)\n/// sees `true`, and setting it back to `false` lets the game's behaviour run.\npub cancelled: bool,\n");
             inits.push(format!("cancelled: *{}", cancel_out.unwrap()));
         }
         if let Some((name, ty)) = output.as_ref().filter(|_| contract != Contract::Collect) {
@@ -820,24 +798,6 @@ pub(super) fn emit<'a>(
             )),
             _ => {}
         }
-        let mut part_method_source = String::new();
-        if hook.part == Some(PartKind::Item) {
-            for line in hook.doc.trim().lines() {
-                part_method_source.push_str(&format!(
-                    "///{}{line}\n",
-                    if line.is_empty() { "" } else { " " }
-                ));
-            }
-            part_method_source.push_str(&format!("/// Side: {side}.\n"));
-            if let Some(out) = out {
-                part_method_source.push_str(&format!(
-                    "///\n/// Return `Flow::Cancel` to take it: this sets `{out}`, and later parts are skipped.\n"
-                ));
-            }
-            part_method_source.push_str(&format!(
-                "fn {name}({trait_params}){result} {{ {unused} {default} }}\n"
-            ));
-        }
         method_source.push_str(&format!(
             "fn {name}({trait_params}){result} {{ {unused} {default} }}\n"
         ));
@@ -846,15 +806,7 @@ pub(super) fn emit<'a>(
                 .entry(*part_trait)
                 .or_default()
                 .push_str(&method_source),
-            None => {
-                traits.push_str(&method_source);
-                if hook.part == Some(PartKind::Item) {
-                    part_traits
-                        .entry("ItemPart")
-                        .or_default()
-                        .push_str(&part_method_source);
-                }
-            }
+            None => traits.push_str(&method_source),
         }
         let trait_name = scoped
             .as_ref()
@@ -883,11 +835,6 @@ pub(super) fn emit<'a>(
         };
         // A trait mod's call is marked with the mod for a panic to name.
         let each = match &hook.owner {
-            // An answered replace hook asks only the mod the `owner` argument names: the other
-            // mods are not called, so they never see the event's arguments.
-            Some(owner) if answered => {
-                format!("super::entered_owned_with_id(HookId::{hook_id}, \"{name}\", {owner})")
-            }
             Some(owner) => format!("super::entered_owned(HookId::{hook_id}, \"{name}\", {owner})"),
             None if answered || hook.collect_validator.is_some() => {
                 format!("super::entered_with_id(HookId::{hook_id}, \"{name}\")")
@@ -934,7 +881,7 @@ pub(super) fn emit<'a>(
         } else {
             mod_item.clone()
         };
-        // The arismoko/horizon#2414 ruling an isolated cancel hook carries: a listener that unwinds keeps the
+        // The #2414 ruling an isolated cancel hook carries: a listener that unwinds keeps the
         // **requested** outputs — not one an earlier listener had proposed — is skipped by this
         // hook for the session, and no later listener runs on this invocation.
         let (isolate_snapshot, isolate_restore) = if hook.isolate {
@@ -972,14 +919,6 @@ pub(super) fn emit<'a>(
             let cancel = format!(
                 "if matches!({mod_item}.{name}({invoke}), Flow::Cancel) {{ {event}.cancelled = true; }}"
             );
-            // The raw player-command hook can already have executed the command.
-            let cancel = if sticky_cancel {
-                format!(
-                    "let __was_cancelled = {event}.cancelled; {cancel} {event}.cancelled |= __was_cancelled;"
-                )
-            } else {
-                cancel
-            };
             if stack_after.is_empty() {
                 cancel
             } else {
@@ -993,35 +932,11 @@ pub(super) fn emit<'a>(
                     "for (mod_id, {mod_item}) in super::entered_with_id(HookId::{hook_id}, \"{name}\") {{ let mut local = Vec::new(); {{ let mut {event} = {event_type} {{ {name}: &mut local }}; {mod_item}.{name}(context, &mut {event}); }} for declaration in &mut local {{ if let Err(reason) = super::parts::own_declaration(mod_id, declaration) {{ context.refuse_declaration(reason); }} }} {event}.{name}.extend(local); }}"
                 ),
             ),
-            // The one mod the hook names (its `owner` argument) is the only one told.
-            None if matches!(
-                name,
-                "setting_changed" | "http_response" | "client_http_response" | "websocket_event"
-            ) =>
-            {
-                (
-                    String::new(),
-                    format!(
-                        "{{ let mut {entered} = super::runtime::ListenerScope::new(); for (_, owner) in super::listening(HookId::{hook_id}) {{ if owner.id != {event}.{field} {{ continue; }} let {mod_item} = {entered}.enter(owner, \"{name}\"); {} }} }}",
-                        call(&mod_item, "break"),
-                        field = hook.owner.as_deref().unwrap_or("mod_id"),
-                    ),
-                )
-            }
-            None if name == "apply_effect_tick" => (
+            None if name == "setting_changed" => (
                 String::new(),
                 format!(
-                    "{{ let __owner = super::effect_owner({event}.effect); let mut {entered} = super::runtime::ListenerScope::new(); for (_, owner) in super::listening(HookId::{hook_id}) {{ if let Some(expected) = __owner && owner.id != expected {{ continue; }} let {mod_item} = {entered}.enter(owner, \"{name}\"); {} }} }}",
+                    "{{ let mut {entered} = super::runtime::ListenerScope::new(); for (_, owner) in super::listening(HookId::{hook_id}) {{ if owner.id != {event}.mod_id {{ continue; }} let {mod_item} = {entered}.enter(owner, \"{name}\"); {} }} }}",
                     call(&mod_item, "break"),
-                ),
-            ),
-            // A vanilla root a mod took over (`replace_vanilla_commands`) runs only in that mod:
-            // the game names it around the dispatch, and every other listener is skipped.
-            None if mod_cancel && name == "run_mod_command" => (
-                String::new(),
-                format!(
-                    "{{ let __owner = super::command_owner(); let mut {entered} = super::runtime::ListenerScope::new(); for ({receives}, {mod_entry}) in super::listening(HookId::{hook_id}) {{ if __owner.is_some_and(|expected| {mod_entry}.id != expected) || ({event}.cancelled && !{receives}) {{ continue; }} let {mod_item} = {entered}.enter({mod_entry}, \"{name}\"); {cancel_step} }} }} *{o} = {event}.cancelled;",
-                    o = cancel_out.unwrap()
                 ),
             ),
             None if mod_cancel && hook.isolate => (
@@ -1040,10 +955,7 @@ pub(super) fn emit<'a>(
             ),
             None => (
                 String::new(),
-                format!(
-                    "for {binding} in {each} {{ if super::contain_listener_refusal(|| {{ {} false }}) {{ break; }} }}",
-                    call(&mod_item, "return true")
-                ),
+                format!("for {binding} in {each} {{ {} }}", call(&mod_item, "break")),
             ),
             Some((_, lookup)) => (
                 // The parts are looked up first: the key may be moved into the event. A worldgen
@@ -1098,25 +1010,6 @@ pub(super) fn emit<'a>(
         dispatch.push_str(&format!(
             "#[doc(hidden)] pub fn dispatch_{name}({dispatch_params}) {{ {unpack}{early_return}\n{body} }}\n"
         ));
-        if hook.part == Some(PartKind::Item) {
-            let part_key = fresh_name("item", &mut used);
-            let o = out.unwrap();
-            let part_params = if dispatch_params.is_empty() {
-                format!("{part_key}: &str")
-            } else {
-                format!("{part_key}: &str, {dispatch_params}")
-            };
-            let part_lookup = format!(
-                "if *{o} || !super::has_part_hook(HookId::{hook_id}) {{ return; }} let {part_table} = super::parts(HookId::{hook_id}, \"{name}\"); let {part_list} = {part_table}.for_hook(HookId::{hook_id}).map_or(&[][..], |table| table.item(|| Some({part_key}))); if {part_list}.is_empty() {{ return; }}"
-            );
-            let part_calls = format!(
-                "for {part_item} in super::entered_parts({part_list}, \"{name}\") {{ {} }}",
-                call(&part_item, "break"),
-            );
-            dispatch.push_str(&format!(
-                "#[doc(hidden)] pub fn dispatch_{name}_part({part_params}) {{ {unpack}{part_lookup} {build} {part_calls} {write_back} }}\n"
-            ));
-        }
     }
     if !calls.is_empty() {
         dispatch.push_str(&format!(
@@ -1133,7 +1026,6 @@ pub(super) fn emit<'a>(
         hook_ids,
         hook_constants,
         cancel_hooks,
-        client_hooks,
         hook_count,
     })
 }
@@ -1434,9 +1326,9 @@ mod level { pub trait LevelAccess { fn block_state(&self,pos:crate::BlockPos)->c
             if !success {
                 assert_ne!(methods, implementations);
             }
-            let proof = include_str!("../tests/fixtures/level_read.rs")
+            let proof = include_str!("../../../tools/refactors/api-pr3b/level_read.rs")
                 .replace("/* READ_IMPLS */", &methods);
-            let fixture = include_str!("../tests/fixtures/hook_index.rs")
+            let fixture = include_str!("../../../tools/refactors/api-pr3b/hook_index.rs")
                 .replace("INDEX_PATH", index.to_str().unwrap())
                 .replace(
                     "pub fn run() {",
@@ -1493,7 +1385,7 @@ mod level { pub trait LevelAccess { fn block_state(&self,pos:crate::BlockPos)->c
             root.join("crates/horizon-client/src/game/modding/api_values/block_state.rs"),
         )
         .unwrap();
-        let fixture = include_str!("../tests/fixtures/hook_index.rs");
+        let fixture = include_str!("../../../tools/refactors/api-pr3b/hook_index.rs");
         for (name, code, success) in [
             ("baseline", production.clone(), true),
             (
@@ -1616,7 +1508,7 @@ mod level { pub trait LevelAccess { fn block_state(&self,pos:crate::BlockPos)->c
         ] {
             let source = directory.join(format!("{name}.rs"));
             let binary = directory.join(name);
-            let mut fixture = include_str!("../tests/fixtures/block_routing.rs")
+            let mut fixture = include_str!("../../../tools/refactors/api-pr3b/block_routing.rs")
                 .replace("INDEX_PATH", index.to_str().unwrap())
                 .replace("FIRE_BODY", &body);
             if name == "global_listener" {
@@ -1695,7 +1587,7 @@ fn main() {
             "",
         );
         assert_ne!(silent, body);
-        let fixture = include_str!("../tests/fixtures/hook_crossing.rs");
+        let fixture = include_str!("../../../tools/refactors/api-pr3b/hook_crossing.rs");
         let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/hook-crossing-proof");
         std::fs::create_dir_all(&directory).unwrap();
@@ -2368,7 +2260,6 @@ fn main() {{ game::run(std::env::args_os().nth(1).unwrap().into()); }}
 struct Gatherer {{ pushes: &'static [u32] }}
 static MODS: [(&str, Gatherer); 3] = [("a", Gatherer {{ pushes: &[1, 2] }}), ("quiet", Gatherer {{ pushes: &[] }}), ("b", Gatherer {{ pushes: &[3] }})];
 fn listened(_: generated::HookId) -> bool {{ true }}
-fn contain_listener_refusal(f: impl FnOnce() -> bool) -> bool {{ f() }}
 fn entered_with_id(_: generated::HookId, _: &str) -> impl Iterator<Item = (&'static str, &'static Gatherer)> {{ MODS.iter().map(|(id, m)| (*id, m)) }}
 impl Gatherer {{ fn gather(&self, _: &mut dyn generated::ServerHost, event: &mut generated::GatherEvent<'_>) {{ assert!(event.entries.is_empty()); event.entries.extend(self.pushes); }} }}
 mod generated {{
@@ -2390,94 +2281,6 @@ fn main() {{
 "#
         );
         let dir = root.join("target/answered-collect-test");
-        std::fs::create_dir_all(&dir).unwrap();
-        let source = dir.join("main.rs");
-        let binary = dir.join("main");
-        std::fs::write(&source, program).unwrap();
-        let output = std::process::Command::new("rustc")
-            .arg("--edition=2024")
-            .arg(&source)
-            .arg("-o")
-            .arg(&binary)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let run = std::process::Command::new(binary).output().unwrap();
-        assert!(
-            run.status.success(),
-            "{}",
-            String::from_utf8_lossy(&run.stderr)
-        );
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn an_answered_replace_with_an_owner_calls_only_that_mod() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let hook = Hook {
-            name: "ask".into(),
-            contract: Contract::Replace,
-            out: Some("answer".into()),
-            answered_by_mod: true,
-            owner: Some("provider".into()),
-            ..Hook::sample(
-                "horizon_client::game::native_hooks::ask::Game<'_>::native_ask",
-                Side::Server,
-            )
-        };
-        let method: syn::ItemFn = syn::parse_quote! {
-            fn native_ask(&mut self, provider: &str, secret: u128, answer: &mut Option<Answered<u32>>) {
-                let _ = (provider, secret, answer);
-            }
-        };
-        let sources = emit(&root, std::iter::once(&hook), &[method], &[]).unwrap();
-        let (traits, dispatch) = (sources.traits, sources.dispatch);
-        // "first" answers everything it is asked, so only the filter keeps it from ending the
-        // query before the provider; every mod counts the times it was called.
-        let program = format!(
-            r#"
-#![allow(dead_code, unused_variables)]
-use std::sync::atomic::{{AtomicU32, Ordering}};
-struct Mod {{ id: &'static str, answer: u32, calls: AtomicU32 }}
-static MODS: [Mod; 3] = [
-    Mod {{ id: "first", answer: 1, calls: AtomicU32::new(0) }},
-    Mod {{ id: "provider", answer: 2, calls: AtomicU32::new(0) }},
-    Mod {{ id: "last", answer: 3, calls: AtomicU32::new(0) }},
-];
-fn listened(_: generated::HookId) -> bool {{ true }}
-fn contain_listener_refusal(f: impl FnOnce() -> bool) -> bool {{ f() }}
-fn entered_owned_with_id(_: generated::HookId, _: &str, owner: &str) -> impl Iterator<Item = (&'static str, &'static Mod)> {{
-    let owner = owner.to_owned();
-    MODS.iter().filter(move |m| m.id == owner).map(|m| (m.id, m))
-}}
-impl Mod {{ fn ask(&self, _: &mut dyn generated::ServerHost, _: &mut generated::AskEvent<'_>) -> Option<u32> {{ self.calls.fetch_add(1, Ordering::Relaxed); Some(self.answer) }} }}
-mod generated {{
-pub trait ServerHost {{}}
-impl ServerHost for () {{}}
-pub enum HookId {{ Ask }}
-#[derive(Debug, PartialEq)]
-pub struct Answered<T> {{ pub answer: T, pub mod_id: &'static str }}
-pub trait Hooks {{ {traits} }}
-{dispatch}
-}}
-use generated::Answered;
-fn main() {{
-    let mut answer = None;
-    generated::dispatch_ask(&mut (), "provider", 7, &mut answer);
-    assert_eq!(answer, Some(Answered {{ answer: 2, mod_id: "provider" }}));
-    let calls: Vec<u32> = MODS.iter().map(|m| m.calls.load(Ordering::Relaxed)).collect();
-    assert_eq!(calls, [0, 1, 0], "only the owner is called");
-    let mut none = None;
-    generated::dispatch_ask(&mut (), "absent", 7, &mut none);
-    assert_eq!(none, None);
-}}
-"#
-        );
-        let dir = root.join("target/answered-owner-test");
         std::fs::create_dir_all(&dir).unwrap();
         let source = dir.join("main.rs");
         let binary = dir.join("main");
@@ -2573,47 +2376,6 @@ fn main() {{
             dispatch(&compact, "is_ladder")
                 .contains("=super::parts(HookId::IsLadder,\"is_ladder\");")
         );
-    }
-
-    #[test]
-    fn part_cancel_hook_emits_global_and_part_dispatch_under_one_hook_id() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let hook = Hook {
-            name: "stacked".into(),
-            contract: Contract::Cancel,
-            out: Some("canceled".into()),
-            part: Some(PartKind::Item),
-            ..Hook::sample(
-                "horizon_client::game::native_hooks::stacked::Game<'_>::native_stacked",
-                Side::Both,
-            )
-        };
-        let method: syn::ItemFn = syn::parse_quote! {
-            fn native_stacked(&mut self, canceled: &mut bool) {
-                let _ = (canceled,);
-            }
-        };
-        let generated = emit(&root, std::iter::once(&hook), &[method], &[]).unwrap();
-        assert!(generated.traits.contains("fn stacked("));
-        assert!(
-            generated
-                .part_traits
-                .get("ItemPart")
-                .is_some_and(|s| s.contains("fn stacked("))
-        );
-        assert!(generated.dispatch.contains("pub fn dispatch_stacked("));
-        assert!(
-            generated
-                .dispatch
-                .contains("pub fn dispatch_stacked_part(item: &str,")
-        );
-        assert!(
-            generated
-                .dispatch
-                .contains("has_part_hook(HookId::Stacked)")
-        );
-        assert!(generated.dispatch.contains("table.item(|| Some(item))"));
-        assert_eq!(generated.hook_ids.matches("Stacked,").count(), 1);
     }
 }
 fn contains_boundary(ty: &Type, names: &[&str]) -> bool {

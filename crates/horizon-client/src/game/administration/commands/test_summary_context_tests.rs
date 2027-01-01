@@ -28,7 +28,7 @@ fn chats(receiver: &mpsc::Receiver<horizon_client::lan::Out>) -> Vec<horizon_cor
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES and scratch homes/cwd"]
 fn added_issuer_actor_missing_guest_and_restoration_controls() {
     let mut resources = None;
     let mut game = tests::server_game(&mut resources);
@@ -78,7 +78,6 @@ fn added_issuer_actor_missing_guest_and_restoration_controls() {
             max_players: 4,
             integrated: false,
             levels: Default::default(),
-            level_seeds: Default::default(),
         },
     )
     .unwrap();
@@ -226,25 +225,11 @@ fn added_issuer_actor_missing_guest_and_restoration_controls() {
         game.score.board.score("success", "context").unwrap().value,
         1
     );
-    // Added GUI/verify path-selection controls: `/test verify` is a command,
-    // so its runner's summary source is the command's own (retained above in
-    // `command_source`); the GUI/test-block path retains no command context.
-    let info = Info::new(
-        998,
-        "minecraft:always_pass".into(),
-        game.test_def("minecraft:always_pass").unwrap(),
-        Some((8, 200, 11)),
-        Dim::Overworld,
-        Rotation::None,
-    );
-    game.track_and_start_verify(batch_infos(vec![info], 100), Grid::new((8, 8), 10));
+    // Added GUI/verify path-selection controls: no retained command context.
     assert!(
-        game.game_tests
-            .runner
-            .as_ref()
-            .unwrap()
+        RunnerOptions::verify(Grid::new((8, 8), 10))
             .summary_source
-            .is_some()
+            .is_none()
     );
     let info = Info::new(
         999,

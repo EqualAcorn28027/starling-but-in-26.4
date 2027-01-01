@@ -41,7 +41,7 @@ impl Hooks for Second {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources"]
 fn a_living_handle_dispatches_custom_kinds_with_same_kind_recursion_refused() {
     let trace = Arc::new(Mutex::new(Vec::new()));
     let mods = vec![
@@ -55,7 +55,8 @@ fn a_living_handle_dispatches_custom_kinds_with_same_kind_recursion_refused() {
                 ("minecraft:pufferfish", "first:effect"),
                 ("minecraft:honey_bottle", "second:effect"),
             ] {
-                Arc::make_mut(&mut items.items)
+                items
+                    .items
                     .get_mut(item)
                     .unwrap()
                     .consumable

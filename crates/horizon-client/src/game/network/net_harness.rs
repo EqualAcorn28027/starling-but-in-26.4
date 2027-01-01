@@ -42,20 +42,16 @@ impl Game<'_> {
         let mut error = None;
         while Instant::now() < deadline {
             self.update_world();
-            let tick = Instant::now() >= next;
-            if tick {
-                self.poll_before_client_tick()?;
-            }
             if self.remote.is_none() {
                 error = Some(match self.title.as_ref().map(|t| &t.mode) {
                     Some(horizon_client::title::Mode::Multiplayer(
                         horizon_client::multiplayer::Screen::Disconnected { reason, .. },
-                    )) => format!("disconnected: {}", reason.plain()),
+                    )) => format!("disconnected: {reason}"),
                     _ => "disconnected".to_owned(),
                 });
                 break;
             }
-            if tick {
+            if Instant::now() >= next {
                 next += Duration::from_millis(50);
                 self.tick()?;
                 // Gui.tick: ChatListener.tick, which the frame runs in play.
@@ -139,6 +135,13 @@ impl Game<'_> {
             .as_ref()
             .map(|r| r.chat.iter().map(|(t, _)| t.clone()).collect())
             .unwrap_or_default();
+        // What the server's items became, in the saved form (`/give` syntax).
+        let inventory: Vec<String> = self
+            .inventory
+            .iter()
+            .flatten()
+            .map(|s| horizon_client::item_data::canon_stack(Some(s)))
+            .collect();
         if self.remote.is_some() {
             self.leave_server(None)?;
         }
@@ -148,6 +151,7 @@ impl Game<'_> {
                 "position": position,
                 "chunks": chunks,
                 "chat": chat,
+                "inventory": inventory,
                 "signed": signed,
                 "prompts": prompts,
                 "chat_box": chat_box,

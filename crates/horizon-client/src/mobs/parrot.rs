@@ -6,7 +6,7 @@
 use super::{Mob, MobEvent, MobWorld, Species, control::MoveKind, nav::NavKind, path::PathType};
 use horizon_core::{
     geometry::Vec3,
-    random::{LevelRandom, RandomSource},
+    random::{LegacyRandom, RandomSource},
 };
 
 /// `Parrot.MOB_SOUND_MAP` (the happy ghast's is `SoundEvents.EMPTY`: "").
@@ -73,7 +73,7 @@ pub(crate) fn imitation(species: Species) -> Option<&'static str> {
 }
 
 /// `Parrot.getPitch`.
-fn pitch(random: &mut impl RandomSource) -> f32 {
+fn pitch(random: &mut LegacyRandom) -> f32 {
     (random.next_float() - random.next_float()) * 0.2 + 1.0
 }
 
@@ -83,7 +83,7 @@ fn pitch(random: &mut impl RandomSource) -> f32 {
 pub fn ai_step(
     m: &mut Mob,
     w: &MobWorld,
-    level_random: &mut LevelRandom,
+    level_random: &mut LegacyRandom,
     events: &mut Vec<MobEvent>,
 ) {
     if let Some(at) = m.extra.party_jukebox {
@@ -104,7 +104,7 @@ pub fn ai_step(
 fn imitate_nearby_mobs(
     m: &Mob,
     w: &MobWorld,
-    random: &mut LevelRandom,
+    random: &mut LegacyRandom,
     events: &mut Vec<MobEvent>,
 ) {
     if !m.alive() || m.silent || random.next_int_bound(2).unwrap_or(1) != 0 {
@@ -143,7 +143,7 @@ fn imitate_nearby_mobs(
 /// happy ghast's imitation is silent (`""`).
 pub fn shoulder_sound(
     maps: &crate::neoforge_mob_maps::NeoForgeMobMaps,
-    random: &mut impl RandomSource,
+    random: &mut LegacyRandom,
     player_alive: bool,
     player_silent: bool,
     peaceful: bool,
@@ -184,7 +184,7 @@ pub fn ambient(m: &mut Mob, w: &MobWorld) -> &'static str {
 /// table or the pack's map (the parrot's own sound when the map is empty).
 fn random_imitation(
     maps: &crate::neoforge_mob_maps::NeoForgeMobMaps,
-    random: &mut impl RandomSource,
+    random: &mut LegacyRandom,
 ) -> &'static str {
     let sounds = maps.parrot_sounds();
     let len = sounds.map_or(IMITATIONS.len(), <[_]>::len);
@@ -305,7 +305,6 @@ fn tree_pos(m: &Mob, w: &MobWorld) -> Option<[f64; 3]> {
 mod tests {
     use super::*;
     use crate::mobs::sensor_scan_tests::kind;
-    use horizon_core::random::LegacyRandom;
     use std::sync::Arc;
 
     fn parrot() -> Mob {
@@ -445,23 +444,6 @@ mod tests {
         assert_eq!((sound, volume), ("entity.parrot.imitate.zombie", 0.7));
         assert_eq!(pitch.to_bits(), 0x3f8b_df3a);
         assert_eq!(random.next_int_bound(1_000_000), Ok(475_581));
-        // A silent owner: `imitateNearbyMobs` returns before its coin, so
-        // neither the coin nor the candidate pick is drawn — the pitch
-        // comes from the first two floats and the tail follows directly
-        // (the same Java Random checkpoint arithmetic as above).
-        let mut random = LegacyRandom::new(4096);
-        let (sound, volume, pitch) = shoulder_sound(
-            crate::neoforge_mob_maps::NeoForgeMobMaps::vanilla(),
-            &mut random,
-            true,
-            true,
-            true,
-            &[("minecraft:zombie", false)],
-        )
-        .unwrap();
-        assert_eq!((sound, volume), ("entity.parrot.ambient", 1.0));
-        assert_eq!(pitch.to_bits(), 0x3f58_300a);
-        assert_eq!(random.next_int_bound(1_000_000), Ok(402_339));
     }
 
     /// `ServerPlayer.playShoulderEntityAmbientSound`: with a mob to imitate

@@ -48,12 +48,13 @@ impl Game<'_> {
     }
     /// A registered provider's definition.
     fn provider_file(&self, registry: &str, id: &str) -> Option<Value> {
-        let id = horizon_client::command::args::normalized(id);
-        match registry {
-            "minecraft:predicate" => self.fns.store.predicates.get(id.as_ref()),
-            _ => self.context_registry(registry)?.get(id.as_ref()),
-        }
-        .cloned()
+        let (ns, path) = id.split_once(':').unwrap_or(("minecraft", id));
+        let dir = registry.trim_start_matches("minecraft:");
+        let file = self
+            .options
+            .resources
+            .join(format!("data/{ns}/{dir}/{path}.json"));
+        serde_json::from_slice(&std::fs::read(file).ok()?).ok()
     }
     /// The compute context the command's source literal selects.
     pub(in crate::game) fn compute_context(&mut self, ctx: &Context) -> R<ComputeContext> {
@@ -271,18 +272,12 @@ impl Game<'_> {
                             Some(x) => self.provider_float(x, c, d)?,
                             None => 0.0,
                         };
-                        // `ContextFloatProvider.getFloatOrThrow`: a non-finite
-                        // probability is an ArithmeticException, which
-                        // `ComputeCommand.computeAsInt` reports.
-                        if !p.is_finite() {
-                            return Err(format!("Invalid value: {}", float_to_string(p)));
-                        }
                         (0..n.max(0))
                             .filter(|_| self.world.random.next_float() < p)
                             .count() as i32
                     }
                     "conditional" | "number_dispatcher" | "weighted_list" => {
-                        match self.provider_select(o, c, d)? {
+                        match self.provider_select(o, c)? {
                             Some(x) => self.provider_int(&x, c, d)?,
                             None => 0,
                         }
@@ -383,7 +378,7 @@ impl Game<'_> {
                         }
                     }
                     "conditional" | "number_dispatcher" | "weighted_list" => {
-                        match self.provider_select(o, c, d)? {
+                        match self.provider_select(o, c)? {
                             Some(x) => self.provider_float(&x, c, d)?,
                             None => 0.0,
                         }
@@ -395,14 +390,10 @@ impl Game<'_> {
         }
     }
     /// The branch a conditional, dispatcher or weighted list provider picks.
-    ///
-    /// `depth` is the calling provider's, so a condition that reads a provider
-    /// keeps counting levels (`provider_float`'s guard).
     fn provider_select(
         &mut self,
         o: &serde_json::Map<String, Value>,
         c: &ComputeContext,
-        depth: u32,
     ) -> Result<Option<Value>, Arith> {
         match o
             .get("type")
@@ -412,7 +403,7 @@ impl Game<'_> {
             Some("conditional") => {
                 let holds = o
                     .get("condition")
-                    .is_some_and(|x| self.compute_condition(x, c, depth));
+                    .is_some_and(|x| self.compute_condition(x, c));
                 Ok(if holds {
                     o.get("on_true").cloned()
                 } else {
@@ -428,7 +419,7 @@ impl Game<'_> {
                 {
                     if case
                         .get("condition")
-                        .is_some_and(|x| self.compute_condition(x, c, depth))
+                        .is_some_and(|x| self.compute_condition(x, c))
                     {
                         return Ok(case.get("value").cloned());
                     }
@@ -466,16 +457,13 @@ impl Game<'_> {
     }
     /// A loot condition in the compute context: references, the logical
     /// combinators and `match_block` on the context's block state.
-    ///
-    /// `depth` is the calling provider's: a `random_chance` chance continues
-    /// from it instead of starting over.
-    fn compute_condition(&mut self, cond: &Value, c: &ComputeContext, depth: u32) -> bool {
+    fn compute_condition(&mut self, cond: &Value, c: &ComputeContext) -> bool {
         match cond {
             Value::String(id) => match self.provider_file("minecraft:predicate", id) {
-                Some(def) => self.compute_condition(&def, c, depth),
+                Some(def) => self.compute_condition(&def, c),
                 None => false,
             },
-            Value::Array(list) => list.iter().all(|x| self.compute_condition(x, c, depth)),
+            Value::Array(list) => list.iter().all(|x| self.compute_condition(x, c)),
             Value::Object(o) => {
                 let ty = o
                     .get("type")
@@ -484,21 +472,19 @@ impl Game<'_> {
                     .unwrap_or("")
                     .trim_start_matches("minecraft:");
                 match ty {
-                    "inverted" => !o
-                        .get("term")
-                        .is_some_and(|x| self.compute_condition(x, c, depth)),
+                    "inverted" => !o.get("term").is_some_and(|x| self.compute_condition(x, c)),
                     "all_of" => o
                         .get("terms")
                         .and_then(Value::as_array)
                         .into_iter()
                         .flatten()
-                        .all(|x| self.compute_condition(x, c, depth)),
+                        .all(|x| self.compute_condition(x, c)),
                     "any_of" => o
                         .get("terms")
                         .and_then(Value::as_array)
                         .into_iter()
                         .flatten()
-                        .any(|x| self.compute_condition(x, c, depth)),
+                        .any(|x| self.compute_condition(x, c)),
                     "match_block" | "block_state_property" => {
                         let Some(p) = c.block else {
                             return false;
@@ -536,13 +522,7 @@ impl Game<'_> {
                         blocks_ok && props_ok
                     }
                     "random_chance" => {
-                        // `ContextFloatProvider.getFloat`: the chance is a
-                        // provider, and an exception or a non-finite value
-                        // reads as 0 (so the draw always fails).
-                        let chance = o
-                            .get("chance")
-                            .map_or(0.0, |v| self.provider_float(v, c, depth).unwrap_or(0.0));
-                        let chance = if chance.is_finite() { chance } else { 0.0 };
+                        let chance = o.get("chance").and_then(Value::as_f64).unwrap_or(0.0) as f32;
                         self.world.random.next_float() < chance
                     }
                     _ => {
@@ -556,119 +536,3 @@ impl Game<'_> {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    #[ignore = "daily"]
-    fn published_predicates_and_nested_provider_shorthand_evaluate() {
-        use crate::game::*;
-        use horizon_assets::resource_source::{ResourceRoot, ResourceSource};
-        use serde_json::json;
-        use std::{path::PathBuf, sync::Arc, time::Instant};
-
-        let root = PathBuf::from(
-            std::env::var_os("HORIZON_TEST_RESOURCES")
-                .expect("set HORIZON_TEST_RESOURCES to prepared resources"),
-        );
-        let settings = Settings::default();
-        let mut loaded = load_resources(
-            ResourceRoot::directory(root.clone()),
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            Instant::now(),
-            false,
-            execution_role::ExecutionRole::IntegratedServer,
-            &Progress::new(),
-            &mut |_, _| unreachable!(),
-        )
-        .unwrap();
-        let fixture = std::env::current_dir()
-            .unwrap()
-            .join("compute-owner-providers");
-        for (registry, value) in [
-            ("context_int_provider", json!(17)),
-            ("context_float_provider", json!(2.5)),
-        ] {
-            let dir = fixture.join("data/minecraft").join(registry).join("nested");
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join("value.json"), value.to_string()).unwrap();
-        }
-        Arc::get_mut(&mut loaded.resources)
-            .unwrap()
-            .rest
-            .get_mut()
-            .unwrap()
-            .providers = horizon_client::providers::Providers::load(&fixture);
-        std::fs::remove_dir_all(&fixture).unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        options.execution_role = execution_role::ExecutionRole::IntegratedServer;
-        let mut game = Game::new(
-            &loaded.resources,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&ResourceSource::directory(root)),
-            None,
-        )
-        .unwrap();
-        game.fns.store.predicates.insert(
-            "minecraft:nested/true".into(),
-            json!({"condition": "minecraft:all_of", "terms": []}),
-        );
-        let context = ComputeContext::default();
-        for id in ["nested/value", "minecraft:nested/value"] {
-            assert_eq!(
-                game.provider_int(
-                    &json!({"type": "minecraft:add", "inputs": [id, 3]}),
-                    &context,
-                    0
-                ),
-                Ok(20),
-            );
-            assert_eq!(
-                game.provider_float(
-                    &json!({"type": "minecraft:add", "inputs": [id, 0.5]}),
-                    &context,
-                    0
-                ),
-                Ok(3.0),
-            );
-        }
-        for predicate in ["nested/true", "minecraft:nested/true"] {
-            assert_eq!(
-                game.provider_int(
-                    &json!({
-                        "type": "minecraft:conditional", "condition": predicate,
-                        "on_true": "nested/value", "on_false": -1
-                    }),
-                    &context,
-                    0,
-                ),
-                Ok(17),
-            );
-            assert_eq!(
-                game.provider_float(
-                    &json!({
-                        "type": "minecraft:number_dispatcher",
-                        "cases": [{"condition": predicate, "value": "nested/value"}],
-                        "default": -1
-                    }),
-                    &context,
-                    0,
-                ),
-                Ok(2.5),
-            );
-        }
-    }
-}
-
-#[cfg(test)]
-#[path = "compute_condition_tests.rs"]
-mod compute_condition_tests;

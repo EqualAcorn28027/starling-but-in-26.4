@@ -1,5 +1,5 @@
 use cap_std::fs::Dir;
-use horizon_platform::mod_package::output::Capture;
+use horizon_mod_package::output::Capture;
 use std::{
     io::Write,
     path::{Path, PathBuf},
@@ -19,12 +19,7 @@ fn raw_capture_privacy_flush_and_descendant_drain() {
         }
         let root = tempfile::tempdir().unwrap();
         let status = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--include-ignored",
-                "--exact",
-                "process::output_tests::actor",
-                "--nocapture",
-            ])
+            .args(["--exact", "process::output_tests::actor", "--nocapture"])
             .env("HORIZON_CAPTURE_TEST_ROOT", root.path())
             .env("HORIZON_CAPTURE_TEST_MODE", mode)
             .stdout(Stdio::null())
@@ -136,12 +131,7 @@ fn actor() {
     }
     if mode == "descendant" {
         let mut descendant = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--include-ignored",
-                "--exact",
-                "process::output_tests::actor",
-                "--nocapture",
-            ])
+            .args(["--exact", "process::output_tests::actor", "--nocapture"])
             .env("HORIZON_CAPTURE_TEST_MODE", "hold")
             .spawn()
             .unwrap();

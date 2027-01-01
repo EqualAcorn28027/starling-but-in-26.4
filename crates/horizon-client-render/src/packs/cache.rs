@@ -332,7 +332,12 @@ pub(super) fn hold(out: &Path) -> io::Result<()> {
                 .create(true)
                 .truncate(false)
                 .open(use_path(out))?;
-            file.lock_shared()?;
+            // Unlocked where the filesystem keeps no locks (Android's shared storage), as `build`.
+            if let Err(e) = file.lock_shared()
+                && e.kind() != io::ErrorKind::Unsupported
+            {
+                return Err(e);
+            }
             held.push((out.into(), file));
             held.len() - 1
         }
@@ -394,6 +399,10 @@ fn remove_unused(out: &Path) -> io::Result<()> {
         match lock.try_lock() {
             Ok(()) => {}
             Err(fs::TryLockError::WouldBlock) => return Ok(()),
+            // Without file locks nothing tells whether another game uses it: it stays.
+            Err(fs::TryLockError::Error(e)) if e.kind() == io::ErrorKind::Unsupported => {
+                return Ok(());
+            }
             Err(fs::TryLockError::Error(e)) => return Err(e),
         }
     }
@@ -417,7 +426,17 @@ pub(super) fn build(vanilla: &Path, packs: &[Pack], out: &Path) -> io::Result<()
         .create(true)
         .truncate(false)
         .open(lock_path(out))?;
-    lock.lock()?;
+    // A filesystem without file locks (Android's shared storage, where one game runs at a
+    // time): the overlay builds unlocked, as a world opens there (`save::SessionLock`).
+    if let Err(e) = lock.lock() {
+        if e.kind() != io::ErrorKind::Unsupported {
+            return Err(e);
+        }
+        log::warn!(
+            "Horizon: {} cannot be locked ({e}); building unlocked",
+            lock_path(out).display()
+        );
+    }
     let vanilla_key = absolute(vanilla)?;
     let marker_path = marker_path(out);
     let signature = pack_signature(packs);
@@ -1022,7 +1041,7 @@ mod tests {
             f.rebuild_matches(std::slice::from_ref(&pack));
             assert_eq!(
                 fs::read(f.0.join("cached").join(name)).unwrap(),
-                br#"{"p":"2","v":"1"}"#
+                br#"{"p":2,"v":1}"#
             );
             f.write(&format!("pack/extra/{name}"), br#"{"p":1}"#);
         }
@@ -1038,7 +1057,7 @@ mod tests {
             f.rebuild_matches(std::slice::from_ref(&pack));
             assert_eq!(
                 fs::read(f.0.join("cached").join(name)).unwrap(),
-                br#"{"p":"4","v":"1"}"#
+                br#"{"p":4,"v":1}"#
             );
             f.write(&format!("outside/{name}"), br#"{"p":3}"#);
         }
@@ -1127,9 +1146,9 @@ mod tests {
         for pack in [&a, &b, &a, &b] {
             f.rebuild_matches(std::slice::from_ref(pack));
             let expected = if pack.id == "a" {
-                br#"{"p":"a","v":"1"}"#
+                br#"{"p":"a","v":1}"#
             } else {
-                br#"{"p":"b","v":"1"}"#
+                br#"{"p":"b","v":1}"#
             };
             assert_eq!(fs::read(out.join(name)).unwrap(), expected);
         }

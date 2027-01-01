@@ -1,4 +1,4 @@
-//! Crossing a passage within a level (arismoko/horizon#3775, docs/modding/src/how-to/passages.md): the client
+//! Crossing a passage within a level (#3775, docs/modding/src/how-to/passages.md): the client
 //! moves its own player through (`ClientHost::cross_passage`) and tells its server the passage
 //! and where it crossed from; the server checks that move as any move (the hub,
 //! `lan/hub/passage_cross.rs`), finds the passage, asks the mods (`player_passage_cross`),
@@ -174,7 +174,7 @@ impl Game<'_> {
     /// Guest `gi`'s crossing of `id` from `from`: the whole check, the veto, the whole
     /// check again (a listener that removed the passage, moved the player or made it
     /// ineligible refuses the crossing), and only then where the player comes out, whose
-    /// chunk must be loaded and tracked too (ruling 10 on arismoko/horizon#3775: the server computes `to`
+    /// chunk must be loaded and tracked too (ruling 10 on #3775: the server computes `to`
     /// after the veto).
     fn decide_passage_cross(
         &mut self,
@@ -325,7 +325,7 @@ mod tests {
         let dimension = game.dim.id().to_owned();
         let mut receivers = listen(game, ["horizon", "horizon"]);
         game.lan.as_mut().unwrap().hub.guests.update_all(|g| {
-            g.dimension = dimension.as_str().into();
+            g.dimension = dimension.clone();
             g.loaded = true;
             g.load_timeout = 0;
             g.center = Some((0, 0));
@@ -398,7 +398,7 @@ mod tests {
     /// no correction follows. A passage that leads into the air: the confirmation, checked
     /// off the ground, and the fall after it pass too, and the player is not floating.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn the_server_follows_a_crossing_without_a_snap() {
         for (destination_y, steps) in [(65.5, [65.0, 65.0]), (75.5, [74.9216, 74.6862])] {
             with_guests(|game| {
@@ -477,7 +477,7 @@ mod tests {
     /// decided from its own `from` before the hub reads the second, and is followed; the
     /// second, read the next tick while the first's acceptance waits, is refused `Pending`.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn two_crossings_in_a_row_are_decided_each_from_its_own_source() {
         with_guests(|game| {
             let rx = scene(game, [0.5, 65.0, 8.25]);
@@ -515,7 +515,7 @@ mod tests {
     /// does not track, feet more than 20 blocks from the opening, and a move to where it
     /// crossed from that the move checks turn down.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn a_crossing_the_server_cannot_follow_is_refused_by_name() {
         with_guests(|game| {
             let rx = scene(game, [0.5, 65.0, 8.25]);
@@ -623,7 +623,7 @@ mod tests {
     /// A mod hears the crossing, its passage and the feet before it, before the server
     /// follows, and cancels it: refused as `Vetoed`, and the player stays.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES and an isolated process for native mods"]
     fn a_mod_vetoes_a_crossing_before_the_server_follows() {
         let mods = vec![mod_api::ModEntry::new("veto", Box::new(Veto))];
         mod_platform::testing::with_mods(mods.into(), || {

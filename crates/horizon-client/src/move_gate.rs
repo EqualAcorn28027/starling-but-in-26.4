@@ -1,10 +1,10 @@
-//! The client door of the move gate (arismoko/horizon#2414): the one function that arms a
+//! The client door of the move gate (#2414): the one function that arms a
 //! physical entity move, and the only code allowed to reach the collide
 //! entries. A family that resolves its own movement goes through a [`MoveGate`]
 //! here; `clippy.toml` bans calling the `resolve*` entries anywhere else, so a
 //! forgotten family cannot compile around the gate.
 //!
-//! [`arm`] is also where the `entity_move` hook fires (arismoko/horizon#2414, design arismoko/horizon#2308):
+//! [`arm`] is also where the `entity_move` hook fires (#2414, design #2308):
 //! decide, fire, apply — in that one function, on the authoritative side, only
 //! when a listener subscribes (one branch otherwise: no snapshot, no
 //! allocation, no mod scan).
@@ -20,7 +20,7 @@ use mod_api::MoveCause;
 use std::borrow::Cow;
 use std::io;
 
-/// The `entity_move` hook's target (arismoko/horizon#2414): the generated dispatch the
+/// The `entity_move` hook's target (#2414): the generated dispatch the
 /// catalog's generator requires of a target, with the loop's own reader as
 /// the context. Its declaration carries `isolate`, so the same generated
 /// walk is the one the move gate dispatches through — no alias, no second
@@ -37,40 +37,7 @@ pub fn native_entity_move(
     mod_api::dispatch_entity_move(&reader.context(), entity, kind, cause, delta, canceled);
 }
 
-/// The `player_move_check` hook's target: the generated dispatch, with the loop's own reader as
-/// the context. `allow` is set when a mod lets the move the named check refused stand.
-pub fn native_player_move_check(
-    context: &LoopContext,
-    player: u128,
-    name: &str,
-    reason: mod_api::MoveFail,
-    allow: &mut bool,
-) {
-    let reader = horizon_client_render::api_context::LoopReader(context);
-    mod_api::dispatch_player_move_check(&reader.context(), player, name, reason, allow);
-}
-
-/// Whether a mod lets the player's move stand though the server's `reason` check refused it
-/// (`player_move_check`). Only asked on the server's own tick and only while a mod listens: with
-/// none it costs one branch and the check stands.
-#[inline]
-pub fn move_check_allowed(
-    context: &LoopContext,
-    player: u128,
-    name: &str,
-    reason: mod_api::MoveFail,
-) -> bool {
-    if context.side() != LoopSide::Server
-        || !mod_api::__private::listened(mod_api::HookId::PlayerMoveCheck)
-    {
-        return false;
-    }
-    let mut allow = false;
-    native_player_move_check(context, player, name, reason, &mut allow);
-    allow
-}
-
-/// The cause the mod API names for a `MoverType` (`entity_move` of arismoko/horizon#2414):
+/// The cause the mod API names for a `MoverType` (`entity_move` of #2414):
 /// vanilla's five mover names, one for one.
 fn cause_of(cause: MoverType) -> MoveCause {
     match cause {
@@ -82,20 +49,7 @@ fn cause_of(cause: MoverType) -> MoveCause {
     }
 }
 
-/// The `MoverType` a mod API [`MoveCause`] names: [`cause_of`]'s inverse,
-/// or `None` for a cause this build does not know.
-pub fn mover_of(cause: MoveCause) -> Option<MoverType> {
-    match cause {
-        MoveCause::SelfMovement => Some(MoverType::SelfMovement),
-        MoveCause::Player => Some(MoverType::Player),
-        MoveCause::Piston => Some(MoverType::Piston),
-        MoveCause::ShulkerBox => Some(MoverType::ShulkerBox),
-        MoveCause::Shulker => Some(MoverType::Shulker),
-        _ => None,
-    }
-}
-
-/// Arm one physical `Entity.move` invocation (arismoko/horizon#2414): the entity `entity` is
+/// Arm one physical `Entity.move` invocation (#2414): the entity `entity` is
 /// about to move by `delta` for `cause`'s sake. The `entity_move` hook fires
 /// here — in this one function — on the authoritative side, and only when a
 /// listener subscribes; with none, or on a client's own prediction, the
@@ -146,7 +100,7 @@ pub fn arm_with<'k>(
         gate.skip();
         return;
     }
-    // Design arismoko/horizon#2308: replacement components lie in ±64 blocks and are finite;
+    // Design #2308: replacement components lie in ±64 blocks and are finite;
     // a malformed result is rejected whole — like the requested delta would
     // be — never clamped.
     if replaced.iter().all(|v| v.is_finite() && v.abs() <= 64.0) {
@@ -194,7 +148,7 @@ pub fn armed(
     armed_with(context, entity, || Cow::Borrowed(kind), cause, delta)
 }
 
-/// The collide entries: the move gate's own (arismoko/horizon#2414). The `clippy.toml` ban
+/// The collide entries: the move gate's own (#2414). The `clippy.toml` ban
 /// targets their callers; these wrappers are the one caller-side exception,
 /// and everything else resolves through them.
 #[allow(clippy::disallowed_methods)]
@@ -280,21 +234,3 @@ pub use collide::{
     scene as scene_resolve, scene_in_border_with as scene_resolve_in_border_with,
     scene_with_context as scene_resolve_with_context,
 };
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn mover_of_inverts_cause_of() {
-        for mover in [
-            MoverType::SelfMovement,
-            MoverType::Player,
-            MoverType::Piston,
-            MoverType::ShulkerBox,
-            MoverType::Shulker,
-        ] {
-            assert_eq!(mover_of(cause_of(mover)), Some(mover));
-        }
-    }
-}

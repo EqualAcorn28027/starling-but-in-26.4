@@ -120,25 +120,25 @@ fn reload_preserves_runtime_identity(kind: &str) {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources"]
 fn mob_data_load_keeps_runtime_identity() {
     reload_preserves_runtime_identity("minecraft:pig");
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources"]
 fn item_data_load_keeps_runtime_identity() {
     reload_preserves_runtime_identity("minecraft:item");
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources"]
 fn stand_data_load_keeps_runtime_identity() {
     reload_preserves_runtime_identity("minecraft:armor_stand");
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources"]
 fn frame_data_load_keeps_runtime_identity() {
     reload_preserves_runtime_identity("minecraft:item_frame");
 }
@@ -146,7 +146,7 @@ fn frame_data_load_keeps_runtime_identity() {
 /// Loading saved fields must not reopen LivingEntity's damage cooldown. The
 /// separate Entity immunity field remains writable through its saved NBT key.
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn data_edits_keep_hit_cooldown_separate_from_saved_immunity() {
     with_game(|game| {
         game.build_registries();
@@ -178,58 +178,5 @@ fn data_edits_keep_hit_cooldown_separate_from_saved_immunity() {
         let mob = game.mobs.iter().find(|m| m.id == id).unwrap();
         assert_eq!(mob.invulnerable, 20);
         assert_eq!(mob.invulnerable_time, 7);
-    });
-}
-
-/// `Entity.load` into a live rabbit merges through `setVariant`: merging an
-/// ordinary rabbit to evil keeps the killer's goals on the resident's AI
-/// (the copy-back of runtime AI must not discard the goals the load just
-/// kitted), with armor 8 and the transient attack bonus 3 + 5.
-#[test]
-#[ignore = "daily"]
-fn merging_an_ordinary_rabbit_to_evil_keeps_the_killer_goals() {
-    use horizon_client::mobs::finalize::{Attr, base_value, has_transient_modifier, value};
-    with_game(|game| {
-        let raw = Tag::Compound(
-            [
-                ("id".into(), Tag::String("minecraft:rabbit".into())),
-                (
-                    "Pos".into(),
-                    Tag::List(
-                        [8.5_f64, 65.0, 8.5]
-                            .map(|v| Tag::Double(v.to_bits()))
-                            .to_vec(),
-                    ),
-                ),
-            ]
-            .into_iter()
-            .collect(),
-        );
-        let target = game
-            .spawn_entity_from_nbt(raw)
-            .expect("fixture rabbit loads");
-        let Target::Mob(id) = target else {
-            panic!("a mob target, got {target:?}");
-        };
-        {
-            let mob = game.mobs.iter().find(|m| m.id == id).unwrap();
-            assert_ne!(mob.extra.variant, horizon_client::mobs::rabbit::EVIL);
-            assert!(!mob.ai.goals.has("MeleeAttack"));
-        }
-        let mut tag = game.entity_nbt_in_level(target).unwrap();
-        set_key(&mut tag, "RabbitType", Tag::Int(99));
-        game.apply_entity_nbt(target, tag).unwrap();
-        let mob = game.mobs.iter().find(|m| m.id == id).unwrap();
-        assert_eq!(mob.extra.variant, horizon_client::mobs::rabbit::EVIL);
-        assert!(mob.ai.goals.has("MeleeAttack"), "the bite goal survives");
-        assert!(mob.ai.targets.has("HurtByTarget"));
-        assert!(mob.ai.targets.has("NearestTarget"));
-        assert_eq!(base_value(mob, Attr::Armor), 8.0);
-        assert_eq!(value(mob, Attr::AttackDamage), 8.0, "base 3 plus the transient 5");
-        assert!(has_transient_modifier(
-            mob,
-            Attr::AttackDamage,
-            "minecraft:evil"
-        ));
     });
 }

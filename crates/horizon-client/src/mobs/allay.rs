@@ -5,7 +5,7 @@ use super::{
     Mob, MobEvent, MobWorld,
     anim::{Poses, State as AnimState},
     control::MoveKind,
-    goals::{AnimalPanic, Cx, Goal, LookAtPlayer, MOVE, RandomLookAround, Stroll, goal_clone},
+    goals::{Cx, Goal, LookAtPlayer, MOVE, Panic, RandomLookAround, Stroll, goal_clone},
     nav::NavKind,
 };
 use crate::health::DamageLevel;
@@ -18,9 +18,6 @@ use horizon_protocol::entity_data::PositionSource;
 #[cfg(test)]
 #[path = "allay_liked_player_tests.rs"]
 mod allay_liked_player_tests;
-#[cfg(test)]
-#[path = "allay_stroll_tests.rs"]
-mod allay_stroll_tests;
 pub mod interaction;
 
 // Allay state: `main_hand` the held filter; `State::inventory` the fetched stack,
@@ -78,14 +75,8 @@ impl GlobalPos {
     }
 }
 /// The identifier of a dimension as a `'static` string, for loading saves.
-/// A valid identifier keeps its own namespace (a custom level stays custom);
-/// a missing or invalid one is the overworld, as old saves assumed.
 pub fn dimension_id(id: &str) -> &'static str {
-    horizon_core::LevelKey::parse(id)
-        .ok()
-        .filter(|key| !key.path().is_empty())
-        .unwrap_or(horizon_core::LevelKey::OVERWORLD)
-        .id()
+    horizon_core::LevelKey::builtin_or_overworld(id).id()
 }
 /// `Level.dimension` of the level the mob ticks in.
 pub fn dimension(w: &MobWorld) -> &'static str {
@@ -247,12 +238,11 @@ pub fn register(m: &mut Mob) {
     // FlyingPathNavigation.setRequiredPathLength(48).
     m.set_required_path_length(48.0);
     let g = &mut m.ai.goals;
-    g.add(0, AnimalPanic::new(2.5));
+    g.add(0, Panic::new(2.5));
     g.add(1, Fetch);
     g.add(2, Deliver);
     g.add(3, StayClose);
-    // AllayAi's RandomStroll.fly(1.0F): getTargetFlyPos, 10 by 7.
-    g.add(4, Stroll::fly(1.0));
+    g.add(4, Stroll::flying(1.0));
     g.add(5, LookAtPlayer::new(6.0));
     g.add(6, RandomLookAround::default());
 }
@@ -724,19 +714,11 @@ mod allay_parity_tests {
         mob.no_ai = false;
         set_jukebox_playing(&mut mob, [0, 64, 0], true);
         assert!(mob.extra.flag, "AI");
-        // A panicking allay does not start dancing. Burning is not a panic:
-        // `isOnFire` only picks the water a panicking mob runs to.
+        // A burning allay panics: it does not start dancing.
         let mut burning = test_allay();
         burning.fire_ticks = 20;
         set_jukebox_playing(&mut burning, [0, 64, 0], true);
-        assert!(burning.extra.flag, "burning is not panicking");
-        let mut panicking = test_allay();
-        panicking.last_damage = Some((
-            crate::mobs::Damage::of(crate::mobs::DamageKind::MobAttack),
-            i64::from(panicking.age),
-        ));
-        set_jukebox_playing(&mut panicking, [0, 64, 0], true);
-        assert!(!panicking.extra.flag, "panicking");
+        assert!(!burning.extra.flag);
     }
 
     fn test_allay() -> Mob {

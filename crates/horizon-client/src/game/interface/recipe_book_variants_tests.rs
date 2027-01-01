@@ -86,7 +86,6 @@ fn game<'a>(
             max_players: 2,
             integrated: false,
             levels: Default::default(),
-            level_seeds: Default::default(),
         },
     )
     .unwrap();
@@ -170,7 +169,7 @@ fn grant(
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_recipe_with_eight_displays_sends_eight_entries() {
     let mut resources = None;
     let (mut game, rx) = game(&mut resources);
@@ -220,7 +219,7 @@ fn ghosts(rx: &mpsc::Receiver<horizon_client::lan::Out>) -> usize {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn control_a_multi_display_recipe_still_has_no_ghost() {
     let mut resources = None;
     let (mut game, rx) = game(&mut resources);

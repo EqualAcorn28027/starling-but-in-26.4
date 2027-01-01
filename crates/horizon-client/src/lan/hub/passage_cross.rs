@@ -1,4 +1,4 @@
-//! The hub's half of a guest's crossing of a passage within its level (arismoko/horizon#3775,
+//! The hub's half of a guest's crossing of a passage within its level (#3775,
 //! docs/modding/src/how-to/passages.md): the move to where the client crossed from, checked
 //! as any move; the position packet that accepts the crossing; and a refusal. The game finds
 //! the passage, asks the mods and works out where the player comes out, in between.
@@ -79,16 +79,7 @@ impl Hub {
         let flags = u8::from(g.on_ground);
         let rot = (g.yaw, g.pitch);
         // The caller reads the position at once, so the report is committed in place, never held.
-        self.position_change(
-            i,
-            cross.from,
-            rot,
-            flags,
-            (true, true),
-            Hearing::Crossing,
-            ctx,
-            events,
-        );
+        self.position_change(i, cross.from, rot, flags, Hearing::Crossing, ctx, events);
         let g = &self.guests[i];
         if g.awaiting_teleport.is_some() || g.position != crossing_source(cross.from) {
             // The move check sent its own correction, or kept the player where they were.

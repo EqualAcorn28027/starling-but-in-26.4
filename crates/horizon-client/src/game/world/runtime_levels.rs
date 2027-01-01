@@ -17,12 +17,9 @@ use horizon_world::{
         overrides::{DIMENSION_TYPES, DIMENSIONS, WorldgenOverrides, mod_dimensions},
     },
 };
-use mod_api::{
-    LevelRef, LevelResetError, LevelUnloadError, RuntimeGenerator, RuntimeLevel, RuntimeLevelError,
-};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use mod_api::{LevelRef, RuntimeGenerator, RuntimeLevel, RuntimeLevelError};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::{LazyLock, Mutex};
 
 /// How many runtime levels a server keeps open unless `horizon-max-runtime-levels` says otherwise.
 pub(in crate::game) const DEFAULT_CAP: usize = 64;
@@ -49,10 +46,6 @@ enum Request {
     Unload(String),
     /// The mod that asked, which a level with no entry cannot name any other way.
     Delete(&'static str, String),
-    /// Regenerate the vanilla levels from this seed: the mod that asked, and the seed.
-    Reset(&'static str, i64),
-    /// Save and close a level the world had at startup: the mod that asked, and the level's id.
-    UnloadWorld(&'static str, String),
 }
 
 /// The runtime levels of one world open: pure bookkeeping, which the game applies.
@@ -161,47 +154,6 @@ impl RuntimeTable {
         Ok(())
     }
 
-    /// A reset of the vanilla levels, behind the requests already made. One at a time.
-    pub(in crate::game) fn queue_reset(
-        &mut self,
-        owner: &'static str,
-        seed: i64,
-    ) -> Result<(), LevelResetError> {
-        if self
-            .queue
-            .iter()
-            .any(|request| matches!(request, Request::Reset(..)))
-        {
-            return Err(LevelResetError::Busy);
-        }
-        self.queue.push(Request::Reset(owner, seed));
-        Ok(())
-    }
-
-    /// Queue the save and close of the world level `id`, one request per level at a time.
-    pub(in crate::game) fn queue_world_unload(
-        &mut self,
-        owner: &'static str,
-        id: &str,
-    ) -> Result<(), LevelUnloadError> {
-        if self.queue.iter().any(
-            |request| matches!(request, Request::UnloadWorld(_, queued) if queued.as_str() == id),
-        ) {
-            return Err(LevelUnloadError::Busy);
-        }
-        self.queue.push(Request::UnloadWorld(owner, id.to_owned()));
-        Ok(())
-    }
-
-    /// The id of a level `owner` opened that is open now, which can hold the place of the level in use
-    /// while the vanilla levels are rebuilt or a world level is unloaded.
-    pub(in crate::game) fn holding_level_of(&self, owner: &str) -> Option<String> {
-        self.entries
-            .iter()
-            .find(|(_, entry)| entry.owner == owner && entry.state == State::Open)
-            .map(|(id, _)| id.clone())
-    }
-
     /// Whether `id` is open: a level waiting to open is not, one waiting to close still is, and so
     /// is one the idle close dropped from memory (it opens again when entered).
     pub(in crate::game) fn is_open(&self, id: &str) -> bool {
@@ -260,14 +212,6 @@ impl RuntimeTable {
             .is_some_and(|entry| entry.state != State::Opening)
     }
 
-    /// The own seed of each level in the table, by id: what the hub tells a joining client.
-    pub(in crate::game) fn seeds(&self) -> BTreeMap<String, i64> {
-        self.entries
-            .iter()
-            .map(|(id, entry)| (id.clone(), entry.level.seed))
-            .collect()
-    }
-
     /// The mod that opened `id`, or "?" for a level the table no longer holds.
     fn owner_of(&self, id: &str) -> &'static str {
         self.entries.get(id).map_or("?", |entry| entry.owner)
@@ -302,10 +246,7 @@ impl RuntimeTable {
 /// The JSON of the stem a runtime level is generated from, as a mod's registered level has one:
 /// the generator of the registered level `dimension_type` names, if any, with the generator
 /// `name` in place of its own.
-fn mod_stem(
-    dimension_type: &str,
-    name: &horizon_core::identifier::Identifier,
-) -> serde_json::Value {
+fn mod_stem(dimension_type: &str, name: &str) -> serde_json::Value {
     let mut generator = mod_dimensions()
         .iter()
         .find(|dimension| dimension.id == dimension_type)
@@ -318,60 +259,13 @@ fn mod_stem(
                 "biome_source": {"type": "minecraft:fixed", "biome": "minecraft:plains"},
             })
         });
-    generator["type"] = name.to_string().into();
+    generator["type"] = name.into();
     serde_json::json!({"type": dimension_type, "generator": generator})
-}
-
-/// What runtime levels' opens leaked into the game's `&'static` tables, kept so that every later
-/// open reuses it: opening and unloading one id over and over leaks once (arismoko/horizon#4019).
-#[derive(Default)]
-struct Leaked {
-    /// A level's names and dimension type, by its id and the dimension type it was opened with.
-    /// `resolve_type` reads only startup data, so the same pair always gives the same facts.
-    levels: HashMap<(String, String), (&'static str, &'static str, &'static DimensionFacts)>,
-    /// Every table of extra levels an open or unload made, reused when the same set comes back.
-    tables: Vec<&'static [ExtraLevel]>,
-}
-
-static LEAKED: LazyLock<Mutex<Leaked>> = LazyLock::new(Mutex::default);
-
-/// The names and facts of the level `id` of the dimension type `dimension_type`, leaked on its
-/// first open only.
-fn leaked_level(
-    id: &str,
-    dimension_type: &str,
-    facts: DimensionFacts,
-) -> (&'static str, &'static str, &'static DimensionFacts) {
-    let mut leaked = LEAKED.lock().unwrap_or_else(|e| e.into_inner());
-    *leaked
-        .levels
-        .entry((id.to_owned(), dimension_type.to_owned()))
-        .or_insert_with(|| {
-            (
-                id.to_owned().leak(),
-                dimension_type.to_owned().leak(),
-                Box::leak(Box::new(facts)),
-            )
-        })
-}
-
-/// `levels` as a `&'static` table: one leaked before with the same levels, or a new one.
-fn leaked_table(levels: Vec<ExtraLevel>) -> &'static [ExtraLevel] {
-    if levels.is_empty() {
-        return &[];
-    }
-    let mut leaked = LEAKED.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(table) = leaked.tables.iter().find(|table| ***table == levels[..]) {
-        return table;
-    }
-    let table: &'static [ExtraLevel] = levels.leak();
-    leaked.tables.push(table);
-    table
 }
 
 /// The shape and facts of the dimension type `level` names, for the level `id`: a vanilla type,
 /// or the type of a level a mod registered at startup. None for any other. Nothing is kept: the
-/// level's names are leaked into the game's tables only when it first opens (`leaked_level`).
+/// level's names are leaked into the game's tables only when it opens.
 fn resolve_type(id: &str, level: &RuntimeLevel) -> Option<(LevelShape, DimensionFacts)> {
     let mut overrides = WorldgenOverrides::default();
     if let Some(registered) = mod_dimensions()
@@ -462,10 +356,9 @@ fn tree_has_level_shape(folder: &Path) -> bool {
 /// save writes (`region`, `entities`, `poi`, `data`), one of the first three holding a folder, as
 /// the level `mymod:a/region` does under `mymod:a`, or a folder of `data` with a level's shape
 /// somewhere below (`mymod:a/data/ab`). Plain files are not levels, and what else `data` holds
-/// (mods keep their own files there) is not in the way, nor is a native world level's own
-/// `chunks.horizon` store. What cannot be read counts as a level: the delete is refused rather
-/// than remove what it could not look at.
-fn folder_holds_levels(folder: &Path, native_world: bool) -> bool {
+/// (mods keep their own files there) is not in the way. What cannot be read counts as a level:
+/// the delete is refused rather than remove what it could not look at.
+fn folder_holds_levels(folder: &Path) -> bool {
     let entries = match listing(folder) {
         Ok(entries) => entries,
         Err(unreadable) => return unreadable,
@@ -493,11 +386,6 @@ fn folder_holds_levels(folder: &Path, native_world: bool) -> bool {
                     }),
                     Err(unreadable) => !unreadable,
                 },
-                // A native level's own store, not a level below named `…/chunks.horizon`.
-                Some(horizon_client::save::NATIVE_STORE) => {
-                    horizon_client::save::is_own_native_store(&entry.path(), native_world)
-                        .unwrap_or(false)
-                }
                 _ => false,
             };
         if !own {
@@ -521,7 +409,7 @@ fn sharing_references_file(id: &str) -> Vec<String> {
 
 /// Fail if `path`, or a folder above it up to `stop` (included), is a link: a link would be
 /// followed out of the world. What does not exist is no link.
-pub(super) fn ensure_no_links(path: &Path, stop: &Path, include_path: bool) -> std::io::Result<()> {
+fn ensure_no_links(path: &Path, stop: &Path, include_path: bool) -> std::io::Result<()> {
     for folder in path.ancestors().skip(usize::from(!include_path)) {
         // `stop` itself, `dimensions` or `data`, is looked at too: a link there leads out of the
         // world as well.
@@ -578,7 +466,7 @@ pub(in crate::game) fn erase_level_files(
     folder_gone.and(file_gone)
 }
 
-pub(super) fn ignore_missing(result: std::io::Result<()>) -> std::io::Result<()> {
+fn ignore_missing(result: std::io::Result<()>) -> std::io::Result<()> {
     match result {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         other => other,
@@ -609,13 +497,20 @@ impl Generate {
         match &level.generator {
             RuntimeGenerator::Flat => Some(Self::Flat),
             RuntimeGenerator::Void => Some(Self::Void),
-            RuntimeGenerator::Mod(name) => {
-                let id = horizon_core::identifier::Identifier::parse_namespaced(name)?;
-                let (registered, _) = mod_chunk_generators().get_key_value(&id)?;
-                Some(Self::Stem(mod_stem(&level.dimension_type, registered)))
-            }
+            RuntimeGenerator::Mod(name) => Some(Self::Stem(mod_stem(&level.dimension_type, name))),
             _ => None,
         }
+    }
+}
+
+impl Dim {
+    /// Drops the dimension `id` that [`Self::add_extra`] added: its level is closed, or a remote
+    /// server's level that its client left.
+    pub(in crate::game) fn remove_extra(id: &str) {
+        super::EXTRA_DIMS
+            .write()
+            .unwrap()
+            .retain(|key| mod_api::__private::dimension_id(*key) != Some(id));
     }
 }
 
@@ -684,8 +579,8 @@ impl Game<'_> {
         }
         match &level.generator {
             RuntimeGenerator::Mod(name)
-                if horizon_core::identifier::Identifier::parse_namespaced(name)
-                    .is_none_or(|id| !mod_chunk_generators().contains_key(&id)) =>
+                if !horizon_core::identifier::Identifier::parse(name)
+                    .is_ok_and(|id| mod_chunk_generators().contains_key(&id)) =>
             {
                 return Err(RuntimeLevelError::UnknownGenerator);
             }
@@ -759,10 +654,7 @@ impl Game<'_> {
         let below = format!("{id}/");
         self.levels.runtime.any_below(id)
             || Dim::all().iter().any(|dim| dim.id().starts_with(&below))
-            || folder_holds_levels(
-                &horizon_client::save::dimension_dir(&self.world_root, id),
-                horizon_client::save::is_native_world(&self.world_root),
-            )
+            || folder_holds_levels(&horizon_client::save::dimension_dir(&self.world_root, id))
     }
 
     /// Whether the structure references file of `id` is also the file of a level that exists. A
@@ -792,7 +684,7 @@ impl Game<'_> {
     }
 
     /// Whether a player, or an arrival on its way, is in the level `dim`.
-    pub(super) fn level_has_players(&self, dim: Dim) -> bool {
+    fn level_has_players(&self, dim: Dim) -> bool {
         let id = dim.id();
         self.lan
             .as_ref()
@@ -843,8 +735,6 @@ impl Game<'_> {
                     }
                 }
                 Request::Delete(owner, id) => self.apply_runtime_delete(owner, &id),
-                Request::Reset(owner, seed) => self.apply_level_reset(owner, seed),
-                Request::UnloadWorld(owner, id) => self.apply_world_unload(owner, &id),
             }
         }
     }
@@ -863,20 +753,19 @@ impl Game<'_> {
             resolve_type(id, &level).ok_or("its dimension type is no longer known")?;
         // The tables the game reads a level's shape, type and place from learn it first; a failure
         // below takes it out of them again (`unpublish_runtime_level`).
-        let (id_name, dimension_type, facts) = leaked_level(id, &level.dimension_type, facts);
         let mut extras = self.level_shapes.extra.to_vec();
         extras.push(ExtraLevel {
-            id: id_name,
-            dimension_type,
+            id: id.to_owned().leak(),
+            dimension_type: level.dimension_type.clone().leak(),
             shape,
+            seed: Some(level.seed),
         });
-        self.level_shapes.extra = leaked_table(extras);
+        self.level_shapes.extra = extras.leak();
         if let Some(host) = self.lan.as_mut() {
             host.hub.config.levels = self.level_shapes;
-            host.hub.config.level_seeds = self.levels.runtime.seeds();
         }
         if let Ok(key) = LevelKey::parse(id) {
-            DimensionFacts::add_level(key, facts);
+            DimensionFacts::add_level(key, Box::leak(Box::new(facts)));
         }
         Dim::add_extra(id);
         let dim = Dim::extra(id).ok_or("the level was not added")?;
@@ -978,17 +867,13 @@ impl Game<'_> {
             .copied()
             .filter(|level| level.id != id)
             .collect();
-        self.level_shapes.extra = leaked_table(extras);
+        self.level_shapes.extra = extras.leak();
         if let Some(host) = self.lan.as_mut() {
             host.hub.config.levels = self.level_shapes;
-            host.hub.config.level_seeds = self.levels.runtime.seeds();
             host.hub.close_views_of(id);
         }
         if let Ok(key) = LevelKey::parse(id) {
             DimensionFacts::remove_level(key);
-            // The sea level this opening registered leaves with it, so reopening the same
-            // id (say, as flat) does not inherit the previous generator's sea level.
-            horizon_world::level::remove_sea_level(key);
         }
     }
 

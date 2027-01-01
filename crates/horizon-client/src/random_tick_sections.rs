@@ -2,11 +2,12 @@
 //! (`LevelChunkSection.isRandomlyTicking`), memoized per section.
 use crate::{
     blocks::BlockFacts,
-    chunk::{Chunk, MIN_Y, Section},
+    chunk::{Chunk, MIN_Y, SECTIONS, Section},
     fast_hash::FxHashMap,
     section_mask::SectionMask,
 };
 use horizon_world::{level::RandomTickMask, registry::BlockStateId};
+use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
 /// A value snapshot, in ascending section order, with no per-chunk allocation.
@@ -27,16 +28,12 @@ impl Default for Sections {
 impl Sections {
     /// The minimum Y of the lowest section in the set from block `min_y` up.
     pub fn from(self, min_y: i32) -> Option<i32> {
-        self.next_from(min_y)
-    }
-    /// [`Self::from`], scanning the mask from the word holding `min_y` up
-    /// instead of building the masked-off copy first.
-    #[inline]
-    pub fn next_from(self, min_y: i32) -> Option<i32> {
         let index = ((min_y - self.base) >> 4).max(0) as usize;
-        self.mask
-            .next_from(index)
-            .map(|i| self.base + i as i32 * 16)
+        Sections {
+            mask: self.mask.from(index),
+            ..self
+        }
+        .next()
     }
 }
 impl Iterator for Sections {
@@ -53,121 +50,67 @@ impl Iterator for Sections {
 }
 impl ExactSizeIterator for Sections {}
 
-#[derive(Default)]
 struct Cached {
     chunk: Weak<Chunk>,
     /// The section each bit of `sections` was read from.
     read: Vec<Weak<Section>>,
     sections: Sections,
     /// Each ticking section's [`RandomTickMask`], built at its first draw
-    /// and dropped when the section is read again. Owned, never shared by a
-    /// reference count: the tick thread takes a mask per ticking section per
-    /// tick, and an atomic count on a mask out of cache stalled the whole random
-    /// tick loop, while an `Rc` cannot move with the level to a region's thread.
-    /// [`RandomTickSections::next_masked`] hands out a plain copy (four words),
-    /// so nothing in the loop counts references.
-    masks: Vec<Option<RandomTickMask>>,
+    /// and dropped when the section is read again. `Rc`, not `Arc`: the
+    /// tick thread hands one out per ticking section per tick, and an atomic
+    /// count on a mask out of cache stalled the whole random tick loop.
+    masks: Vec<Option<Rc<RandomTickMask>>>,
 }
-impl Cached {
-    /// Re-read `chunk`'s sections whose section (or the chunk carrying them)
-    /// changed since they were last read; drop those sections' masks.
-    fn refresh(&mut self, chunk: &Arc<Chunk>, random: &mut impl FnMut(u32) -> bool) {
-        if self.chunk.as_ptr() != Arc::as_ptr(chunk) {
-            if self.read.len() != chunk.sections.len() || self.sections.base != chunk.min_y() {
-                self.read = chunk.sections.iter().map(|_| Weak::new()).collect();
-                self.masks = vec![None; chunk.sections.len()];
-                self.sections = Sections {
-                    mask: SectionMask::EMPTY,
-                    base: chunk.min_y(),
+/// Where one version of a section holds states that take random ticks.
+struct SectionPositions {
+    section: Weak<Section>,
+    /// By `chunk::index`.
+    bits: Box<[u64; 64]>,
+}
+impl SectionPositions {
+    fn new(section: &Arc<Section>, ticks: &impl Fn(u32) -> bool) -> Self {
+        let mut bits = Box::new([0; 64]);
+        let ticking: Option<Vec<u32>> = section
+            .blocks
+            .palette()
+            .map(|values| values.iter().copied().filter(|&v| ticks(v)).collect());
+        if !ticking.as_ref().is_some_and(Vec::is_empty) {
+            let mut states = [0; 4096];
+            section.unpack(&mut states);
+            for (i, &state) in states.iter().enumerate() {
+                let hit = match &ticking {
+                    Some(ticking) => ticking.contains(&state),
+                    None => ticks(state),
                 };
-            }
-            for (i, (section, read)) in chunk.sections.iter().zip(&mut self.read).enumerate() {
-                if read.as_ptr() == Arc::as_ptr(section) {
-                    continue;
+                if hit {
+                    bits[i / 64] |= 1 << (i % 64);
                 }
-                // `isRandomlyTicking`: the blocks themselves, not the palette,
-                // which keeps the states no block uses any more.
-                self.masks[i] = None;
-                if section.blocks.has(&mut *random) {
-                    self.sections.mask.insert(i);
-                } else {
-                    self.sections.mask.remove(i);
-                }
-                *read = Arc::downgrade(section);
             }
-            self.chunk = Arc::downgrade(chunk);
+        }
+        Self {
+            section: Arc::downgrade(section),
+            bits,
         }
     }
-    /// The lowest ticking section from `from_y` up in a chunk read by
-    /// [`Self::refresh`] just now, and its mask (built at this first ask).
-    fn masked_from(
-        &mut self,
-        chunk: &Arc<Chunk>,
-        mut candidate: impl FnMut(u32) -> bool,
-        from_y: i32,
-    ) -> Option<(i32, RandomTickMask)> {
-        let y = self.sections.next_from(from_y)?;
-        let index = ((y - self.sections.base) >> 4) as usize;
-        let mask = self.masks[index].get_or_insert_with(|| {
-            RandomTickSections::candidate_mask(&chunk.sections[index], &mut candidate)
-        });
-        Some((y, *mask))
-    }
-    /// [`Self::masked_from`] after a [`Self::refresh`] of `chunk`.
-    fn next_masked(
-        &mut self,
-        chunk: &Arc<Chunk>,
-        facts: &BlockFacts,
-        candidate: impl FnMut(u32) -> bool,
-        from_y: i32,
-    ) -> Option<(i32, RandomTickMask)> {
-        self.refresh(chunk, &mut |id| facts.get(BlockStateId(id)).random_ticks);
-        self.masked_from(chunk, candidate, from_y)
-    }
-    /// [`Self::masked_from`] for a chunk whose blocks have not changed since
-    /// it was refreshed (the caller checked the world revision): no refresh,
-    /// and `chunk` is asked of the weak reference only to build a mask that
-    /// is still missing.
-    fn next_masked_unchanged(
-        &mut self,
-        mut candidate: impl FnMut(u32) -> bool,
-        from_y: i32,
-    ) -> Option<(i32, RandomTickMask)> {
-        let y = self.sections.next_from(from_y)?;
-        let index = ((y - self.sections.base) >> 4) as usize;
-        if self.masks.get(index).is_some_and(Option::is_none) {
-            let chunk = self.chunk.upgrade()?;
-            self.masks[index] = Some(RandomTickSections::candidate_mask(
-                &chunk.sections[index],
-                &mut candidate,
-            ));
-        }
-        let mask = self.masks.get(index)?.as_ref()?;
-        Some((y, *mask))
+    /// Bit `w` set when `bits[w]` holds any position.
+    fn summary(&self) -> u64 {
+        self.bits
+            .iter()
+            .enumerate()
+            .fold(0, |summary, (w, &bits)| summary | u64::from(bits != 0) << w)
     }
 }
-/// Set the bits of `bits` for the 16-block groups `first..=last` (`last < 256`),
-/// a whole word at a time.
-fn set_groups(bits: &mut [u64; 4], first: usize, last: usize) {
-    debug_assert!(first <= last && last < 256);
-    let (fw, lw) = (first >> 6, last >> 6);
-    let lo = u64::MAX << (first & 63);
-    let hi = if last & 63 == 63 {
-        u64::MAX
-    } else {
-        (1u64 << ((last & 63) + 1)) - 1
-    };
-    if fw == lw {
-        bits[fw] |= lo & hi;
-        return;
-    }
-    bits[fw] |= lo;
-    for w in fw + 1..lw {
-        bits[w] = u64::MAX;
-    }
-    bits[lw] |= hi;
+/// A chunk's [`SectionPositions`], found as its sections are asked about.
+/// The summaries sit together: most picks need nothing else.
+struct ChunkPositions {
+    key: (i32, i32),
+    /// The version the sections were checked against.
+    chunk: Weak<Chunk>,
+    /// The sections found, by bit.
+    known: u32,
+    summaries: [u64; SECTIONS],
+    sections: [Option<SectionPositions>; SECTIONS],
 }
-
 /// Vanilla keeps a count of randomly ticking blocks and fluids per section,
 /// updated by every `setBlockState`, and ticks the sections where it is above
 /// zero. Here a section's answer is read from its blocks after any edit:
@@ -177,50 +120,96 @@ fn set_groups(bits: &mut [u64; 4], first: usize, last: usize) {
 /// next edit, and prevents address reuse. An unchanged chunk costs one
 /// pointer comparison; a changed one, a comparison per section and a read of
 /// the sections that changed. Clear this cache whenever the gameplay facts
-/// change (including resource reload).
+/// change (including resource reload). The ticking positions
+/// ([`Self::may_tick`]) follow sections the same way.
 #[derive(Default)]
 pub struct RandomTickSections {
     chunks: FxHashMap<(i32, i32), Cached>,
+    positions: Vec<ChunkPositions>,
+    position_index: FxHashMap<(i32, i32), usize>,
+    /// The chunk of the last [`Self::may_tick`]: a chunk's picks come in a row.
+    last: Option<usize>,
 }
 impl RandomTickSections {
     pub fn clear(&mut self) {
         self.chunks.clear();
+        self.positions.clear();
+        self.position_index.clear();
+        self.last = None;
     }
     pub fn remove(&mut self, key: &(i32, i32)) {
         self.chunks.remove(key);
-    }
-    /// Each region's chunks' cached sections, moved out for the region's ticks.
-    pub fn lend(
-        &mut self,
-        regions: usize,
-        region_of: impl Fn((i32, i32)) -> Option<usize>,
-        scope: Option<&[(i32, i32)]>,
-    ) -> Vec<Self> {
-        let mut out: Vec<Self> = (0..regions).map(|_| Self::default()).collect();
-        match scope {
-            // Only the chunks of `scope` can go: each is looked up, the cache is not walked.
-            Some(keys) => {
-                for &key in keys {
-                    if let Some(r) = region_of(key)
-                        && let Some(cached) = self.chunks.remove(&key)
-                    {
-                        out[r].chunks.insert(key, cached);
-                    }
-                }
+        if let Some(i) = self.position_index.remove(key) {
+            self.positions.swap_remove(i);
+            if let Some(moved) = self.positions.get(i) {
+                self.position_index.insert(moved.key, i);
             }
-            None => {
-                for (key, cached) in self.chunks.extract_if(|key, _| region_of(*key).is_some()) {
-                    out[region_of(key).expect("extracted for its region")]
-                        .chunks
-                        .insert(key, cached);
-                }
-            }
+            self.last = None;
         }
-        out
     }
-    /// The sections [`RandomTickSections::lend`] lent, back.
-    pub fn take_back(&mut self, region: Self) {
-        self.chunks.extend(region.chunks);
+    /// Whether the block at `(x, y, z)` of `chunk` (at `key`) may take a
+    /// random tick: false only when its section, as it is now, holds no
+    /// state `ticks` accepts there. Each version of a section is scanned
+    /// once; the same `ticks` must be passed until the cache is cleared.
+    pub fn may_tick(
+        &mut self,
+        key: (i32, i32),
+        chunk: &Arc<Chunk>,
+        x: i32,
+        y: i32,
+        z: i32,
+        ticks: impl Fn(u32) -> bool,
+    ) -> bool {
+        // A taller column's sections past the vanilla height are not kept.
+        let Some(s) = usize::try_from((y - chunk.min_y()) >> 4)
+            .ok()
+            .filter(|&s| s < chunk.sections.len().min(SECTIONS))
+        else {
+            return true;
+        };
+        let i = match self.last {
+            Some(i) if self.positions[i].key == key => i,
+            _ => {
+                let positions = &mut self.positions;
+                let i = *self.position_index.entry(key).or_insert_with(|| {
+                    positions.push(ChunkPositions {
+                        key,
+                        chunk: Weak::new(),
+                        known: 0,
+                        summaries: [0; SECTIONS],
+                        sections: std::array::from_fn(|_| None),
+                    });
+                    positions.len() - 1
+                });
+                self.last = Some(i);
+                i
+            }
+        };
+        let positions = &mut self.positions[i];
+        // An edit replaces the chunk (`Arc::make_mut` with this weak one):
+        // keep the sections it still shares.
+        if positions.chunk.as_ptr() != Arc::as_ptr(chunk) {
+            for (s, section) in chunk.sections.iter().enumerate().take(SECTIONS) {
+                if positions.sections[s]
+                    .as_ref()
+                    .is_some_and(|p| p.section.as_ptr() != Arc::as_ptr(section))
+                {
+                    positions.known &= !(1 << s);
+                }
+            }
+            positions.chunk = Arc::downgrade(chunk);
+        }
+        if positions.known & 1 << s == 0 {
+            let found = SectionPositions::new(&chunk.sections[s], &ticks);
+            positions.summaries[s] = found.summary();
+            positions.sections[s] = Some(found);
+            positions.known |= 1 << s;
+        }
+        let i = crate::chunk::index(x, y, z);
+        positions.summaries[s] & 1 << (i / 64) != 0
+            && positions.sections[s]
+                .as_ref()
+                .is_some_and(|p| p.bits[i / 64] & 1 << (i % 64) != 0)
     }
     /// The sections of `chunk` holding a randomly ticking block or fluid.
     pub fn get(&mut self, key: (i32, i32), chunk: &Arc<Chunk>, facts: &BlockFacts) -> Sections {
@@ -232,29 +221,7 @@ impl RandomTickSections {
         chunk: &Arc<Chunk>,
         mut random: impl FnMut(u32) -> bool,
     ) -> Sections {
-        let cached = Self::cached_entry(&mut self.chunks, key);
-        cached.refresh(chunk, &mut random);
-        cached.sections
-    }
-    fn cached_entry(chunks: &mut FxHashMap<(i32, i32), Cached>, key: (i32, i32)) -> &mut Cached {
-        chunks.entry(key).or_insert_with(|| Cached {
-            chunk: Weak::new(),
-            read: Vec::new(),
-            sections: Sections::default(),
-            masks: Vec::new(),
-        })
-    }
-    /// Take `key`'s cached sections out of the map for one chunk's random
-    /// tick, so its sections are asked of the cursor ([`ChunkCursor`]) with
-    /// no map lookup per section. [`Self::put_back`] returns it.
-    pub fn take_cursor(&mut self, key: (i32, i32)) -> ChunkCursor {
-        ChunkCursor {
-            cached: self.chunks.remove(&key).unwrap_or_default(),
-        }
-    }
-    /// Return a [`Self::take_cursor`] cursor to the map.
-    pub fn put_back(&mut self, key: (i32, i32), cursor: ChunkCursor) {
-        self.chunks.insert(key, cursor.cached);
+        Self::refresh(&mut self.chunks, key, chunk, &mut random).sections
     }
     /// The lowest ticking section of `chunk` ([`Self::get`]) from block
     /// `from_y` up: its minimum Y and its mask of the blocks a random tick can
@@ -266,56 +233,59 @@ impl RandomTickSections {
         key: (i32, i32),
         chunk: &Arc<Chunk>,
         facts: &BlockFacts,
-        candidate: impl FnMut(u32) -> bool,
+        mut candidate: impl FnMut(u32) -> bool,
         from_y: i32,
-    ) -> Option<(i32, RandomTickMask)> {
-        Self::cached_entry(&mut self.chunks, key).next_masked(chunk, facts, candidate, from_y)
+    ) -> Option<(i32, Rc<RandomTickMask>)> {
+        let cached = Self::refresh(&mut self.chunks, key, chunk, &mut |id| {
+            facts.get(BlockStateId(id)).random_ticks
+        });
+        let y = cached.sections.from(from_y)?;
+        let index = ((y - cached.sections.base) >> 4) as usize;
+        let mask = cached.masks[index].get_or_insert_with(|| {
+            Rc::new(Self::candidate_mask(&chunk.sections[index], &mut candidate))
+        });
+        Some((y, mask.clone()))
     }
     /// Builds, on the tick's helper threads (`crate::parallel`), the masks [`Self::next_masked`]
     /// will build at the first draw in each ticking section of the chunks `keys` names, from their
     /// blocks now (`chunk_of`), so the random tick loop finds them built. A mask only tells the loop
     /// which drawn blocks to read: the draws and the ticks are the same either way, and an edit
     /// before the loop reaches a section drops its mask as usual.
-    pub fn prepare_masks<'a>(
+    pub fn prepare_masks(
         &mut self,
         keys: &[(i32, i32)],
-        chunk_of: impl Fn((i32, i32)) -> Option<&'a Arc<Chunk>>,
+        chunk_of: impl Fn((i32, i32)) -> Option<Arc<Chunk>>,
         facts: &BlockFacts,
         candidate: &(impl Fn(u32) -> bool + Sync),
     ) {
-        let mut todo: Vec<((i32, i32), usize, Arc<Section>)> = Vec::new();
+        let mut todo: Vec<((i32, i32), usize, Arc<Chunk>)> = Vec::new();
         for &key in keys {
             let Some(chunk) = chunk_of(key) else {
                 continue;
             };
-            let cached = Self::cached_entry(&mut self.chunks, key);
-            cached.refresh(chunk, &mut |id| facts.get(BlockStateId(id)).random_ticks);
+            let cached = Self::refresh(&mut self.chunks, key, &chunk, &mut |id| {
+                facts.get(BlockStateId(id)).random_ticks
+            });
             for i in cached.sections.mask.iter() {
                 if cached.masks.get(i).is_some_and(Option::is_none) {
-                    todo.push((key, i, Arc::clone(&chunk.sections[i])));
+                    todo.push((key, i, Arc::clone(&chunk)));
                 }
             }
         }
         let masks = crate::parallel::par_map(&todo, 128, |part, out| {
             out.extend(
-                (part.iter()).map(|(_, _, section)| Self::candidate_mask(section, candidate)),
+                (part.iter())
+                    .map(|(_, i, chunk)| Self::candidate_mask(&chunk.sections[*i], candidate)),
             );
         });
         for ((key, i, _), mask) in todo.into_iter().zip(masks) {
             if let Some(cached) = self.chunks.get_mut(&key) {
-                cached.masks[i] = Some(mask);
+                cached.masks[i] = Some(Rc::new(mask));
             }
         }
     }
     fn candidate_mask(section: &Section, mut candidate: impl FnMut(u32) -> bool) -> RandomTickMask {
         let blocks = &section.blocks;
-        if let Some(state) = blocks.uniform() {
-            return RandomTickMask(if candidate(state) {
-                [u64::MAX; 4]
-            } else {
-                [0; 4]
-            });
-        }
         let mut ids = [0u16; 4096];
         if let Some(palette) = blocks.unpack_ids(&mut ids) {
             // ServerLevel.tickChunk's per-state eligibility is constant
@@ -348,36 +318,44 @@ impl RandomTickSections {
             RandomTickMask::of(&states, candidate)
         }
     }
-}
-
-/// One chunk's cached sections, taken out of [`RandomTickSections`] for its
-/// random tick ([`RandomTickSections::take_cursor`]): the tick asks it for
-/// each ticking section in turn, with no map lookup per section.
-pub struct ChunkCursor {
-    cached: Cached,
-}
-impl ChunkCursor {
-    /// The lowest ticking section of `chunk` from `from_y` up, re-reading
-    /// the sections that changed since the cursor last read `chunk`, and
-    /// its mask. As [`RandomTickSections::next_masked`], without the map.
-    pub fn next_masked(
-        &mut self,
+    fn refresh<'a>(
+        chunks: &'a mut FxHashMap<(i32, i32), Cached>,
+        key: (i32, i32),
         chunk: &Arc<Chunk>,
-        facts: &BlockFacts,
-        candidate: impl FnMut(u32) -> bool,
-        from_y: i32,
-    ) -> Option<(i32, RandomTickMask)> {
-        self.cached.next_masked(chunk, facts, candidate, from_y)
-    }
-    /// [`Self::next_masked`] for a chunk whose blocks have not changed since
-    /// the cursor read it (the caller checked the world revision): the
-    /// sections and masks stand, so nothing is re-read.
-    pub fn next_masked_unchanged(
-        &mut self,
-        candidate: impl FnMut(u32) -> bool,
-        from_y: i32,
-    ) -> Option<(i32, RandomTickMask)> {
-        self.cached.next_masked_unchanged(candidate, from_y)
+        random: &mut impl FnMut(u32) -> bool,
+    ) -> &'a mut Cached {
+        let cached = chunks.entry(key).or_insert_with(|| Cached {
+            chunk: Weak::new(),
+            read: Vec::new(),
+            sections: Sections::default(),
+            masks: Vec::new(),
+        });
+        if cached.chunk.as_ptr() != Arc::as_ptr(chunk) {
+            if cached.read.len() != chunk.sections.len() || cached.sections.base != chunk.min_y() {
+                cached.read = chunk.sections.iter().map(|_| Weak::new()).collect();
+                cached.masks = vec![None; chunk.sections.len()];
+                cached.sections = Sections {
+                    mask: SectionMask::EMPTY,
+                    base: chunk.min_y(),
+                };
+            }
+            for (i, (section, read)) in chunk.sections.iter().zip(&mut cached.read).enumerate() {
+                if read.as_ptr() == Arc::as_ptr(section) {
+                    continue;
+                }
+                // `isRandomlyTicking`: the blocks themselves, not the palette,
+                // which keeps the states no block uses any more.
+                cached.masks[i] = None;
+                if section.blocks.has(&mut *random) {
+                    cached.sections.mask.insert(i);
+                } else {
+                    cached.sections.mask.remove(i);
+                }
+                *read = Arc::downgrade(section);
+            }
+            cached.chunk = Arc::downgrade(chunk);
+        }
+        cached
     }
 }
 
@@ -430,13 +408,6 @@ mod tests {
                         expected.push(p);
                     }
                     let p = after.block_random_pos(-32, y, 48, 15);
-                    let i = ((p.y & 15) << 8 | (p.z & 15) << 4 | (p.x & 15)) as usize;
-                    if candidate(states[i]) {
-                        assert!(
-                            optimized.may_tick(p),
-                            "a candidate block is in a clear group"
-                        );
-                    }
                     if optimized.may_tick(p) {
                         actual.push(p);
                     }
@@ -444,17 +415,7 @@ mod tests {
             }
             assert_eq!(expected, actual);
             assert_eq!(before.random_tick_value, after.random_tick_value);
-            // Independent wrapping i32 LCG oracle, including coordinate bits,
-            // against the 16-block groups that hold at least one candidate.
-            let groups: [u64; 4] = std::array::from_fn(|w| {
-                let mut bits = 0u64;
-                for g in w * 64..(w + 1) * 64 {
-                    if states[g * 16..(g + 1) * 16].iter().any(|&s| candidate(s)) {
-                        bits |= 1 << (g & 63);
-                    }
-                }
-                bits
-            });
+            // Independent wrapping i32 LCG oracle, including coordinate bits.
             let mut value = 12345u32;
             let mut oracle = Vec::new();
             for y in [-48, 16] {
@@ -466,8 +427,7 @@ mod tests {
                         48 + ((value >> 10) & 15) as i32,
                     );
                     let i = ((p.y & 15) << 8 | (p.z & 15) << 4 | (p.x & 15)) as usize;
-                    let g = i >> 4;
-                    if groups[g >> 6] >> (g & 63) & 1 != 0 {
+                    if candidate(states[i]) {
                         oracle.push(p);
                     }
                 }
@@ -475,107 +435,6 @@ mod tests {
             assert_eq!(actual, oracle);
             assert_eq!(after.random_tick_value as u32, value);
         }
-    }
-
-    #[test]
-    fn mask_runs_and_uniform_match_a_per_block_mask() {
-        // Runs crossing word boundaries, at the section's start and end:
-        // odd states tick, even ones do not.
-        let mut states = [0u32; 4096];
-        for (range, value) in [
-            ((0, 1), 1),
-            ((1, 63), 2),
-            ((63, 65), 3),
-            ((65, 128), 4),
-            ((128, 4095), 5),
-            ((4095, 4096), 6),
-        ] {
-            states[range.0..range.1].fill(value);
-        }
-        let mut section = Section {
-            blocks: Section::from_blocks(&states),
-            ..Default::default()
-        };
-        let candidate = |id| id % 2 == 1;
-        assert_eq!(
-            RandomTickMask::of(&states, candidate),
-            RandomTickSections::candidate_mask(&section, candidate)
-        );
-        section.blocks = Section::from_blocks(&[7u32; 4096]);
-        assert_eq!(
-            RandomTickMask([u64::MAX; 4]),
-            RandomTickSections::candidate_mask(&section, |id| id == 7)
-        );
-        assert_eq!(
-            RandomTickMask([0; 4]),
-            RandomTickSections::candidate_mask(&section, |id| id == 8)
-        );
-    }
-
-    #[test]
-    fn cursor_matches_the_map_path_and_sees_edits() {
-        let mut chunk = Arc::new(Chunk::empty(0, 0));
-        Arc::make_mut(&mut chunk).set(0, MIN_Y, 0, 1);
-        Arc::make_mut(&mut chunk).set(0, MIN_Y + 32, 0, 2);
-        let mut reference = RandomTickSections::default();
-        let expected = reference
-            .get_with((0, 0), &chunk, |id| id != 0)
-            .collect::<Vec<_>>();
-        assert_eq!(expected, [MIN_Y, MIN_Y + 32]);
-        let mut cache = RandomTickSections::default();
-        cache.get_with((0, 0), &chunk, |id| id != 0);
-        let mut cursor = cache.take_cursor((0, 0));
-        assert!(cache.chunks.is_empty());
-        // The fresh ask reads the chunk (as the map path would), the next
-        // section up is the unchanged ask: same sections, same masks.
-        cursor.cached.refresh(&chunk, &mut |id| id != 0);
-        let mut via_cursor = Vec::new();
-        let mut from = MIN_Y;
-        while let Some((y, mask)) = cursor.cached.next_masked_unchanged(|id| id != 0, from) {
-            via_cursor.push(y);
-            // The block placed in this section ticks.
-            assert!(mask.may_tick(horizon_core::position::BlockPos::new(0, y, 0)));
-            from = y + 16;
-        }
-        assert_eq!(via_cursor, expected);
-        cache.put_back((0, 0), cursor);
-        assert_eq!(
-            cache
-                .get_with((0, 0), &chunk, |id| id != 0)
-                .collect::<Vec<_>>(),
-            expected
-        );
-        // An edit is seen on the next fresh read, through the map path.
-        let keep = chunk.clone();
-        Arc::make_mut(&mut chunk).set(0, MIN_Y + 16, 0, 1);
-        assert_eq!(
-            cache
-                .get_with((0, 0), &chunk, |id| id != 0)
-                .collect::<Vec<_>>(),
-            [MIN_Y, MIN_Y + 16, MIN_Y + 32]
-        );
-        drop(keep);
-    }
-
-    #[test]
-    fn a_mask_flags_a_group_with_a_candidate_and_clears_the_rest() {
-        use horizon_core::position::BlockPos;
-
-        // One candidate in group `1234 >> 4`: only that group is flagged, and
-        // every position of the group is allowed through (the draw reads and
-        // checks the block there).
-        let states = std::array::from_fn::<_, 4096, _>(|i| i as u32);
-        let mask = RandomTickMask::of(&states, |id| id == 1234);
-        let group = 1234 >> 4;
-        assert_eq!(mask.0[group >> 6], 1u64 << (group & 63));
-        for i in [1234usize, 1234 / 16 * 16, 1234 / 16 * 16 + 15] {
-            let p = BlockPos::new((i & 15) as i32, (i >> 8) as i32, ((i >> 4) & 15) as i32);
-            assert!(mask.may_tick(p));
-        }
-        let clear = RandomTickMask::of(&states, |_| false);
-        assert_eq!(clear.0, [0; 4]);
-        let p = BlockPos::new(1234 & 15, 1234 >> 8, (1234 >> 4) & 15);
-        assert!(!clear.may_tick(p));
     }
 
     #[test]
@@ -631,6 +490,32 @@ mod tests {
         assert_eq!(cache.get_with((0, 0), &chunk, |id| id == 0).len(), SECTIONS);
         cache.remove(&(0, 0));
         assert!(cache.chunks.is_empty());
+    }
+
+    #[test]
+    fn ticking_positions_follow_edits() {
+        let mut cache = RandomTickSections::default();
+        let mut chunk = Arc::new(Chunk::empty(1, -1));
+        let ticks = |id: u32| id == 7;
+        let at = |cache: &mut RandomTickSections, chunk: &Arc<Chunk>, x, y, z| {
+            cache.may_tick((1, -1), chunk, x, y, z, ticks)
+        };
+        assert!(!at(&mut cache, &chunk, 3, 70, 9));
+        Arc::make_mut(&mut chunk).set(3, 70, 9, 7);
+        assert!(at(&mut cache, &chunk, 3, 70, 9));
+        assert!(!at(&mut cache, &chunk, 4, 70, 9));
+        assert!(!at(&mut cache, &chunk, 3, 54, 9));
+        // A held copy keeps its version: the worker still has the block.
+        let worker = chunk.clone();
+        Arc::make_mut(&mut chunk).set(3, 70, 9, 2);
+        Arc::make_mut(&mut chunk).set(15, 79, 0, 7);
+        assert!(!at(&mut cache, &chunk, 3, 70, 9));
+        assert!(at(&mut cache, &chunk, 15, 79, 0));
+        assert!(at(&mut cache, &worker, 3, 70, 9));
+        // Outside the height there is no section to know about.
+        assert!(at(&mut cache, &chunk, 0, MIN_Y - 1, 0));
+        cache.remove(&(1, -1));
+        assert!(cache.positions.is_empty() && cache.position_index.is_empty());
     }
 
     #[test]
@@ -930,7 +815,12 @@ mod tick_parity {
             }
             let keys = lit(&prepared);
             let candidate = |id| behaviours.random_tick_candidate(BlockStateId(id));
-            prep_cache.prepare_masks(&keys, |key| prepared.chunks.get(&key), &facts, &candidate);
+            prep_cache.prepare_masks(
+                &keys,
+                |key| prepared.chunks.get(&key).cloned(),
+                &facts,
+                &candidate,
+            );
             for &(x, z) in &keys {
                 // Every ticking section's mask is there before the tick asks.
                 let now = prepared.chunks[&(x, z)].clone();
@@ -1017,4 +907,24 @@ mod tick_parity {
             }
         }
     }
+}
+
+fn set_groups(bits: &mut [u64; 4], first: usize, last: usize) {
+    debug_assert!(first <= last && last < 256);
+    let (fw, lw) = (first >> 6, last >> 6);
+    let lo = u64::MAX << (first & 63);
+    let hi = if last & 63 == 63 {
+        u64::MAX
+    } else {
+        (1u64 << ((last & 63) + 1)) - 1
+    };
+    if fw == lw {
+        bits[fw] |= lo & hi;
+        return;
+    }
+    bits[fw] |= lo;
+    for w in fw + 1..lw {
+        bits[w] = u64::MAX;
+    }
+    bits[lw] |= hi;
 }

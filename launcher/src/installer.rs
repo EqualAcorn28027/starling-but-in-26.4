@@ -7,7 +7,7 @@
 //! launcher's data folder only when asked, the game's folder never.
 //!
 //! Nothing here deletes a folder it didn't make: the install folder is always called
-//! "Horizon Launcher" ([`folder_for`]) and is removed with `remove_dir`, which only takes an empty one.
+//! [`APP_NAME`] ([`folder_for`]) and is removed with `remove_dir`, which only takes an empty one.
 //!
 //! Command lines (handled in `main` before the CLI parser, so MCP never sees them):
 //! `horizon-launcher-setup.exe` (window), `... setup --quiet [--dir <folder>] [--desktop-shortcut]`,
@@ -21,13 +21,13 @@ use std::path::{Path, PathBuf};
 use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
 use winreg::RegKey;
 
-pub const APP_NAME: &str = "Horizon Launcher";
-const BINARY: &str = "horizon-launcher.exe";
-const PUBLISHER: &str = "Horizon";
-const ABOUT_URL: &str = horizon_addresses::LAUNCHER_ABOUT;
-const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\HorizonLauncher";
-const OWN_KEY: &str = r"Software\Horizon\Launcher";
-const ASIDE_PREFIX: &str = "horizon-launcher-uninstall-";
+pub const APP_NAME: &str = crate::identity::DISPLAY_NAME;
+const BINARY: &str = crate::identity::WINDOWS_EXECUTABLE;
+const PUBLISHER: &str = crate::identity::PUBLISHER;
+const ABOUT_URL: &str = crate::identity::ABOUT_URL;
+const UNINSTALL_KEY: &str = crate::identity::UNINSTALL_KEY;
+const OWN_KEY: &str = crate::identity::INSTALL_KEY;
+const ASIDE_PREFIX: &str = crate::identity::UNINSTALL_PREFIX;
 
 pub use crate::setup_args::Mode;
 use crate::setup_args::{classify, Invocation};
@@ -46,7 +46,7 @@ pub enum Step {
 
 #[derive(Clone, Debug)]
 pub struct Options {
-    /// Where the launcher goes (always a folder called "Horizon Launcher").
+    /// Where the launcher goes (always a folder named for [`APP_NAME`]).
     pub dir: PathBuf,
     pub desktop: bool,
     /// Uninstall only: also delete the launcher's data folder.
@@ -89,7 +89,10 @@ pub fn is_setup_exe() -> bool {
     backend::exe_path()
         .file_stem()
         .and_then(|s| s.to_str())
-        .is_some_and(|s| s.to_ascii_lowercase().starts_with("horizon-launcher-setup"))
+        .is_some_and(|s| {
+            s.to_ascii_lowercase()
+                .starts_with(crate::identity::SETUP_PREFIX)
+        })
 }
 
 /// The window to open instead of the launcher: the wizard for the setup exe started without
@@ -116,7 +119,7 @@ pub fn default_dir() -> PathBuf {
         .join(APP_NAME)
 }
 
-/// The install folder for a folder the player picked: always one called "Horizon Launcher", so
+/// The install folder for a folder the player picked: always named for [`APP_NAME`], so
 /// uninstalling never has to guess what is ours.
 pub fn folder_for(chosen: &Path) -> PathBuf {
     if chosen
@@ -194,8 +197,6 @@ fn place(src: &Path, dest: &Path) -> io::Result<()> {
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no folder"))?;
     let name = dest.file_name().unwrap_or_default().to_string_lossy();
-    // The same lock as a self-update: the startup cleanup leaves this one's files alone.
-    let _lock = backend::lock_update(&backend::update_lock_file(dest)).map_err(io::Error::other)?;
     let pid = std::process::id();
     let temp = dir.join(format!("{name}.update-{pid}"));
     // A leftover from an earlier run (the same pid, a crash) must not stop the rename.
@@ -371,13 +372,7 @@ fn remove_all(path: &Path, left: &mut Vec<String>) {
 /// The ids of the other launchers running now (this process is a launcher too).
 fn running_launchers() -> Vec<u32> {
     let out = crate::process::command("tasklist")
-        .args([
-            "/FO",
-            "CSV",
-            "/NH",
-            "/FI",
-            "IMAGENAME eq horizon-launcher.exe",
-        ])
+        .args(["/FO", "CSV", "/NH", "/FI", crate::identity::PROCESS_FILTER])
         .output();
     out.map(|o| {
         crate::setup_args::other_launcher_pids(
@@ -442,7 +437,7 @@ fn named(path: &Path, name: &str) -> bool {
 /// of a moved data location, which the move lays out as `<folder>\launcher`, `\game` and `\build`.
 fn made_by_launcher(data: &Path, location: Option<&Roots>) -> bool {
     let laid_out = location.is_some_and(|r| r.launcher == data && named(&r.launcher, "launcher"));
-    named(data, "horizon-launcher") || laid_out
+    crate::identity::owns_launcher_data_dir(data) || laid_out
 }
 
 /// Whether `builds`, [`backend::build_dir`], goes with a data folder the launcher made. In a moved
@@ -451,40 +446,17 @@ fn builds_are_launchers(builds: &Path, data: &Path, location: Option<&Roots>) ->
     location.is_none() || builds.starts_with(data) || named(builds, "build")
 }
 
-/// Deletes the data folder and the build folder that goes with it, when the launcher made them.
-/// `builds` is asked first: a profile whose name isn't ASCII keeps its build folder in
-/// %ProgramData% under a random name that only `data` remembers (`backend::build_dir`), so once
-/// `data` is gone the name is gone with it.
-fn remove_data_and_builds(
-    data: &Path,
-    location: Option<&Roots>,
-    builds: impl FnOnce() -> PathBuf,
-    left: &mut Vec<String>,
-) {
-    // Only a folder the launcher made: `HORIZON_LAUNCHER_HOME` may point anywhere.
-    if !made_by_launcher(data, location) {
-        left.push(format!(
-            "{} (not the launcher's own folder)",
-            data.display()
-        ));
-        return;
-    }
-    let builds = builds();
-    remove_all(data, left);
-    if builds_are_launchers(&builds, data, location) {
-        remove_all(&builds, left);
-    } else {
-        left.push(format!(
-            "{} (not the launcher's own folder)",
-            builds.display()
-        ));
-    }
-}
-
 /// Takes the install away. Returns what could not be removed (a file in use, say).
 pub fn uninstall(remove_data: bool, progress: impl Fn(Step, f32)) -> Result<Vec<String>, String> {
     let dir = registered()
-        .ok_or("Horizon Launcher is not installed for this account.")?
+        .ok_or_else(|| {
+            crate::i18n::tr(if cfg!(horizon_fork_launcher) {
+                "Horizon Fork Launcher (arismoko) is not installed for this account."
+            } else {
+                "Horizon Launcher is not installed for this account."
+            })
+            .to_string()
+        })?
         .dir;
     close_running_launchers(&progress);
     clean_aside(&dir);
@@ -520,13 +492,13 @@ pub fn uninstall(remove_data: bool, progress: impl Fn(Step, f32)) -> Result<Vec<
         }
     }
     // `Software\Horizon` goes only when nothing else (the game) keeps anything in it.
-    if let Ok(parent) = hkcu.open_subkey_with_flags(r"Software\Horizon", KEY_READ) {
+    if let Ok(parent) = hkcu.open_subkey_with_flags(crate::identity::REGISTRY_PARENT, KEY_READ) {
         let empty = parent
             .query_info()
             .is_ok_and(|info| info.sub_keys == 0 && info.values == 0);
         drop(parent);
         if empty {
-            let _ = hkcu.delete_subkey(r"Software\Horizon");
+            let _ = hkcu.delete_subkey(crate::identity::REGISTRY_PARENT);
         }
     }
 
@@ -540,7 +512,7 @@ pub fn uninstall(remove_data: bool, progress: impl Fn(Step, f32)) -> Result<Vec<
     // Only what setup and self-updates put there: the launcher and what they moved aside.
     for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().to_lowercase();
-        if name == BINARY || name.starts_with("horizon-launcher.exe.") {
+        if name == BINARY || name.starts_with(crate::identity::WINDOWS_EXECUTABLE_PREFIX) {
             remove_file(&entry.path(), &mut left);
         }
     }
@@ -557,46 +529,38 @@ pub fn uninstall(remove_data: bool, progress: impl Fn(Step, f32)) -> Result<Vec<
         progress(Step::Data, 0.8);
         let data = backend::data_dir();
         let location = moved_location();
-        remove_data_and_builds(&data, location.as_ref(), backend::build_dir, &mut left);
-        remove_moved_cargo_home(
-            crate::rust_toolchain::moved_cargo_home().as_deref(),
-            &mut left,
-        );
+        // Only a folder the launcher made: `HORIZON_LAUNCHER_HOME` may point anywhere.
+        if made_by_launcher(&data, location.as_ref()) {
+            remove_all(&data, &mut left);
+            // A profile whose name isn't ASCII keeps the build folder in %ProgramData%
+            // (`backend::build_dir`); it is the launcher's too. Already gone with `data` otherwise.
+            let builds = backend::build_dir();
+            if builds_are_launchers(&builds, &data, location.as_ref()) {
+                remove_all(&builds, &mut left);
+            } else {
+                left.push(format!(
+                    "{} (not the launcher's own folder)",
+                    builds.display()
+                ));
+            }
+        } else {
+            left.push(format!(
+                "{} (not the launcher's own folder)",
+                data.display()
+            ));
+        }
     }
     progress(Step::Data, 1.0);
     Ok(left)
 }
 
-/// The Cargo home a build folder on FAT32 or exFAT keeps in this account's local app data
-/// (`rust_toolchain::moved_cargo_home`, #16702), wherever the data folder is now, with its lock and
-/// its folder there when nothing else is in it. It is the launcher's own, made for no other data.
-/// While a native build of another data folder holds it, it stays, and `left` says so; the claim
-/// is held until its lock file is gone (`rust_toolchain::remove_moved_cargo_home_lock`).
-fn remove_moved_cargo_home(home: Option<&Path>, left: &mut Vec<String>) {
-    let Some(home) = home else {
-        return;
-    };
-    match crate::rust_toolchain::claim_moved_cargo_home_to_remove(home) {
-        Ok(Some(claim)) => {
-            remove_all(home, left);
-            crate::rust_toolchain::remove_moved_cargo_home_lock(home, claim);
-        }
-        Ok(None) => {}
-        Err(error) => left.push(format!(
-            "{} ({})",
-            home.display(),
-            crate::native_mods::cache_error(error)
-        )),
-    }
-}
-
-/// After a self-update put `version` at `exe`: the Uninstall entry names the new version and size.
-/// Only for the registered install; a launcher unpacked from the ZIP touches nothing. `exe` is the
-/// file replaced, which on the mirror launchers' bridge is not the running installer.
-pub fn after_update(exe: &Path, version: &str) {
+/// After a self-update: the Uninstall entry names the new version and size. Only for the install
+/// this launcher runs from; a launcher unpacked from the ZIP touches nothing.
+pub fn after_update(version: &str) {
     let Some(registered) = registered() else {
         return;
     };
+    let exe = backend::exe_path();
     if !exe
         .parent()
         .is_some_and(|dir| same_path(dir, &registered.dir))
@@ -664,60 +628,24 @@ mod tests {
     fn the_install_folder_is_always_ours() {
         assert_eq!(
             folder_for(Path::new(r"C:\Games")),
-            PathBuf::from(r"C:\Games\Horizon Launcher")
+            PathBuf::from(if cfg!(horizon_fork_launcher) {
+                r"C:\Games\Horizon Fork Launcher (arismoko)"
+            } else {
+                r"C:\Games\Horizon Launcher"
+            })
         );
         assert_eq!(
-            folder_for(Path::new(r"C:\Games\horizon launcher")),
-            PathBuf::from(r"C:\Games\horizon launcher")
+            folder_for(Path::new(if cfg!(horizon_fork_launcher) {
+                r"C:\Games\horizon fork launcher (arismoko)"
+            } else {
+                r"C:\Games\horizon launcher"
+            })),
+            PathBuf::from(if cfg!(horizon_fork_launcher) {
+                r"C:\Games\horizon fork launcher (arismoko)"
+            } else {
+                r"C:\Games\horizon launcher"
+            })
         );
-    }
-
-    /// #16702: uninstalling with the data takes the Cargo home a build folder on FAT32 or exFAT
-    /// kept in local app data, its lock, and its folder once that is empty; a folder with more in
-    /// it stays. While a native build of another data folder holds the home, it stays and is named.
-    #[test]
-    fn uninstall_removes_the_moved_cargo_home() {
-        let root =
-            std::env::temp_dir().join(format!("horizon-uninstall-cargo-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let folder = root.join("horizon-launcher");
-        let home = folder.join("cargo");
-        fs::create_dir_all(home.join("registry/src")).unwrap();
-        fs::write(home.join("registry/src/lib.rs"), b"").unwrap();
-        let mut left = Vec::new();
-        let held = crate::rust_toolchain::hold_moved_cargo_home(&home).unwrap();
-        remove_moved_cargo_home(Some(&home), &mut left);
-        assert_eq!(left.len(), 1, "{left:?}");
-        assert!(left[0].starts_with(&home.display().to_string()), "{left:?}");
-        assert!(home.join("registry/src/lib.rs").exists(), "kept while held");
-        drop(held);
-        left.clear();
-        remove_moved_cargo_home(Some(&home), &mut left);
-        assert!(left.is_empty(), "{left:?}");
-        assert!(
-            !folder.exists(),
-            "the home, its lock, and its folder once empty"
-        );
-        remove_moved_cargo_home(Some(&home), &mut left);
-        assert!(left.is_empty(), "nothing to remove is no error: {left:?}");
-        assert!(!folder.exists(), "and nothing is made");
-        // What a Storage clear leaves: the lock alone, which uninstalling takes with its folder.
-        drop(crate::rust_toolchain::hold_moved_cargo_home(&home).unwrap());
-        assert!(crate::rust_toolchain::moved_cargo_home_lock(&home).exists());
-        remove_moved_cargo_home(Some(&home), &mut left);
-        assert!(left.is_empty(), "{left:?}");
-        assert!(!folder.exists(), "a lone lock and its folder");
-        fs::create_dir_all(home.join("registry")).unwrap();
-        fs::write(folder.join("other"), b"").unwrap();
-        remove_moved_cargo_home(Some(&home), &mut left);
-        assert!(!home.exists());
-        assert!(
-            folder.join("other").exists(),
-            "a folder with more in it stays"
-        );
-        remove_moved_cargo_home(None, &mut left);
-        assert!(left.is_empty(), "{left:?}");
-        fs::remove_dir_all(&root).unwrap();
     }
 
     fn moved_to(folder: &str) -> Roots {
@@ -732,9 +660,9 @@ mod tests {
     #[test]
     fn uninstall_deletes_only_folders_the_launcher_made() {
         // The default folder, and one `HORIZON_LAUNCHER_HOME` names the same.
-        let default = Path::new(r"C:\Users\p\AppData\Roaming\horizon-launcher");
-        assert!(made_by_launcher(default, None));
-        assert!(builds_are_launchers(default, default, None));
+        let default = Path::new("profile").join(crate::identity::LAUNCHER_FOLDER);
+        assert!(made_by_launcher(&default, None));
+        assert!(builds_are_launchers(&default, &default, None));
         assert!(!made_by_launcher(Path::new(r"D:\Documents"), None));
         assert!(!made_by_launcher(Path::new(r"D:\Games\launcher"), None));
 
@@ -768,33 +696,6 @@ mod tests {
             Path::new(r"D:\Elsewhere\launcher"),
             Some(&moved)
         ));
-    }
-
-    /// The private build folder of a profile whose name isn't ASCII is named only in
-    /// `<data>/build-folder.txt`: uninstalling removes that folder as well, not a new one made
-    /// after the data folder is gone.
-    #[test]
-    fn uninstall_removes_the_private_build_folder_named_in_the_data_folder() {
-        let root = std::env::temp_dir().join(format!("horizon-uninstall-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let data = root.join("horizon-launcher");
-        let public = root.join("ProgramData");
-        let name = "horizon-launcher-0123456789abcdef0123456789abcdef";
-        fs::create_dir_all(&data).unwrap();
-        fs::create_dir_all(public.join(name).join("toolchain")).unwrap();
-        fs::write(data.join("build-folder.txt"), name).unwrap();
-        let find = || {
-            let remembered = fs::read_to_string(data.join("build-folder.txt"))
-                .unwrap_or_else(|_| "horizon-launcher-made-after-the-data-is-gone".into());
-            public.join(remembered.trim())
-        };
-        let mut left = Vec::new();
-        remove_data_and_builds(&data, None, find, &mut left);
-        assert!(left.is_empty(), "{left:?}");
-        assert!(!data.exists());
-        assert!(!public.join(name).exists(), "the build folder stayed");
-        assert_eq!(fs::read_dir(&public).unwrap().count(), 0);
-        let _ = fs::remove_dir_all(&root);
     }
 
     /// What the shell itself reads as the shortcut's target: the field Explorer starts from.

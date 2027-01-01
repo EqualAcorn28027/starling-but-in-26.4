@@ -1,19 +1,16 @@
 use super::*;
 
 impl Game<'_> {
-    /// `Level.playSound(player, …, SoundSource.BLOCKS, …)`: a guest's client
-    /// already predicted the sound (a fire starter, waxing, a tool's
-    /// transform), so play it locally on the server and forward it to the
-    /// other guests on Blocks without leaving it in the broadcast capture.
+    /// `Level.playSound(player, ...)`: a guest's client already predicted the
+    /// fire-starter sound, so play it locally on the server and forward it to
+    /// the other guests without leaving it in the broadcast capture.
     pub(super) fn play_block_use_sound(&mut self, sound: &str, at: [f64; 3], pitch: f32) {
-        let blocks = mod_api::SoundSource::Blocks;
         if self.lan_acting.is_some() {
             self.audio.play_unshared(sound, Some(at), 1.0, pitch);
-            self.guest_level_sounds
-                .push((sound.to_owned(), at, 1.0, pitch, blocks));
+            self.guest_block_sounds
+                .push((sound.to_owned(), at, 1.0, pitch));
         } else {
-            self.audio
-                .play_on(blocks.index(), sound, Some(at), 1.0, pitch);
+            self.audio.play(sound, Some(at), 1.0, pitch);
         }
     }
 
@@ -86,6 +83,21 @@ impl Game<'_> {
         if use_block.or(!(sneaking && hands_full))
             && let Some(hit) = block_hit
         {
+            // Create's arm in hand marks what it works with (arms.rs).
+            if self.use_arm_item(hit.pos) {
+                self.swing_arm();
+                return Ok(true);
+            }
+            // A content mod's machine (Create's depot, millstone: processing.rs).
+            if self.use_machine(hit.pos, hit.face) {
+                self.swing_arm();
+                return Ok(true);
+            }
+            // Create's belt connector on a shaft (belts.rs).
+            if self.use_belt_connector(hit.pos, sneaking) {
+                self.swing_arm();
+                return Ok(true);
+            }
             let state = self.world.block(hit.pos[0], hit.pos[1], hit.pos[2]);
             let mut block_answer =
                 self.use_item_on_block(hit, self.hand, held.as_ref(), mod_api::UsePhase::Block);
@@ -99,15 +111,6 @@ impl Game<'_> {
             }
             let mut chains_sign = false;
             if block_answer.is_none() {
-                // TntBlock.useItemOn belongs to the block phase, before
-                // ItemStack.useOn's adventure can_place_on gate. It reads the
-                // hand as the block phase's listeners left it, as
-                // `state.useItemOn(player.getItemInHand(hand), ...)` does.
-                if let Some(stack) = self.held().cloned()
-                    && self.ignite_tnt(&stack)?
-                {
-                    return Ok(true);
-                }
                 if self.use_on_cauldron(hit.pos)? {
                     self.swing_arm();
                     return Ok(true);
@@ -157,14 +160,7 @@ impl Game<'_> {
                     self.swing_arm();
                     return Ok(true);
                 }
-                block_answer = self.use_redstone_ore(
-                    hit.pos,
-                    hit.face,
-                    hit.point,
-                    hit.inside,
-                    self.keys.held(Mapping::Sneak),
-                    held.as_ref(),
-                )?;
+                block_answer = self.use_redstone_ore(hit.pos, held.as_ref())?;
                 match self.use_respawn_anchor(hit.pos, held.as_ref())? {
                     respawn_anchor::AnchorUse::Charged => {
                         self.swing_arm();
@@ -184,10 +180,9 @@ impl Game<'_> {
                     .or_else(|| self.use_decorated_pot(hit.pos, state, held.as_ref(), ItemOn))
                     .or_else(|| self.use_chiseled_bookshelf(hit, state, held.as_ref(), ItemOn));
             }
-            // `ServerPlayerGameMode.useItemOn` runs `BlockState.useItemOn` for
-            // either hand; only the main hand follows its TRY_WITH_EMPTY_HAND
-            // with `useWithoutItem`.
-            if !anchor_passed && !chains_sign {
+            // TRY_WITH_EMPTY_HAND: only the main hand's turn uses the block itself (useWithoutItem). The block's item behaviour hears both hands.
+            if !anchor_passed && !chains_sign && (self.hand == Hand::Main || block_answer.is_some())
+            {
                 let face = match hit.face {
                     [0, 1, 0] => Direction::Up,
                     [0, -1, 0] => Direction::Down,
@@ -279,13 +274,13 @@ impl Game<'_> {
                     self.award_stat("used", &used.item, 1);
                     self.consume_held();
                 }
-                // FlowerPotBlock.useItemOn: the plant is potted and used up. Vanilla awards
-                // only POT_FLOWER here, never ITEM_USED for the plant.
+                // FlowerPotBlock.useItemOn: the plant is potted, used up, and counted.
                 if block_answer.is_none()
                     && pots_flower
                     && result == horizon_world::level::InteractionResult::Success
                     && let Some(used) = held.as_ref()
                 {
+                    self.award_stat("used", &used.item, 1);
                     self.award_custom_stat("pot_flower", 1);
                     self.consume_held();
                     if let (Some(player), Some(name)) =
@@ -412,6 +407,16 @@ impl Game<'_> {
         let (Some(stack), Some(info)) = (stack, info) else {
             return Ok(false);
         };
+        // Starling: the old hook first, for the mods made for it (native_compat.rs): a claimed
+        // use swings the hand, and neither the item's useOn nor its use runs.
+        if let Some(hit) = block_hit {
+            let mut claimed = false;
+            self.native_use_item_on_old(&stack, hit.pos, hit.face, &mut claimed);
+            if claimed {
+                self.swing_arm();
+                return Ok(true);
+            }
+        }
         if let Some(hit) = block_hit
             && let Some(answer) = self.item_on_interaction(hit, self.hand, &stack)
         {
@@ -433,11 +438,8 @@ impl Game<'_> {
             return Ok(true);
         }
         // ItemStack.useOn: after the block's own useItemOn/useWithoutItem
-        // passed, and only where the player may use an item on that block.
-        // DebugStickItem.useOn cycles the selected property.
-        let may_use_on = block_hit.is_some_and(|hit| self.may_use_on(hit.pos));
-        if may_use_on
-            && let Some(hit) = block_hit
+        // passed. DebugStickItem.useOn cycles the selected property.
+        if let Some(hit) = block_hit
             && let Some(success) = self.debug_stick_use_on(hit.pos)?
         {
             // `Minecraft.startUseItem`: the stick's client-side `useOn` is
@@ -455,22 +457,23 @@ impl Game<'_> {
             }
             return Ok(true);
         }
-        if may_use_on && self.use_bone_meal(&stack)? {
+        // TntBlock.useItemOn is the block's own: a sneak with something in hand skips it, and
+        // the flint and steel or fire charge lights a fire on the TNT instead.
+        if block_hit.is_some()
+            && (self.use_bone_meal(&stack)?
+                || (!(sneaking && hands_full) && self.ignite_tnt(&stack)?))
+        {
             return Ok(true);
         }
         // ShearsItem.useOn: shears crop a growing plant's head to its top age.
-        if may_use_on
-            && let Some(hit) = block_hit
+        if let Some(hit) = block_hit
             && self.shears_crop(hit.pos, &stack)?
         {
             return self.finish_item_block_use(block_hit, before);
         }
         // A guest's UseItemOn stops at ItemStack.useOn: what Item.use does
         // (throw, drink, eat, raise, equip) waits for its UseItem.
-        let spawn_egg = horizon_client::block_entity_item::is_spawn_egg(
-            &stack,
-            world_items!(self).get(&stack.item),
-        );
+        let spawn_egg = stack.item.ends_with("_spawn_egg");
         use horizon_client::first_person::UseResult;
         let swings = self.swings_started;
         match self.use_tool(&stack, block_hit.is_some())? {
@@ -487,8 +490,7 @@ impl Game<'_> {
             UseResult::Pass => {}
         }
         // PotionItem.useOn comes before PotionItem.use's drink.
-        if may_use_on
-            && let Some(hit) = block_hit
+        if let Some(hit) = block_hit
             && self.use_water_bottle_on_block(hit.pos, hit.face, &stack)?
         {
             return Ok(true);
@@ -519,17 +521,13 @@ impl Game<'_> {
             || self.use_empty_map(&stack)
                 || self.use_book(&stack)
                 // KnowledgeBookItem.use: the recipes it names become known.
-                || self.use_knowledge_book(&stack))
+                || self.use_knowledge_book(&stack)
+                // Block items (heads, carved pumpkins) aimed at a block are
+                // placed first (useItemOn before useItem).
+                || (!(info.block.is_some() && block_hit.is_some())
+                    && self.equip_from_hand(&stack)))
         {
             return Ok(true);
-        }
-        // Block items (heads, carved pumpkins) aimed at a block are placed
-        // first (useItemOn before useItem).
-        if !on_block
-            && !(info.block.is_some() && block_hit.is_some())
-            && let Some(ends) = self.equip_use(&stack)
-        {
-            return Ok(ends);
         }
         if !on_block && &*stack.item == "minecraft:spyglass" {
             self.use_spyglass();
@@ -555,7 +553,7 @@ impl Game<'_> {
             self.use_instrument(&stack);
             return Ok(true);
         }
-        if !on_block && info.is("minecraft:bow") {
+        if !on_block && &*stack.item == "minecraft:bow" {
             // BowItem.use: ArrowNockEvent, then FAIL without ammunition.
             let found_projectile = self.get_projectile(&stack).is_some();
             let has_ammo = found_projectile || self.creative;
@@ -579,7 +577,7 @@ impl Game<'_> {
         // ItemStack.useOn passes in adventure mode unless the item's
         // can_place_on matches the clicked block; Item.use then runs as usual.
         if let Some(hit) = block_hit
-            && self.may_use_on(hit.pos)
+            && (self.may_build() || self.can_place_on_in_adventure(hit.pos))
             && (self.launch_firework(hit, &stack)
                 || self.place_minecart(hit, &stack)
                 || self.place_painting(hit, &stack)
@@ -587,19 +585,9 @@ impl Game<'_> {
                 || self.use_lodestone_compass(hit, &stack, before)
                 || self.use_map_on_banner(hit, &stack, before)
                 || self.place_armor_stand(hit, &stack)
-                || self.place_cushion(hit, &stack))
+                || self.place_cushion(hit, &stack)
+                || self.place_end_crystal(hit, &stack))
         {
-            return Ok(true);
-        }
-        // EndCrystalItem.useOn: its FAIL (another block, no free cell above, an
-        // entity in the cell) ends the click, so the off hand gets no turn.
-        if let Some(hit) = block_hit
-            && self.may_use_on(hit.pos)
-            && &*stack.item == "minecraft:end_crystal"
-        {
-            if !self.place_end_crystal(hit, &stack) {
-                self.use_failed = true;
-            }
             return Ok(true);
         }
         if self.use_ender_eye(&stack, block_hit.is_some())? {
@@ -628,8 +616,8 @@ impl Game<'_> {
         if info.block.is_none() {
             return Ok(false);
         }
-        if !self.may_use_on(hit.pos) {
-            // ItemStack.useOn passes in adventure mode; useItem eats.
+        if water_placement && !self.may_build() && !self.can_place_on_in_adventure(hit.pos) {
+            // The fluid-ray placement has its own target, selected by Item.use.
             return Ok(!on_block && self.start_eating(&info));
         }
         let face = match hit.face {
@@ -641,36 +629,27 @@ impl Game<'_> {
             _ => Direction::East,
         };
         // BlockItem.place through the vanilla placement rules.
+        let (yaw, pitch) = self.interaction_rotation();
         let ctx = PlaceContext {
             clicked_pos: BlockPos::new(hit.pos[0], hit.pos[1], hit.pos[2]),
             face,
             hit: Vec3::new(hit.point[0], hit.point[1], hit.point[2]),
-            inside: hit.inside,
-            source: PlacementSource::Player {
-                yaw: self.yaw,
-                pitch: self.pitch,
+            inside: false,
+            source: horizon_world::level::PlacementSource::Player {
+                yaw,
+                pitch,
                 sneaking: self.keys.held(Mapping::Sneak),
             },
             item: stack.item.to_string(),
             can_use_game_master_blocks: self.can_use_game_master_blocks(),
         };
-        let outcome = if self.player_placement_canceled(&ctx) {
+        let outcome = if self.player_place_canceled(&ctx) {
             PlaceOutcome::Failed
         } else {
-            self.sculk_prepare();
             self.with_level(|b, level, ticks| b.place_block(level, ticks, &ctx))
-        };
-        let too_high = match outcome {
-            PlaceOutcome::FailedTooHigh { limit } => Some(limit),
-            _ => None,
         };
         let PlaceOutcome::Placed { pos, state } = outcome else {
             self.process_level_events()?;
-            // `ScaffoldingBlockItem.updatePlacementContext`:
-            // `sendBuildLimitMessage(true, maxY)` as the walk stepped out.
-            if let Some(limit) = too_high {
-                self.build_limit_overlay(limit);
-            }
             // BlockItem.useOn: a consumable that could not be placed is used,
             // which ItemStack.useOn counts as a use of the item.
             if self.start_eating(&info) {
@@ -685,44 +664,36 @@ impl Game<'_> {
         let game_master = self.can_use_game_master_blocks();
         let state = self.lectern_placed(target, state, &stack, game_master)?;
         let state = self.apply_item_block_state(target, state, &stack)?;
+        // Create's arm takes the points marked for it.
+        self.arm_placed(target);
         let key = (target[0], target[1], target[2]);
-        // `LevelChunk.setBlockState`: finish watched sculk writes before
-        // `BlockItem.updateCustomBlockEntityTag` reads the new entity. The
-        // next sculk tick must not replace the entity after it takes the item data.
         if !self.world.block_entities.stateful_entity(state.0)
-            && !self.sculk_place_entity(key, state)
             && let Some(entity) = self.new_block_entity_for_state(state)
         {
             self.world.block_entities.insert(key, entity);
         }
-        self.apply_placed_item(target, &stack, game_master);
-        // Block.setPlacedBy.
-        match self.world.block_entities.get(&key) {
-            Some(BlockEntity::CommandBlock(_)) => {
-                let data = stack.data().is_some_and(|d| {
-                    d.other(horizon_client::block_entity_item::BLOCK_ENTITY_DATA)
-                        .is_some()
-                });
-                self.command_block_placed(key, !data);
+        if self.world.block_entities.get(&key).is_some() {
+            self.apply_placed_item(target, &stack, game_master);
+            // Block.setPlacedBy.
+            match self.world.block_entities.get(&key) {
+                Some(BlockEntity::CommandBlock(_)) => {
+                    let data = stack.data().is_some_and(|d| {
+                        d.other(horizon_client::block_entity_item::BLOCK_ENTITY_DATA)
+                            .is_some()
+                    });
+                    self.command_block_placed(key, !data);
+                }
+                Some(BlockEntity::StructureBlock(_)) => self.structure_block_placed(key),
+                Some(BlockEntity::JigsawBlock(_)) => self.jigsaw_block_placed(key),
+                Some(BlockEntity::TestBlock(_)) => self.test_block_placed(key),
+                Some(BlockEntity::Jukebox(_)) => self.jukebox_placed(target, &stack),
+                Some(BlockEntity::Sign(sign)) if !sign.waxed && sign.front.has_editable_text() => {
+                    self.open_text_edit(key, true)
+                }
+                _ => {}
             }
-            Some(BlockEntity::StructureBlock(_)) => self.structure_block_placed(key),
-            Some(BlockEntity::TestBlock(_)) => self.test_block_placed(key),
-            Some(BlockEntity::Jukebox(_)) => self.jukebox_placed(target, &stack),
-            Some(BlockEntity::Sign(sign))
-                if !sign.waxed
-                    && sign
-                        .front
-                        .has_editable_text(self.acting_player_text_filtering()) =>
-            {
-                self.open_text_edit(key, true)
-            }
-            _ => {}
         }
         let placer = self.native_acting_player();
-        // A placement callback may change the selected slot; consumption below
-        // stays bound to the slot the placement came from.
-        let source_slot = self.held_slot();
-        self.block_set_placed_by_at(pos, placer.map(mod_api::EntityRef::from), Some(&stack));
         self.block_item_placed(&stack, placer, pos, &ctx);
         // BlockItem.place's SUCCESS: the client swings with its own prediction.
         self.swing_arm_predicted();
@@ -742,60 +713,19 @@ impl Game<'_> {
         // BlockItem.place: the used statistic and the placed_block trigger.
         self.award_stat("used", &stack.item, 1);
         self.trigger_block("minecraft:placed_block", target, &stack);
+        // Starling: the old hook, for the mods made for it (native_compat.rs).
+        self.native_place_block(&stack, target, state);
         self.check_wither_spawn(target)?;
         self.check_golem_spawn(target)?;
-        use horizon_core::provenance::{Actor, Location};
-        if let Some(player) = self.lan_acting_uuid
-            && !self.creative
-            && self
-                .lan
-                .as_ref()
-                .is_some_and(|host| host.hub.provenance_on())
-            && super::storage::is_shulker_box(&stack.item)
-            && let Some(held) = self
-                .stack_in(source_slot)
-                .filter(|held| held.count == 1 && held.item == stack.item)
-                .cloned()
-        {
-            let slot = if source_slot == super::shield::OFFHAND_SLOT {
-                150
-            } else {
-                source_slot as u16
-            };
-            self.consume_slot_for_transfer(source_slot);
-            self.provenance_place_shulker(
-                target,
-                Location::PlayerSlot { player, slot },
-                held,
-                Actor::Player {
-                    uuid: player,
-                    creative: false,
-                    op: self.ui.registries.permission,
-                },
-            );
-        } else {
-            self.consume_placed_slot(source_slot, solid_bucket);
+        self.consume_held();
+        // SolidBucketItem.useOn: BucketItem.getEmptySuccessItem in hand.
+        if solid_bucket && !self.creative {
+            *self.held_mut() = Some(ItemStack::new("minecraft:bucket", 1));
         }
         // ItemStack.useOn applies the pre-use stack's component side effects
         // after the successful placement and its hand replacement.
         self.apply_use_cooldown(&stack);
         Ok(true)
-    }
-
-    /// Consume after placement. `SolidBucketItem.useOn` leaves
-    /// `BucketItem.getEmptySuccessItem` in the same hand.
-    pub(super) fn consume_placed_item(&mut self, solid_bucket: bool) {
-        self.consume_held();
-        if solid_bucket && !self.creative {
-            *self.held_mut() = Some(ItemStack::new("minecraft:bucket", 1));
-        }
-    }
-
-    fn consume_placed_slot(&mut self, slot: usize, solid_bucket: bool) {
-        self.consume_slot(slot);
-        if solid_bucket && !self.creative {
-            *self.stack_in_mut(slot) = Some(ItemStack::new("minecraft:bucket", 1));
-        }
     }
 }
 
@@ -900,18 +830,7 @@ impl Game<'_> {
                     Some(living) => self.entity_sound_source(living.entity())?,
                     None => mod_api::SoundSource::Players,
                 };
-                if !self.native_queue_sound(
-                    level,
-                    sound,
-                    at,
-                    source,
-                    1.0,
-                    1.0,
-                    super::native_level_effects::SoundBinding::default(),
-                    None,
-                ) {
-                    return None;
-                }
+                self.native_queue_sound(level, sound, at, source, 1.0, 1.0, None)?;
                 true
             }
             ConsumeEffect::Native { kind, data } => {
@@ -919,9 +838,7 @@ impl Game<'_> {
             }
         })
     }
-    /// BowItem.releaseUsing: power from charge time, arrows at power * 3, as
-    /// many as the weapon's `projectile_count` says, fanned by its
-    /// `projectile_spread`.
+    /// BowItem.releaseUsing: power from charge time, arrows at power * 3.
     pub(super) fn release_bow(&mut self, stack: &ItemStack, ticks: u32) {
         let ammo = self.get_projectile(stack);
         let mut charge = i32::try_from(ticks).unwrap_or(i32::MAX);
@@ -937,134 +854,52 @@ impl Game<'_> {
             return;
         };
         // BowItem.shootProjectile: shootFromRotation(power * 3, inaccuracy 1).
-        // AbstractArrow(type, owner, level, ...): getEyeY() - 0.1F, widened.
-        let p = Vec3::new(eye[0], eye[1] - f64::from(0.1_f32), eye[2]);
+        let p = Vec3::new(eye[0], eye[1] - 0.1, eye[2]);
         let ammo = ammo.stack;
+        let (power_bonus, infinity) = self.bow_enchantments(&ammo.item);
         let effect = dispenser::tipped_effect(&ammo).or_else(|| {
             (&*ammo.item == "minecraft:spectral_arrow").then_some(("minecraft:glowing", 200))
         });
         let kind = horizon_client::projectiles::ProjectileKind::Arrow {
-            base_damage: 2.0,
+            base_damage: 2.0 + power_bonus,
             critical: power >= 1.0,
             effect,
         };
-        // ProjectileWeaponItem.draw, then shoot: the weapon's enchantments
-        // decide how many arrows leave (`processProjectileCount`, Multishot:
-        // two more arrows), `useAmmo` settles how much of the stack the
-        // first drawn arrow uses, and only then does `shoot` fan the drawn
-        // arrows by `processProjectileSpread` (Multishot: ten degrees) —
-        // and only when at least one arrow was drawn, so a spread effect's
-        // random draws happen after the ammo_use draws, never for an empty
-        // volley.
-        let count = self.bow_projectile_count(stack);
-        // `useAmmo` for the first drawn arrow: `processAmmoUse` over 1 (0 for
-        // creative, whose materials are infinite), never for the rest. Over
-        // the stack's count it returns empty; 0 draws an intangible arrow;
-        // any other amount goes through `split(amount)`, whose negative
-        // copy is not drawn but whose `shrink(amount)` grows the stack.
-        let ammo_use = if self.creative || count == 0 {
-            0
-        } else {
-            self.process_ammo_use(stack, &ammo.item)
-        };
-        let ammo_count = i32::try_from(ammo.count).unwrap_or(i32::MAX);
-        let first_empty = ammo_use < 0 || ammo_use > ammo_count;
-        // Drawn arrows counted arithmetically, not collected first: a
-        // data-pack `projectile_count` has no upper bound, and the volley
-        // must not allocate (or fill) one entry per arrow before the
-        // durability stop below can end it. The first arrow is drawn only
-        // when it is not empty; every later arrow is intangible either way.
-        let first_drawn = count > 0 && !first_empty;
-        let drawn_count = if first_drawn {
-            count
-        } else {
-            count.saturating_sub(1)
-        };
-        // `shoot` evaluates the spread only for a non-empty volley.
-        let spread = if drawn_count > 0 {
-            self.bow_projectile_spread(stack)
-        } else {
-            0.0
-        };
-        // The first drawn arrow is `split(ammo_use)` (an intangible count-1
-        // copy when the amount is 0); the extras after it are forced
-        // infinite count-1 copies.
-        let first_count = if ammo_use > 0 { ammo_use as u32 } else { 1 };
+        let mut arrow = horizon_client::projectiles::Projectile::new(
+            kind,
+            p,
+            Some(horizon_client::mobs::Who::Player),
+        );
+        // ProjectileWeaponItem.useAmmo: creative and Infinity draw without
+        // using the ammo, so the arrow is CREATIVE_ONLY; else setOwner(player)
+        // lets it be picked up.
+        if let Some(a) = arrow.arrow.as_mut() {
+            a.set_item(&horizon_client::arrows::drawn_ammo(
+                &ammo,
+                self.creative || infinity,
+            ));
+            a.set_owner(Some(horizon_client::mobs::Who::Player));
+            a.fired_from_weapon = weapon;
+        }
         let (velocity, on_ground) = self.player.as_ref().map_or((Vec3::ZERO, true), |pl| {
             (self.known_player_movement(), pl.ground.on_ground)
         });
-        // ProjectileWeaponItem.shoot: an odd count is centred on the view, the
-        // arrows alternate either side of it, `direction` flipping per arrow.
-        // The fan is over the drawn arrows: a count of 0 draws nothing and
-        // vanilla skips `shoot` altogether.
-        let step = if drawn_count <= 1 {
-            0.0
-        } else {
-            2.0 * spread / (drawn_count - 1) as f32
-        };
-        let offset = (drawn_count.saturating_sub(1) % 2) as f32 * step / 2.0;
-        let mut direction = 1.0f32;
-        for index in 0..drawn_count {
-            let intangible = !first_drawn || index > 0 || ammo_use == 0;
-            let angle = offset + direction * index.div_ceil(2) as f32 * step;
-            direction = -direction;
-            let mut arrow = horizon_client::projectiles::Projectile::new(
-                kind.clone(),
-                p,
-                Some(horizon_client::mobs::Who::Player),
-            );
-            // AbstractArrow's constructor asks the weapon for its piercing count.
-            let pierce = self.bow_pierce(stack, &ammo);
-            // ProjectileWeaponItem.useAmmo: an amount of 0 (creative, or
-            // Infinity's `ammo_use` set 0 for this ammo) draws the arrow
-            // intangible, so it is CREATIVE_ONLY; the extra arrows of a
-            // volley are forced infinite the same way. Only a tangible first
-            // arrow is the player's to take.
-            let drawn = horizon_client::arrows::drawn_ammo_with_count(
-                &ammo,
-                if index == 0 && first_drawn {
-                    first_count
-                } else {
-                    1
-                },
-                intangible,
-            );
-            if let Some(a) = arrow.arrow.as_mut() {
-                a.set_item(&drawn);
-                a.set_owner(Some(horizon_client::mobs::Who::Player));
-                a.fired_from_weapon = weapon.clone();
-                a.pierce = pierce;
-            }
-            // AbstractArrow's pickup constructor: the ammo's CAN_BREAK
-            // component becomes the arrow's break predicate.
-            arrow.apply_can_break_from_stack(&drawn);
-            // Flame: the arrow is spawned burning (EnchantmentHelper.onProjectileSpawned).
-
-            // BowItem.shootProjectile: shootFromRotation(power * 3, inaccuracy 1).
-            arrow.shoot_from_rotation(
-                self.pitch,
-                self.yaw + angle,
-                0.0,
-                power * 3.0,
-                1.0,
-                velocity,
-                on_ground,
-            );
-            self.spawn_projectile(arrow, &ammo);
-            let (player, name, projectile) = (
-                horizon_client::lan::playerdata::ints_uuid(self.acting_player_uuid()),
-                self.acting_player_name().to_owned(),
-                self.next_entity,
-            );
-            self.native_entity_shoot_bow(player, &name, projectile, power * 3.0);
-            // ProjectileWeaponItem.shoot: one point of wear per arrow, and a
-            // bow that breaks mid-volley shoots no more.
-            let held = self.held().is_some();
-            self.damage_held(1);
-            if held && self.held().is_none() {
-                break;
-            }
-        }
+        arrow.shoot_from_rotation(
+            self.pitch,
+            self.yaw,
+            0.0,
+            power * 3.0,
+            1.0,
+            velocity,
+            on_ground,
+        );
+        self.spawn_projectile(arrow, &ammo);
+        let (player, name, projectile) = (
+            horizon_client::lan::playerdata::ints_uuid(self.acting_player_uuid()),
+            self.acting_player_name().to_owned(),
+            self.next_entity,
+        );
+        self.native_entity_shoot_bow(player, &name, projectile, power * 3.0);
         // ArrowState posts projectile_shoot on the arrow's first tick.
         let pitch = 1.0 / (self.world.random.next_float() * 0.4 + 1.2) + power * 0.5;
         // BowItem.releaseUsing: `playSound(null, getX(), getY(), getZ(), ...)`, at
@@ -1075,117 +910,19 @@ impl Game<'_> {
             .map_or(eye, |pl| [pl.position.x, pl.position.y, pl.position.z]);
         self.audio
             .play("minecraft:entity.arrow.shoot", Some(feet), 1.0, pitch);
-        self.award_stat("used", &stack.item, 1);
-        // useAmmo's `split(ammo_use)` settles the source stack for the first
-        // drawn projectile, and nothing for the rest: a positive amount
-        // shrinks the stack by it and an amount over the stack split
-        // nothing, a 0 (creative, Infinity) split nothing either, and a
-        // negative amount's split grew the stack by |amount| — except
-        // i32::MIN, whose wrapping negation in vanilla `grow(-amount)`
-        // stays i32::MIN and empties the stack instead.
-        if !self.creative && let Some(i) = arrow_slot {
+        self.award_stat("used", "minecraft:bow", 1);
+        if !self.creative
+            && !infinity
+            && let Some(i) = arrow_slot
+        {
             let cell = self.stack_in_mut(i);
             if let Some(s) = cell.as_mut() {
-                if ammo_use > 0 && !first_empty {
-                    s.count = s.count.saturating_sub(ammo_use as u32);
-                    if s.count == 0 {
-                        *cell = None;
-                    }
-                } else if ammo_use < 0 {
-                    s.count = if ammo_use == i32::MIN {
-                        0
-                    } else {
-                        s.count.saturating_add(ammo_use.unsigned_abs())
-                    };
-                    if s.count == 0 {
-                        *cell = None;
-                    }
+                s.count -= 1;
+                if s.count == 0 {
+                    *cell = None;
                 }
             }
         }
-    }
-    /// `EnchantmentHelper.processProjectileCount` for `weapon`: the arrows a
-    /// shot draws (1, plus Multishot's 2). `ProjectileWeaponItem.draw`
-    /// evaluates this before the first projectile's `ammo_use`.
-    fn bow_projectile_count(&mut self, weapon: &ItemStack) -> usize {
-        let ctx = horizon_client::enchant::EffectContext {
-            this: Some("minecraft:player"),
-            items: Some(world_items!(self)),
-            // `Enchantment.entityContext`: ORIGIN is the player's position.
-            origin: self
-                .player
-                .as_ref()
-                .map(|p| [p.position.x, p.position.y, p.position.z]),
-            ..Default::default()
-        };
-        let count = world_stations!(self).enchantments.modify_value(
-            Some(weapon),
-            "minecraft:projectile_count",
-            &ctx,
-            &mut self.world.random,
-            1.0,
-        );
-        count.floor().max(0.0) as usize
-    }
-    /// `EnchantmentHelper.processProjectileSpread` for `weapon`: the spread
-    /// the drawn arrows fan over (0, plus Multishot's 10 degrees).
-    /// `ProjectileWeaponItem.shoot` evaluates this after the draw, only for
-    /// a non-empty volley.
-    fn bow_projectile_spread(&mut self, weapon: &ItemStack) -> f32 {
-        let ctx = horizon_client::enchant::EffectContext {
-            this: Some("minecraft:player"),
-            items: Some(world_items!(self)),
-            // `Enchantment.entityContext`: ORIGIN is the player's position.
-            origin: self
-                .player
-                .as_ref()
-                .map(|p| [p.position.x, p.position.y, p.position.z]),
-            ..Default::default()
-        };
-        let spread = world_stations!(self).enchantments.modify_value(
-            Some(weapon),
-            "minecraft:projectile_spread",
-            &ctx,
-            &mut self.world.random,
-            0.0,
-        );
-        spread.max(0.0)
-    }
-    /// `EnchantmentHelper.getPiercingCount` for `ammo`: the weapon's
-    /// `projectile_piercing` (Piercing, one entity per level).
-    fn bow_pierce(&mut self, weapon: &ItemStack, ammo: &ItemStack) -> u8 {
-        let ctx = horizon_client::enchant::EffectContext {
-            tool: Some(&ammo.item),
-            items: Some(world_items!(self)),
-            ..Default::default()
-        };
-        let pierce = world_stations!(self).enchantments.modify_value(
-            Some(weapon),
-            "minecraft:projectile_piercing",
-            &ctx,
-            &mut self.world.random,
-            0.0,
-        );
-        pierce.floor().clamp(0.0, 127.0) as u8
+        self.damage_held(1);
     }
 }
-
-#[cfg(test)]
-#[path = "tests/scaffolding_inside_tests.rs"]
-mod scaffolding_inside_tests;
-
-#[cfg(test)]
-#[path = "tests/adventure_use_on_tests.rs"]
-mod adventure_use_on_tests;
-
-#[cfg(test)]
-#[path = "tests/bow_enchantment_tests.rs"]
-mod bow_enchantment_tests;
-
-#[cfg(test)]
-#[path = "tests/jigsaw_place_tests.rs"]
-mod jigsaw_place_tests;
-
-#[cfg(test)]
-#[path = "tests/flower_pot_stat_tests.rs"]
-mod flower_pot_stat_tests;

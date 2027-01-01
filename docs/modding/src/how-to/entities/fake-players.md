@@ -3,13 +3,7 @@
 `host.fake_player(level, uuid, name)` creates or retrieves a player with no connection in the level in place, as
 NeoForge's `FakePlayerFactory` does: a machine that acts as a player (a deployer, a block breaker). It does not participate as an
 online player: the tab list, player counts, sleeping, natural spawning, chunk tickets, statistics and saves leave
-it out. `player.is_fake(host)` tells one apart; `player.remove_fake(host)` removes it silently.
-
-`player.disconnect(host, reason)` instead kicks the fake with a `Text` reason, as `/kick` by name or selector does.
-The first reason stands; removal completes at the next hub poll, after any current action returns.
-The shared leave path broadcasts the leave line and fires `player_kicked` and `player_logged_out` (version 2),
-even though a fake has no preceding `player_logged_in`. It still writes no player-data save.
-Silent `remove_fake` sends no kick, leave line or logout notification.
+it out. `player.is_fake(host)` tells one apart; `player.remove_fake(host)` removes it.
 
 ## Actions
 
@@ -69,18 +63,6 @@ and action timers are restored even on refusal; world changes and the usual inte
 The ordinary fake safety rules apply: no screens, sleep, rides, dimension travel, online participation,
 statistics, advancement credit or network connection. Neither action method can run inside another player turn
 or an open transaction; the action's own ordinary write paths run transactionally.
-
-## Movement
-
-A fake has a body of its own and no client behind it, so a mod drives it. `player.simulate_move(host, input)`
-predicts one movement tick from a `PlayerInput` (forward and strafe -1..1, jump, sneak, sprint, yaw, pitch and
-the velocity the last tick returned) with the game's own movement code, without changing the fake;
-`player.apply_move(host, input)` runs that tick and keeps it: the fake's position, velocity, look, ground and
-sprint become the result, and the next call starts from there. Both answer a `SimulatedMove` (position,
-velocity, on ground, horizontal collision, sprinting), and `None` for a stale handle, a dead, spectator or
-riding player, or invalid input. `apply_move` takes only a fake (a real player's client owns its movement) and
-refuses inside another player's turn. Call them from a server tick hook (`server_tick`) to walk a bot; attacks
-and item uses stay `perform_action`.
 
 ## Secondary use
 

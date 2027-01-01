@@ -1,5 +1,5 @@
 //! Weather writes for native server mods through a `LevelRef`, on the same path as
-//! `/weather`: `MinecraftServer.setWeatherParameters` with the weather and thunder hooks, and
+//! `/weather`: `ServerLevel.setWeatherParameters` with the weather and thunder hooks, and
 //! `Level.setRainLevel` / `setThunderLevel` for how strong the rain and thunder are now. Like
 //! the command, they act on the level in place; a parked level, a stale handle or a client
 //! returns false. The players see the change on the next host sync.
@@ -8,14 +8,7 @@ use crate::game::level_control_hooks::LevelControl;
 use mod_api::LevelRef;
 
 impl Game<'_> {
-    /// `TickRateManager.isFrozen` (`/tick freeze`): `Some(true)` while ticking
-    /// is frozen (including during `/tick step` ticks), `Some(false)` when
-    /// running normally, `None` on a client.
-    pub(super) fn tick_rate_is_frozen(&self) -> Option<bool> {
-        self.is_logical_server().then(|| self.clock.frozen())
-    }
-
-    /// `MinecraftServer.setWeatherParameters(clear, time, raining, thundering)` in the level in
+    /// `ServerLevel.setWeatherParameters(clear, time, raining, thundering)` in the level in
     /// place, as `/weather` and mods set it: `weather_change` may cancel all of it and
     /// `thunder_change` the thunder half.
     pub(in crate::game) fn set_weather_parameters(
@@ -25,20 +18,6 @@ impl Game<'_> {
         raining: bool,
         thundering: bool,
     ) {
-        // A region's `/weather`: the weather is the global tick's. The region changes its copy and sends the
-        // change, which the global tick applies once, with the mods' hooks; with mods loaded the hooks have to
-        // run here first, so the old path keeps them.
-        if self.region_id().is_some() && mod_api::__private::mods().is_empty() {
-            let change = crate::game::global_tick::Change::Weather {
-                clear,
-                time,
-                raining,
-                thundering,
-            };
-            change.apply(self);
-            self.global_change(change);
-            return;
-        }
         let previous = (
             self.world.weather.clear_time,
             self.world.weather.rain_time,
@@ -62,7 +41,7 @@ impl Game<'_> {
                 w.thundering,
             ) = previous;
         } else {
-            // MinecraftServer.setWeatherParameters.
+            // ServerLevel.setWeatherParameters.
             let w = &mut self.world.weather;
             w.clear_time = clear;
             w.rain_time = time;
@@ -121,7 +100,7 @@ mod tests {
     use mod_api::{LevelRef, WorldEpoch};
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn weather_writes_set_the_level_in_place_and_refuse_others() {
         super::super::native_entity_refs::tests::with_game(|game| {
             let level = game.level(game.dim.id()).unwrap();
@@ -171,7 +150,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn local_difficulty_and_tick_rate_reach_the_game() {
         super::super::native_entity_refs::tests::with_game(|game| {
             let level = game.level(game.dim.id()).unwrap();
@@ -187,37 +166,6 @@ mod tests {
             assert!(!game.set_tick_rate(0.5));
             assert!(!game.set_tick_rate(f32::NAN));
             assert_eq!(game.clock.rate(), 40.0, "refusals change nothing");
-        });
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn tick_rate_is_frozen_tracks_freeze_and_refuses_client() {
-        if std::env::var_os("HORIZON_TEST_RESOURCES").is_none() {
-            return;
-        }
-        use super::super::{
-            native_client_session::tests::logged_client,
-            native_entity_refs::tests::{with_client_game, with_game},
-        };
-
-        with_game(|game| {
-            assert_eq!(game.tick_rate_is_frozen(), Some(false));
-            game.clock.set_frozen(true);
-            assert_eq!(game.tick_rate_is_frozen(), Some(true));
-            assert!(game.clock.start_step(2));
-            assert_eq!(
-                game.tick_rate_is_frozen(),
-                Some(true),
-                "stepping ticks while frozen still reports frozen"
-            );
-            game.clock.set_frozen(false);
-            assert_eq!(game.tick_rate_is_frozen(), Some(false));
-        });
-
-        with_client_game(|game| {
-            let _server = logged_client(game);
-            assert_eq!(game.tick_rate_is_frozen(), None);
         });
     }
     type Log = std::sync::Arc<std::sync::Mutex<Vec<(&'static str, bool)>>>;
@@ -277,7 +225,7 @@ mod tests {
     /// to the first. The outer writes stand, and a write of the value already there is heard
     /// by nobody.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn a_listener_calling_its_own_setter_is_refused() {
         let log = Log::default();
         let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
@@ -321,7 +269,7 @@ mod tests {
     /// multiplier 0.125) before day time 72 000, and 3 x (0.75 + 0.25) = 3.0 (special 0.5)
     /// once the time factor is full at 1 512 000.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn local_difficulty_matches_vanilla_values_for_an_unloaded_chunk() {
         super::super::native_entity_refs::tests::with_game(|game| {
             let level = game.level(game.dim.id()).unwrap();

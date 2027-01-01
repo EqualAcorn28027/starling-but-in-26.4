@@ -2,28 +2,6 @@
 use crate::{BlockPos, Direction, ItemKey};
 use horizon_core::nbt::Tag;
 
-/// Who or what is placing a block: a player with view angles (`BlockPlaceContext` with a player)
-/// or a non-player directional placer (`DirectionalPlaceContext`, such as a dispenser).
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[non_exhaustive]
-#[derive(horizon_mod_api_macros::Wire)]
-pub enum PlacementSource {
-    /// A player's placement (`BlockPlaceContext` with `getPlayer() != null`).
-    Player {
-        /// Placer yaw in degrees.
-        yaw: f32,
-        /// Placer pitch in degrees.
-        pitch: f32,
-        /// Whether secondary use is active.
-        sneaking: bool,
-    },
-    /// A non-player directional placement (`DirectionalPlaceContext`).
-    Directional {
-        /// Facing direction of the directional placer.
-        direction: Direction,
-    },
-}
-
 /// Inputs to selecting a block's placement state.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
@@ -39,8 +17,12 @@ pub struct PlacementContext {
     pub hit: [f64; 3],
     /// Whether the click originated inside the block's shape.
     pub inside: bool,
-    /// Whether the placement comes from a player or a directional placer.
-    pub source: PlacementSource,
+    /// Placer yaw in degrees.
+    pub yaw: f32,
+    /// Placer pitch in degrees.
+    pub pitch: f32,
+    /// Whether secondary use is active.
+    pub sneaking: bool,
     /// The resolved item in the placing hand; `None` for an empty hand.
     pub item: Option<ItemKey>,
     /// Whether the clicked block itself is replaced.
@@ -48,7 +30,7 @@ pub struct PlacementContext {
 }
 
 impl PlacementContext {
-    /// A player placement at `pos`, with a click on `face` and an optional held item.
+    /// A placement at `pos`, with a click on `face` and an optional held item.
     /// The click starts at the block origin, with zero view angles and no flags set.
     pub fn new(pos: BlockPos, face: Direction, item: Option<ItemKey>) -> Self {
         Self {
@@ -57,35 +39,9 @@ impl PlacementContext {
             face,
             hit: [f64::from(pos.x), f64::from(pos.y), f64::from(pos.z)],
             inside: false,
-            source: PlacementSource::Player {
-                yaw: 0.0,
-                pitch: 0.0,
-                sneaking: false,
-            },
-            item,
-            replace_clicked: false,
-        }
-    }
-
-    /// A non-player directional placement (`DirectionalPlaceContext`) at `pos`, facing `direction`,
-    /// clicking `face`, with an optional item.
-    pub fn directional(
-        pos: BlockPos,
-        direction: Direction,
-        face: Direction,
-        item: Option<ItemKey>,
-    ) -> Self {
-        Self {
-            pos,
-            hit_pos: pos,
-            face,
-            hit: [
-                f64::from(pos.x) + 0.5,
-                f64::from(pos.y),
-                f64::from(pos.z) + 0.5,
-            ],
-            inside: false,
-            source: PlacementSource::Directional { direction },
+            yaw: 0.0,
+            pitch: 0.0,
+            sneaking: false,
             item,
             replace_clicked: false,
         }
@@ -146,7 +102,7 @@ pub struct ExplorationMap {
 #[non_exhaustive]
 #[derive(horizon_mod_api_macros::Wire)]
 pub struct LootContext {
-    /// Queried root id, written after all nested rolls, before global modifiers (arismoko/horizon#1270).
+    /// Queried root id, written after all nested rolls, before global modifiers (#1270).
     /// The first id wins; nested rolls never write it. Unset is `UNKNOWN_LOOT_TABLE`.
     pub queried_table_id: String,
     /// Stack whose data is queried, unchanged through nested rolls; absent in existing callers.
@@ -350,29 +306,5 @@ mod tests {
             stack.components[2],
             ("test:unknown".into(), Some(Tag::String("later".into())))
         );
-    }
-
-    #[test]
-    fn placement_context_distinguishes_player_and_directional_sources() {
-        let pos = BlockPos::new(4, 64, -2);
-        let player = PlacementContext::new(pos, Direction::Up, Some(ItemKey(7)));
-        let directional =
-            PlacementContext::directional(pos, Direction::South, Direction::Up, Some(ItemKey(7)));
-        assert_eq!(
-            player.source,
-            PlacementSource::Player {
-                yaw: 0.0,
-                pitch: 0.0,
-                sneaking: false,
-            }
-        );
-        assert_eq!(
-            directional.source,
-            PlacementSource::Directional {
-                direction: Direction::South,
-            }
-        );
-        assert_eq!(directional.hit, [4.5, 64.0, -1.5]);
-        assert_ne!(player, directional);
     }
 }

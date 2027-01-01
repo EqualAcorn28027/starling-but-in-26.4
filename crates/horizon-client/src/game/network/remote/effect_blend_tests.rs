@@ -65,7 +65,7 @@ fn assert_blend(game: &Game<'_>, living: LivingRef, expected: [f32; 6]) {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn ordinary_effect_blends_follow_the_client_lifecycle() {
     with_client(|game, living, speed| {
         assert_eq!(
@@ -111,7 +111,7 @@ fn ordinary_effect_blends_follow_the_client_lifecycle() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn ordinary_effect_first_read_does_not_restart_the_blend() {
     for duration in [100, -1] {
         for ticks in [1, 2] {
@@ -136,7 +136,7 @@ fn ordinary_effect_first_read_does_not_restart_the_blend() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn ordinary_effect_infinite_partial_ticks_follow_the_blend_direction() {
     with_client(|game, living, speed| {
         update(game, speed, 100, 10);
@@ -189,7 +189,7 @@ fn ordinary_effect_infinite_partial_ticks_follow_the_blend_direction() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn ordinary_effect_packets_preserve_or_skip_the_blend() {
     with_client(|game, living, speed| {
         // forceAddEffect copies the old blend, even when shouldBlend is false.
@@ -222,59 +222,5 @@ fn ordinary_effect_packets_preserve_or_skip_the_blend() {
         // Removing and re-adding the same id gets a fresh instance's blend.
         update(game, speed, 100, 10);
         assert_blend(game, living, [0.0; 6]);
-    });
-}
-
-/// A server tells a rider of its mount's effects (`ServerPlayer.startRiding`,
-/// `LivingEntity.sendEffectToPassengers`), and `ClientPacketListener.handleUpdateMobEffect` /
-/// `handleRemoveMobEffect` apply them to that mob as to the player: the rider's client moves the
-/// horse by its own Levitation (`LivingEntity.travelInAir`) (#20814).
-#[test]
-#[ignore = "daily"]
-fn a_mobs_effect_packets_reach_that_mob() {
-    with_client(|game, _living, _speed| {
-        let registry = |name: &str, entry: &str| {
-            let builtin = &game.remote.as_ref().unwrap().builtin;
-            builtin.get(name).unwrap().id(entry).unwrap()
-        };
-        let horse = registry("minecraft:entity_type", "minecraft:horse");
-        let levitation = registry("minecraft:mob_effect", "minecraft:levitation");
-        game.handle_packet(C::AddEntity(play::AddEntity {
-            id: 31,
-            uuid: 9,
-            kind: horse,
-            position: [10.0, 64.0, 12.0],
-            velocity: [0.0; 3],
-            pitch: 0,
-            yaw: 0,
-            head_yaw: 0,
-            data: 0,
-        }))
-        .unwrap();
-        game.handle_packet(C::UpdateMobEffect(play::UpdateMobEffect {
-            id: 31,
-            effect: levitation,
-            amplifier: 2,
-            duration: 200,
-            flags: 2,
-        }))
-        .unwrap();
-        let horse_effects = |game: &mut Game<'_>| {
-            let m = game.mob_index.get(&game.mobs, 31).unwrap();
-            (m.extra.effects.iter())
-                .map(|e| (e.id, e.duration, e.amplifier))
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(horse_effects(game), [("minecraft:levitation", 200, 2)]);
-        assert!(
-            game.potions.effects.list.is_empty(),
-            "the player has none of it"
-        );
-        game.handle_packet(C::RemoveMobEffect(play::RemoveMobEffect {
-            id: 31,
-            effect: levitation,
-        }))
-        .unwrap();
-        assert_eq!(horse_effects(game), []);
     });
 }

@@ -31,7 +31,6 @@ fn a_trident_joining_after_tracking_is_paired_before_its_throw_sound() {
         next_entity: &mut next_entity,
         spawn: [0.5, 64.0, 0.5],
         spawn_angle: [0.0; 2],
-        spawn_dimension: "minecraft:overworld",
         difficulty: 2,
         difficulty_locked: false,
         clock_rate: 1.0,
@@ -50,7 +49,6 @@ fn a_trident_joining_after_tracking_is_paired_before_its_throw_sound() {
         kind: "minecraft:trident".into(),
         position: [0.5, 65.5, 0.5],
         velocity: [0.25, 0.0, 0.0],
-        acceleration_power: None,
         ..EntityState::default()
     };
     hub.note_joined(std::slice::from_ref(&trident));
@@ -127,7 +125,6 @@ fn a_captured_sound_reaches_the_client_before_its_emitter_is_removed() {
         next_entity: &mut next_entity,
         spawn: mooshroom.position,
         spawn_angle: [0.0; 2],
-        spawn_dimension: "minecraft:overworld",
         difficulty: 2,
         difficulty_locked: false,
         clock_rate: 1.0,
@@ -221,7 +218,6 @@ fn a_new_pair_does_not_reorder_sounds_or_remove_an_old_emitter_early() {
                 next_entity: &mut next_entity,
                 spawn: old.position,
                 spawn_angle: [0.0; 2],
-                spawn_dimension: "minecraft:overworld",
                 difficulty: 2,
                 difficulty_locked: false,
                 clock_rate: 1.0,
@@ -394,61 +390,6 @@ fn direct_removals_split_the_sound_emitters_and_do_not_leak_into_the_next_batch(
         };
         assert_eq!(packet.ids, vec![37]);
     }
-}
-
-#[test]
-fn an_ordered_list_with_a_protected_removal_waits_whole_for_the_sound_batch() {
-    let (hub, rx) = hub_with_a_guest();
-    let sound = crate::audio::CapturedSound {
-        event: "fixture:bound".into(),
-        position: [0.5, 64.0, 0.5],
-        volume: 1.0,
-        pitch: 1.0,
-        source: 6,
-        entity: Some(38),
-        except_entity: None,
-    };
-    let mut sounds = vec![
-        sound.clone(),
-        crate::audio::CapturedSound {
-            entity: Some(37),
-            ..sound
-        },
-    ];
-    let fresh = EntityState {
-        id: 38,
-        ..EntityState::default()
-    };
-    hub.prepare_captured_sounds(&mut sounds, std::slice::from_ref(&fresh));
-    // A bundled remove-then-replace list for the protected emitter: nothing
-    // in it may reach the client before the removal, delimiters included.
-    hub.send_list_to(
-        1,
-        vec![
-            C::BundleDelimiter(horizon_protocol::packets::Empty),
-            C::RemoveEntities(play::RemoveEntities { ids: vec![37] }),
-            C::RemoveEntities(play::RemoveEntities { ids: vec![99] }),
-            C::BundleDelimiter(horizon_protocol::packets::Empty),
-        ],
-    );
-    assert!(rx.try_recv().is_err(), "the whole list is held");
-    for sound in sounds {
-        hub.captured_sound(&sound, None);
-    }
-    assert!(matches!(next_sent_packet(&rx), C::SoundEntity(p) if p.id == 38));
-    assert!(matches!(next_sent_packet(&rx), C::SoundEntity(p) if p.id == 37));
-    hub.finish_captured_sounds();
-    assert!(matches!(next_sent_packet(&rx), C::BundleDelimiter(_)));
-    let C::RemoveEntities(packet) = next_sent_packet(&rx) else {
-        panic!("expected the protected removal first in the list")
-    };
-    assert_eq!(packet.ids, vec![37]);
-    let C::RemoveEntities(packet) = next_sent_packet(&rx) else {
-        panic!("expected the later removal after it")
-    };
-    assert_eq!(packet.ids, vec![99]);
-    assert!(matches!(next_sent_packet(&rx), C::BundleDelimiter(_)));
-    assert!(rx.try_recv().is_err(), "the held list is not sent twice");
 }
 
 #[test]

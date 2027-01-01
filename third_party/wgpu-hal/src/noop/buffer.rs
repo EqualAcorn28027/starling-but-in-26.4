@@ -1,13 +1,25 @@
 use alloc::vec::Vec;
 use core::{cell::UnsafeCell, ops::Range, ptr};
 
-use wgpu_sync::Arc;
+cfg_if::cfg_if! {
+    if #[cfg(supports_ptr_atomics)] {
+        use alloc::sync::Arc;
+    } else if #[cfg(feature = "portable-atomic")] {
+        use portable_atomic_util::Arc;
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Buffer {
     /// This data is potentially accessed mutably in arbitrary non-overlapping slices,
     /// so we must store it in `UnsafeCell` to avoid making any too-strong no-aliasing claims.
     storage: Arc<UnsafeCell<[u8]>>,
+
+    /// Size of the allocation.
+    ///
+    /// This is redundant with `storage.get().len()`, but that method is not
+    /// available until our MSRV is 1.79 or greater.
+    size: usize,
 }
 
 /// SAFETY:
@@ -18,9 +30,7 @@ unsafe impl Send for Buffer {}
 unsafe impl Sync for Buffer {}
 
 impl Buffer {
-    pub(super) fn new(
-        desc: &crate::BufferDescriptor,
-    ) -> Result<(Self, wgt::BufferAddress), crate::DeviceError> {
+    pub(super) fn new(desc: &crate::BufferDescriptor) -> Result<Self, crate::DeviceError> {
         let &crate::BufferDescriptor {
             label: _,
             size,
@@ -44,7 +54,7 @@ impl Buffer {
         let storage: Arc<UnsafeCell<[u8]>> =
             unsafe { Arc::from_raw(Arc::into_raw(storage) as *mut UnsafeCell<[u8]>) };
 
-        Ok((Buffer { storage }, desc.size))
+        Ok(Buffer { storage, size })
     }
 
     /// Returns a pointer to the memory owned by this buffer within the given `range`.
@@ -54,7 +64,7 @@ impl Buffer {
     /// to a reference.
     pub(super) fn get_slice_ptr(&self, range: crate::MemoryRange) -> *mut [u8] {
         let base_ptr = self.storage.get();
-        let range = range_to_usize(range, self.storage.get().len());
+        let range = range_to_usize(range, self.size);
 
         // We must obtain a slice pointer without ever creating a slice reference
         // that could alias with another slice.

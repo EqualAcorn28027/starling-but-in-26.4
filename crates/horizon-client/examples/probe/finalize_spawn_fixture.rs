@@ -14,11 +14,10 @@ use horizon_client::{
         Mob, MobTypes, Species,
         data::MobData,
         finalize::{self, Attr, Ctx, FinalizeLevel, SpawnData, SpawnRegistries},
-        gear, pack_variants,
-        render::DYE_NAMES,
+        gear,
+        render::{DYE_NAMES, VILLAGER_TYPES},
         spawn_rules::Reason,
         spawning::LocalDifficulty,
-        villager_types::type_id,
     },
 };
 use horizon_core::{
@@ -166,37 +165,38 @@ const MEMORIES: [&str; 7] = [
     "home",
 ];
 
-fn variant(m: &Mob, v: &mut Vec<String>) {
+fn variant(m: &Mob, regs: &SpawnRegistries, v: &mut Vec<String>) {
     use Species as S;
     let s = m.species();
-    // A pack's entry keeps its own namespace.
-    let named = |i: Option<u8>| {
-        let name = i.map_or("classic", |i| finalize::sound_name(s, i).unwrap_or("?"));
-        pack_variants::qualified(name)
+    let named = |reg: &finalize::VariantRegistry, i: Option<u8>| {
+        let name = i.map_or("classic", |i| {
+            reg.names.get(i as usize).map_or("?", |n| n.as_str())
+        });
+        format!("minecraft:{name}")
     };
-    let var = pack_variants::qualified(finalize::variant_name(s, m.extra.variant));
+    let var = format!("minecraft:{}", finalize::variant_name(s, m.extra.variant));
     match s {
         S::Pig => {
             v.push(var);
-            v.push(named(m.extra.sound_variant));
+            v.push(named(&regs.pig_sound, m.extra.sound_variant));
         }
         S::Cow => {
             v.push(var);
-            v.push(named(m.extra.sound_variant));
+            v.push(named(&regs.cow_sound, m.extra.sound_variant));
         }
         S::Mooshroom => v.push(if m.extra.variant == 0 { "red" } else { "brown" }.into()),
         S::Chicken => {
             v.push(var);
-            v.push(named(m.extra.sound_variant));
+            v.push(named(&regs.chicken_sound, m.extra.sound_variant));
             v.push(format!("jockey={}", m.extra.jockey));
         }
         S::Cat => {
             v.push(var);
-            v.push(named(m.extra.sound_variant));
+            v.push(named(&regs.cat_sound, m.extra.sound_variant));
         }
         S::Wolf => {
             v.push(var);
-            v.push(named(m.extra.sound_variant));
+            v.push(named(&regs.wolf_sound, m.extra.sound_variant));
         }
         S::Frog | S::ZombieNautilus => v.push(var),
         S::Sheep => v.push(DYE_NAMES[m.extra.color as usize & 15].into()),
@@ -235,12 +235,16 @@ fn variant(m: &Mob, v: &mut Vec<String>) {
         )),
         S::Slime | S::MagmaCube | S::SulfurCube => v.push(format!("size={}", m.extra.size.max(1))),
         S::Villager => v.push(format!(
-            "{}/minecraft:{}/{}",
-            type_id(m),
+            "minecraft:{}/minecraft:{}/{}",
+            VILLAGER_TYPES[m.extra.variant as usize % 7],
             horizon_client::mobs::villager::profession(m.extra.profession.index().unwrap_or(0)).id,
             m.extra.villager_level.max(1)
         )),
-        S::ZombieVillager => v.push(format!("{}/{}", type_id(m), m.extra.villager_level.max(1))),
+        S::ZombieVillager => v.push(format!(
+            "minecraft:{}/{}",
+            VILLAGER_TYPES[m.extra.variant as usize % 7],
+            m.extra.villager_level.max(1)
+        )),
         S::Phantom => v.push(format!("size={}", m.extra.size)),
         S::Turtle => v.push(format!(
             "home={}",
@@ -271,7 +275,7 @@ fn variant(m: &Mob, v: &mut Vec<String>) {
     }
 }
 
-fn describe(m: &Mob, all: &[Mob]) -> String {
+fn describe(m: &Mob, all: &[Mob], regs: &SpawnRegistries) -> String {
     let mut t = vec![m.kind.id.clone()];
     let vehicle = m
         .extra
@@ -397,7 +401,7 @@ fn describe(m: &Mob, all: &[Mob]) -> String {
         t.push(format!("mem={}", mem.join(",")));
     }
     let mut v = Vec::new();
-    variant(m, &mut v);
+    variant(m, regs, &mut v);
     if !v.is_empty() {
         t.push(format!("v={}", v.join(" ").replace(' ', "_")));
     }
@@ -538,7 +542,7 @@ pub fn main() -> horizon_client::Result<()> {
             }
         }
         all.sort_by_key(|m| m.id);
-        let mut parts: Vec<String> = all.iter().map(|m| describe(m, &all)).collect();
+        let mut parts: Vec<String> = all.iter().map(|m| describe(m, &all, &registries)).collect();
         for m in &mut all {
             parts.push(format!("rng {}", m.random.next_long()));
         }

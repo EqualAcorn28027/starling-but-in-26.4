@@ -6,11 +6,8 @@
 //! research-lock.json, preparer sources and prepared resources) with the picked program in
 //! place of that version's own, as a native build is (`native_mods::install`).
 //!
-//! Nothing signed it, so every import needs the player's explicit trust (`import`'s
-//! `trust_unsigned`): `import-build --trust-unsigned`, or the window's question before it imports
-//! a picked or dropped build. Agents get no tool for it, and the Versions page says it is
-//! unsigned. Its tag (`imported-<date>-<sha>`) is no release's, so no update replaces it, prunes
-//! it or moves the selection off it.
+//! Nothing signed it: the Versions page says so. Its tag (`imported-<date>-<sha>`) is no
+//! release's, so no update replaces it, prunes it or moves the selection off it.
 
 use crate::backend::{self, CLIENT};
 use crate::i18n::{tr, trf};
@@ -96,31 +93,8 @@ fn base_for(
 
 /// Installs the game program at `path` (or the one inside an archive there) as a new version on
 /// the game files of `requested` (default: [`base_for`]), prepared from another version where it
-/// can be, and uses it for the selected Horizon instance. Importing the same program again uses
-/// the version it made before. Refused before anything is read unless the player said they trust
-/// the build (`trust_unsigned`), as a developer installation is (`developer_install::install`).
-pub fn import(
-    path: &Path,
-    requested: Option<&str>,
-    trust_unsigned: bool,
-) -> Result<String, String> {
-    import_for(
-        path,
-        requested,
-        &crate::instances::selected(),
-        trust_unsigned,
-    )
-}
-
-pub fn import_for(
-    path: &Path,
-    requested: Option<&str>,
-    instance: &crate::instances::Instance,
-    trust_unsigned: bool,
-) -> Result<String, String> {
-    if !trust_unsigned {
-        return Err(tr("An imported build is unsigned: Horizon can't check where it came from. If you trust it, pass --trust-unsigned.").into());
-    }
+/// can be, and selects it. Importing the same program again selects the version it made before.
+pub fn import(path: &Path, requested: Option<&str>) -> Result<String, String> {
     let file = path.file_name().map_or_else(
         || path.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
@@ -129,10 +103,7 @@ pub fn import_for(
     if !is_game(&program) {
         return Err(not_a_game(&file));
     }
-    let selected = instance
-        .resolve_version(None)
-        .ok()
-        .filter(|tag| instance.version.is_some() || !crate::developer_install::is_developer(tag));
+    let selected = backend::Settings::load().selected;
     let base = base_for(&backend::installed(), requested, selected.as_deref())?;
     let date = chrono::Local::now().format("%Y-%m-%d").to_string();
     let tag = install_in(&backend::version_dir(""), &base, &program, &file, &date)?;
@@ -144,7 +115,10 @@ pub fn import_for(
         ));
     }
     backend::reuse_prepared_for(&tag);
-    crate::instances::use_version_for(&instance.id, &tag)?;
+    // Read again: the window may have saved other settings during the copy.
+    let mut settings = backend::Settings::load();
+    settings.selected = Some(tag.clone());
+    settings.save()?;
     Ok(tag)
 }
 
@@ -279,14 +253,14 @@ fn is_game(program: &[u8]) -> bool {
     };
     magic.iter().any(|m| program.starts_with(m))
         && program
-            .windows(horizon_platform::mod_package::game_identity::MARK.len())
-            .any(|w| w == horizon_platform::mod_package::game_identity::MARK)
+            .windows(horizon_mod_package::game_identity::MARK.len())
+            .any(|w| w == horizon_mod_package::game_identity::MARK)
 }
 
 /// Installs `program` in `versions` as a copy of installed version `base` with it in place of
 /// `base`'s game, and returns its tag. Copied beside it and renamed when complete, as an
 /// install is: an interrupted import is never installed.
-pub(crate) fn install_in(
+fn install_in(
     versions: &Path,
     base: &str,
     program: &[u8],
@@ -328,8 +302,6 @@ pub(crate) fn install_in(
     let made = fs::create_dir_all(&partial)
         .map_err(|e| e.to_string())
         .and_then(|()| {
-            // The base whole: an install of the same tag meanwhile waits for the copy.
-            let _copying = crate::backend::version_lock_in(versions, base, false)?;
             native_mods::copy_base(&versions.join(base), &partial, Target::Client, false)
         })
         .and_then(|()| finish(&partial, &dir, program, &record).map_err(|e| e.to_string()));
@@ -372,7 +344,7 @@ fn finish(
 
 /// `step`, tried for a second: Windows refuses to rename or delete a folder while a scan still
 /// holds a file just written in it (`backend::remove` waits the same).
-pub(crate) fn retried(mut step: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+fn retried(mut step: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
     let mut attempt = 1;
     loop {
         match step() {
@@ -408,7 +380,7 @@ mod tests {
         fs::read_dir(dir)
             .unwrap()
             .flatten()
-            .filter(|e| e.file_name() != ".importing" && e.file_name() != ".locks")
+            .filter(|e| e.file_name() != ".importing")
             .count()
     }
 
@@ -421,12 +393,7 @@ mod tests {
         } else {
             b"\x7fELF"
         };
-        [
-            magic,
-            body,
-            &horizon_platform::mod_package::game_identity::MARK[..],
-        ]
-        .concat()
+        [magic, body, &horizon_mod_package::game_identity::MARK[..]].concat()
     }
 
     #[test]
@@ -515,32 +482,25 @@ mod tests {
     fn only_a_horizon_game_for_this_computer_is_imported() {
         assert!(is_game(&program(b"")));
         let marked = program(b"");
-        let unmarked =
-            &marked[..marked.len() - horizon_platform::mod_package::game_identity::MARK.len()];
+        let unmarked = &marked[..marked.len() - horizon_mod_package::game_identity::MARK.len()];
         assert!(!is_game(unmarked));
         // Retired WIT levels, partial signatures and mutated signatures aren't game identity.
         for mark in [
             &b"horizon-mod-api-level:0007;"[..],
-            &horizon_platform::mod_package::game_identity::MARK
-                [..horizon_platform::mod_package::game_identity::MARK.len() - 1],
+            &horizon_mod_package::game_identity::MARK
+                [..horizon_mod_package::game_identity::MARK.len() - 1],
             &b"horizon-game-executable:"[..],
         ] {
             assert!(!is_game(&[unmarked, mark].concat()));
         }
-        assert!(!is_game(
-            &horizon_platform::mod_package::game_identity::MARK
-        ));
+        assert!(!is_game(&horizon_mod_package::game_identity::MARK));
         let other = if cfg!(windows) {
             &b"\x7fELF"[..]
         } else {
             &b"MZ"[..]
         };
         assert!(!is_game(
-            &[
-                other,
-                &horizon_platform::mod_package::game_identity::MARK[..]
-            ]
-            .concat()
+            &[other, &horizon_mod_package::game_identity::MARK[..]].concat()
         ));
         let d = dir("zip");
         let zip_path = d.join("horizon-client-windows-x86_64.zip");

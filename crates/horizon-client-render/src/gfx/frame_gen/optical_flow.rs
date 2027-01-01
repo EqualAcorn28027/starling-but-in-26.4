@@ -120,7 +120,6 @@ fn texture(
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
-            texture_binding_view_dimension: None,
         })
         .create_view(&Default::default())
 }
@@ -342,17 +341,15 @@ impl OpticalFlow {
     }
 
     /// The flow from the previous call's `color` to this one's. `color`: `display` size,
-    /// a float texture holding Horizon's frame (gamma-encoded RGB: the swapchain's values,
-    /// AMD's SDR back buffer, or the float frame's light, 1 at paper white). `peak`: on the
-    /// float frame, the display's peak in paper whites. `reset`: the previous frame is
-    /// unrelated (first frame, resize, teleport).
+    /// a float texture holding Horizon's frame (gamma-encoded RGB, the swapchain's
+    /// values: AMD's SDR back buffer). `reset`: the previous frame is unrelated (first
+    /// frame, resize, teleport).
     pub fn dispatch(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         color: &wgpu::TextureView,
-        peak: Option<f32>,
         reset: bool,
     ) {
         let reset = reset || self.first;
@@ -374,8 +371,8 @@ impl OpticalFlow {
                 level: level as u32,
                 level_count: LEVELS as u32,
                 frame_index: self.frame_index,
-                transfer_function: if peak.is_some() { 3 } else { 0 },
-                min_max_luminance: [0.0, peak.unwrap_or(1.0)],
+                transfer_function: 0,
+                min_max_luminance: [0.0, 1.0],
             };
             queue.write_buffer(buffer, 0, bytemuck::bytes_of(&params));
         }
@@ -496,7 +493,6 @@ pub(super) mod tests {
             wgpu::TextureFormat::Rg32Sint,
             wgpu::TextureUsages::STORAGE_BINDING,
         ) {
-            crate::gfx::test_gpu::skip_or_fail("adapter lacks Rg32Sint STORAGE_BINDING");
             return None;
         }
         if !adapter
@@ -505,13 +501,13 @@ pub(super) mod tests {
             .contains(wgpu::TextureFormatFeatureFlags::STORAGE_WRITE_ONLY)
         {
             let info = adapter.get_info();
-            crate::gfx::test_gpu::skip_or_fail(format_args!(
-                "{} / {:?} lacks Rg32Sint storage write access",
+            eprintln!(
+                "skipped: {} / {:?} lacks Rg32Sint storage write access",
                 info.name, info.backend
-            ));
+            );
             return None;
         }
-        crate::gfx::test_gpu::request_device(&adapter, &Default::default())
+        Some(crate::gfx::test_gpu::device(&adapter))
     }
 
     /// Noise in 4x4 pixel cells, moved by `shift` pixels: what was at `p` is at `p + shift`.
@@ -560,7 +556,6 @@ pub(super) mod tests {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
-            texture_binding_view_dimension: None,
         });
         queue.write_texture(
             texture.as_image_copy(),
@@ -621,7 +616,7 @@ pub(super) mod tests {
         reset: bool,
     ) {
         let mut encoder = device.create_command_encoder(&Default::default());
-        flow.dispatch(device, queue, &mut encoder, color, None, reset);
+        flow.dispatch(device, queue, &mut encoder, color, reset);
         queue.submit([encoder.finish()]);
     }
 

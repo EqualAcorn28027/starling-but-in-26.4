@@ -150,7 +150,7 @@ fn throw_mob(game: &mut Game<'_>) -> (u32, ItemStack) {
     game.mobs.push(owner);
     let stack = weapon();
     let mut shot = Projectile::new(
-        ProjectileKind::Trident { critical: false },
+        ProjectileKind::Trident,
         Vec3::new(4.5, 80.5, 4.5),
         Some(Who::Mob(42)),
     );
@@ -170,7 +170,7 @@ fn step(game: &mut Game<'_>, player: bool) {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn player_thrown_trident_is_refused_by_powered_wither_and_closed_shulker() {
     crate::game::in_own_process(
         "game::native_hooks::trident_family_tests::player_thrown_trident_is_refused_by_powered_wither_and_closed_shulker",
@@ -202,7 +202,7 @@ fn player_thrown_trident_is_refused_by_powered_wither_and_closed_shulker() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn mob_thrown_trident_is_refused_by_powered_wither_and_closed_shulker() {
     crate::game::in_own_process(
         "game::native_hooks::trident_family_tests::mob_thrown_trident_is_refused_by_powered_wither_and_closed_shulker",
@@ -231,7 +231,7 @@ fn mob_thrown_trident_is_refused_by_powered_wither_and_closed_shulker() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn accepted_player_and_mob_tridents_keep_type_entities_position_and_full_weapon() {
     crate::game::in_own_process(
         "game::native_hooks::trident_family_tests::accepted_player_and_mob_tridents_keep_type_entities_position_and_full_weapon",
@@ -268,7 +268,7 @@ fn accepted_player_and_mob_tridents_keep_type_entities_position_and_full_weapon(
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn type_only_damage_trident_and_arrow_are_not_direct_abstract_arrows() {
     crate::game::in_own_process(
         "game::native_hooks::trident_family_tests::type_only_damage_trident_and_arrow_are_not_direct_abstract_arrows",
@@ -299,7 +299,7 @@ fn type_only_damage_trident_and_arrow_are_not_direct_abstract_arrows() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn actual_arrows_still_bounce_off_powered_wither_and_closed_shulker() {
     crate::game::in_own_process(
         "game::native_hooks::trident_family_tests::actual_arrows_still_bounce_off_powered_wither_and_closed_shulker",
@@ -330,7 +330,7 @@ fn actual_arrows_still_bounce_off_powered_wither_and_closed_shulker() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn unlistened_projectile_factory_keeps_family_without_copying_weapon() {
     crate::game::in_own_process(
         "game::native_hooks::trident_family_tests::unlistened_projectile_factory_keeps_family_without_copying_weapon",
@@ -344,11 +344,11 @@ fn unlistened_projectile_factory_keeps_family_without_copying_weapon() {
                             critical: false,
                             effect: None,
                         },
-                        ProjectileKind::Trident { critical: false },
+                        ProjectileKind::Trident,
                         ProjectileKind::Snowball,
                     ] {
                         let is_arrow =
-                            matches!(kind, ProjectileKind::Arrow { .. } | ProjectileKind::Trident { .. });
+                            matches!(kind, ProjectileKind::Arrow { .. } | ProjectileKind::Trident);
                         let mut shot = Projectile::new(kind, Vec3::ZERO, None);
                         shot.id = 71;
                         if let Some(arrow) = shot.arrow.as_mut() {
@@ -374,7 +374,7 @@ fn unlistened_projectile_factory_keeps_family_without_copying_weapon() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn explicit_damage_by_actual_arrow_family_is_refused_even_with_generic_type() {
     crate::game::in_own_process(
         "game::native_hooks::trident_family_tests::explicit_damage_by_actual_arrow_family_is_refused_even_with_generic_type",
@@ -406,7 +406,7 @@ fn explicit_damage_by_actual_arrow_family_is_refused_even_with_generic_type() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn explicit_damage_by_trident_retains_its_weapon_with_independent_causing_entity() {
     crate::game::in_own_process(
         "game::native_hooks::trident_family_tests::explicit_damage_by_trident_retains_its_weapon_with_independent_causing_entity",

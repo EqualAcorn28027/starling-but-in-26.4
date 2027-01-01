@@ -11,30 +11,17 @@ use mod_vocab::__private::native::BuiltMod;
 /// Validated once before installing hooks. Vanilla explicitly supplies an empty inventory.
 #[derive(Debug, Default)]
 pub struct Runtime {
-    built: Vec<BuiltMod>,
+    built: &'static [BuiltMod],
     packages: Vec<AdjacentManifest>,
 }
 
 impl Runtime {
-    pub fn built(&self) -> &[BuiltMod] {
-        &self.built
+    pub fn built(&self) -> &'static [BuiltMod] {
+        self.built
     }
 
     pub fn packages(&self) -> &[AdjacentManifest] {
         &self.packages
-    }
-
-    /// Add a built-in mod compiled directly into the game executable (no adjacent folder on disk).
-    pub fn push_builtin(&mut self, built: BuiltMod, manifest: Manifest) {
-        if self.built.iter().any(|existing| existing.id == built.id) {
-            return;
-        }
-        self.built.push(built);
-        self.packages.push(AdjacentManifest {
-            path: PathBuf::new(),
-            manifest,
-            has_icon: false,
-        });
     }
 
     pub fn load(executable: &Path, built: &'static [BuiltMod]) -> Result<Self, RuntimeError> {
@@ -66,10 +53,7 @@ impl Runtime {
             }
         }
         if refused.is_empty() {
-            Ok(Self {
-                built: built.to_vec(),
-                packages,
-            })
+            Ok(Self { built, packages })
         } else {
             Err(RuntimeError { refused })
         }
@@ -165,10 +149,10 @@ mod tests {
                 "id = '{}'\nname = 'A mod'\nversion = '{}'\napi = '0.2'\nside = '{}'\ncapabilities = ['registries']\n",
                 expected.id,
                 expected.version,
-                match expected.side {
-                    Side::Both => "both",
-                    Side::Server => "server",
-                    _ => "client",
+                if expected.side == Side::Both {
+                    "both"
+                } else {
+                    "client"
                 }
             );
             if native {

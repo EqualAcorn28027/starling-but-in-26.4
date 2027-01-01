@@ -20,9 +20,7 @@ pub use mod_platform::content::crash::{clear_detail, enter_native_mod, set_detai
 use std::cell::{Cell, RefCell};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::{DateTime, Local};
 use horizon_system::{command_output, machine_arch};
@@ -84,7 +82,7 @@ pub fn contain<T>(f: impl FnOnce() -> T) -> Result<T, String> {
 /// For the hook: a panic inside `contain` is logged with its stack and kept for `contain` to
 /// return. False for any other panic.
 fn contained_panic(info: &std::panic::PanicHookInfo) -> bool {
-    if CONTAINED.with(Cell::get) == 0 && !mod_api::content::crash::in_recovery_scope() {
+    if CONTAINED.with(Cell::get) == 0 {
         return false;
     }
     let message = panic_message(info);
@@ -112,29 +110,6 @@ const COMMENTS: &[&str] = &[
     "Details below.",
 ];
 
-/// `ReportType.NETWORK_PROTOCOL_ERROR`'s comments: vanilla's are jokes too, these only say what
-/// happened.
-const NETWORK_COMMENTS: &[&str] = &[
-    "The connection ended here.",
-    "The connection to the server failed.",
-    "Details below.",
-];
-
-/// A `ReportType`: the report's first line and the comments its second line picks from.
-struct ReportType {
-    header: &'static str,
-    comments: &'static [&'static str],
-}
-const CRASH: ReportType = ReportType {
-    header: "Horizon Crash Report",
-    comments: COMMENTS,
-};
-/// `ReportType.NETWORK_PROTOCOL_ERROR`, a disconnect's report.
-const NETWORK_PROTOCOL_ERROR: ReportType = ReportType {
-    header: "Horizon Network Protocol Error Report",
-    comments: NETWORK_COMMENTS,
-};
-
 /// One crash, ready to be written.
 pub struct Report {
     pub time: DateTime<Local>,
@@ -157,39 +132,16 @@ pub fn file_name(time: &DateTime<Local>, side: &str) -> String {
     format!("crash-{}-{side}.txt", time.format("%Y-%m-%d_%H.%M.%S"))
 }
 
-/// `disconnect-2026-10-14_09.05.07-client.txt` (`storeDisconnectionReport`'s
-/// `"disconnect-" + Util.getFilenameFormattedDateTime() + "-client.txt"`).
-pub fn disconnect_file_name(time: &DateTime<Local>) -> String {
-    format!("disconnect-{}-client.txt", time.format("%Y-%m-%d_%H.%M.%S"))
-}
-
 impl Report {
     /// The report's text.
     pub fn text(&self) -> String {
-        self.text_as(&CRASH, &[], &[])
-    }
-
-    /// `CrashReport.getFriendlyReport(reportType, extraComments)`: the header, a comment, then
-    /// each extra comment on its own `// ` line; `connection` is the `Connection` category
-    /// (`PacketUtils.fillCrashReport`), left out when empty.
-    fn text_as(
-        &self,
-        kind: &ReportType,
-        extra_comments: &[String],
-        connection: &[(String, String)],
-    ) -> String {
-        let comments = kind.comments;
-        let comment = comments[self.time.timestamp().rem_euclid(comments.len() as i64) as usize];
+        let comment = COMMENTS[self.time.timestamp().rem_euclid(COMMENTS.len() as i64) as usize];
         let mut out = String::new();
-        let _ = writeln!(out, "---- {} ----", kind.header);
+        let _ = writeln!(out, "---- Horizon Crash Report ----");
         for header in &self.headers {
             let _ = writeln!(out, "{header}");
         }
-        let _ = writeln!(out, "// {comment}");
-        for extra in extra_comments {
-            let _ = writeln!(out, "// {extra}");
-        }
-        let _ = writeln!(out);
+        let _ = writeln!(out, "// {comment}\n");
         let _ = writeln!(out, "Time: {}", self.time.format("%Y-%m-%d %H:%M:%S"));
         let _ = writeln!(out, "Description: {}\n", self.description);
         let _ = writeln!(out, "{}", self.error);
@@ -203,14 +155,6 @@ impl Report {
         let _ = writeln!(out, "{}\n", "-".repeat(87));
         let _ = writeln!(out, "-- Head --");
         let _ = writeln!(out, "Thread: {}\n", self.thread);
-        if !connection.is_empty() {
-            let _ = writeln!(out, "-- Connection --");
-            let _ = writeln!(out, "Details:");
-            for (key, value) in connection {
-                let _ = writeln!(out, "\t{key}: {value}");
-            }
-            let _ = writeln!(out);
-        }
         let _ = writeln!(out, "-- System Details --");
         let _ = writeln!(out, "Details:");
         for (key, value) in &self.details {
@@ -230,62 +174,6 @@ impl Report {
         let path = dir.join(file_name(&self.time, self.side));
         std::fs::write(&path, self.text())?;
         Ok(path)
-    }
-}
-
-/// `ClientCommonPacketListenerImpl.storeDisconnectionReport`: the exception that ended the
-/// connection, as a "Packet handling error" report (`ReportType.NETWORK_PROTOCOL_ERROR`) in
-/// `game_dir/debug`, with the server's bug reporting link as an extra comment when it sent one.
-/// `connection` is the `Connection` category's details. The report's path; None when it could not
-/// be written (`CrashReport.saveToFile` logs it, and the screen offers no folder).
-pub fn save_disconnect_report(
-    game_dir: &Path,
-    error: &str,
-    connection: &[(String, String)],
-    bug_report: Option<&str>,
-) -> Option<PathBuf> {
-    let report = Report {
-        time: Local::now(),
-        headers: mod_headers(),
-        description: "Packet handling error".into(),
-        error: error.to_owned(),
-        stack: String::new(),
-        thread: thread_name("client"),
-        side: "client",
-        details: system_details("client"),
-        log: crate::logging::recent_lines(),
-    };
-    let path = game_dir
-        .join("debug")
-        .join(disconnect_file_name(&report.time));
-    write_disconnect_report(&report, &path, connection, bug_report)
-}
-
-fn write_disconnect_report(
-    report: &Report,
-    path: &Path,
-    connection: &[(String, String)],
-    bug_report: Option<&str>,
-) -> Option<PathBuf> {
-    let extra: Vec<String> = bug_report
-        .map(|link| format!("Server bug reporting link: {link}"))
-        .into_iter()
-        .collect();
-    let written = path
-        .parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|()| {
-            std::fs::write(
-                path,
-                report.text_as(&NETWORK_PROTOCOL_ERROR, &extra, connection),
-            )
-        });
-    match written {
-        Ok(()) => Some(path.to_owned()),
-        Err(e) => {
-            log::error!("Could not save crash report to {}: {e}", path.display());
-            None
-        }
     }
 }
 
@@ -363,7 +251,7 @@ pub(crate) fn operating_system() -> String {
 
 /// Logical processors and the CPU's name (`12x AMD Ryzen 5 5600X ...`).
 pub fn cpu() -> String {
-    let threads = horizon_threads::available_parallelism().map_or(0, |n| n.get());
+    let threads = std::thread::available_parallelism().map_or(0, |n| n.get());
     let name = if cfg!(target_os = "linux") {
         read("/proc/cpuinfo").and_then(|t| horizon_system::linux_cpu_name(&t))
     } else if cfg!(target_os = "macos") {
@@ -579,71 +467,6 @@ pub fn on_report(hook: ReportHook) {
         .push(hook);
 }
 
-type EmergencyHook = std::sync::Arc<dyn Fn() + Send + Sync>;
-static EMERGENCY_SAVE: Mutex<Option<EmergencyHook>> = Mutex::new(None);
-const SAVE_NOT_STARTED: u8 = 0;
-const SAVE_RUNNING: u8 = 1;
-const SAVE_FINISHED: u8 = 2;
-// Taking the hook must not let a second crashing worker exit before the save finishes.
-static EMERGENCY_SAVE_STATE: AtomicU8 = AtomicU8::new(SAVE_NOT_STARTED);
-
-/// Unregisters this emergency save, without removing a newer registration.
-#[must_use]
-pub struct EmergencySave(EmergencyHook);
-
-impl Drop for EmergencySave {
-    fn drop(&mut self) {
-        let mut hook = EMERGENCY_SAVE.lock().unwrap_or_else(|e| e.into_inner());
-        if hook
-            .as_ref()
-            .is_some_and(|f| std::sync::Arc::ptr_eq(f, &self.0))
-        {
-            *hook = None;
-        }
-    }
-}
-
-/// Replaces the process's emergency save. The callback must not panic and must
-/// bound its wait: it runs on the crashing worker, before the process exits.
-pub fn on_emergency_save(f: impl Fn() + Send + Sync + 'static) -> EmergencySave {
-    let hook: EmergencyHook = std::sync::Arc::new(f);
-    *EMERGENCY_SAVE.lock().unwrap_or_else(|e| e.into_inner()) = Some(hook.clone());
-    EmergencySave(hook)
-}
-
-fn emergency_save() {
-    // Leave room for the integrated server's own 30 s save timeout.
-    emergency_save_with_timeout(Duration::from_secs(35));
-}
-
-/// Run once per process; other crashing workers wait rather than cutting the save short.
-fn emergency_save_with_timeout(timeout: Duration) {
-    if EMERGENCY_SAVE_STATE
-        .compare_exchange(
-            SAVE_NOT_STARTED,
-            SAVE_RUNNING,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        )
-        .is_err()
-    {
-        let started = Instant::now();
-        while EMERGENCY_SAVE_STATE.load(Ordering::Acquire) == SAVE_RUNNING {
-            let Some(left) = timeout.checked_sub(started.elapsed()) else {
-                break;
-            };
-            std::thread::sleep(left.min(Duration::from_millis(5)));
-        }
-        return;
-    }
-    // Never wait on the registry in a panic hook, or hold it while stopping the server.
-    let hook = EMERGENCY_SAVE.try_lock().ok().and_then(|mut h| h.take());
-    if let Some(hook) = hook {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook()));
-    }
-    EMERGENCY_SAVE_STATE.store(SAVE_FINISHED, Ordering::Release);
-}
-
 /// Writes the report and tells where it is; the log gets the error too.
 fn deliver(home: &Path, report: Report) -> Option<PathBuf> {
     if REPORTED.swap(true, Ordering::SeqCst) {
@@ -688,30 +511,12 @@ fn deliver(home: &Path, report: Report) -> Option<PathBuf> {
 /// The report for a hung server tick, written by the watchdog thread (`ServerWatchdog`): the
 /// stack is the server thread's, read from the watchdog (`horizon_threads::stack_dump`), as
 /// vanilla's report carries the server thread's stack; without it, the details say why.
-/// Vanilla's "Performance stats" category (`ServerWatchdog.run`): the random tick
-/// rate and the level stats, snapshotted by the tick loop before it hung.
 pub fn report_watchdog(
     home: &Path,
     side: &'static str,
     message: String,
     server_stack: Result<String, horizon_threads::stack_dump::NoStack>,
-    random_tick_rate: String,
-    level_stats: String,
 ) -> Option<PathBuf> {
-    deliver(
-        home,
-        watchdog_report(side, message, server_stack, random_tick_rate, level_stats),
-    )
-}
-
-/// The watchdog report before it is delivered (`report_watchdog`).
-fn watchdog_report(
-    side: &'static str,
-    message: String,
-    server_stack: Result<String, horizon_threads::stack_dump::NoStack>,
-    random_tick_rate: String,
-    level_stats: String,
-) -> Report {
     let mut details = system_details(side);
     let stack = match server_stack {
         Ok(stack) => stack_lines(&stack, false),
@@ -720,19 +525,20 @@ fn watchdog_report(
             String::new()
         }
     };
-    details.push(("Random tick rate".into(), random_tick_rate));
-    details.push(("Level stats".into(), level_stats));
-    Report {
-        time: Local::now(),
-        headers: mod_headers(),
-        description: "Watching Server".into(),
-        error: format!("{message} (Watching Server)"),
-        stack,
-        thread: thread_name(side),
-        side,
-        details,
-        log: crate::logging::recent_lines(),
-    }
+    deliver(
+        home,
+        Report {
+            time: Local::now(),
+            headers: mod_headers(),
+            description: "Watching Server".into(),
+            error: format!("{message} (Watching Server)"),
+            stack,
+            thread: thread_name(side),
+            side,
+            details,
+            log: crate::logging::recent_lines(),
+        },
+    )
 }
 
 /// The report for a game that went over the player's RAM limit (`ram_limit`), written by the
@@ -907,6 +713,9 @@ pub fn install(home: PathBuf, side: &'static str) {
         if contained_panic(info) {
             return;
         }
+        // A panic is the game's, not the graphics driver's: the next start keeps its graphics API
+        // (`graphics::RENDERER_MARKER`).
+        crate::graphics::forget_start_markers_after_panic();
         default(info);
         let main = std::thread::current().name() == Some("main");
         if std::thread::current().name() == Some(INTEGRATED_SERVER_THREAD) {
@@ -922,7 +731,6 @@ pub fn install(home: PathBuf, side: &'static str) {
             deliver(&home, panic_report(info, side));
         } else if is_worker_thread(std::thread::current().name()) {
             deliver(&home, worker_panic_report(info, side));
-            emergency_save();
             // The crash ends the game, as the relayed report does on vanilla's main thread.
             std::process::exit(101);
         } else {
@@ -1038,39 +846,6 @@ mod tests {
     /// The panic hook is process-wide: tests that swap it hold this so they never overlap.
     static PANIC_HOOK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    /// Installs a panic hook that forwards any panic for which `handle` returns `false` to the
-    /// previous hook, and restores the previous hook when dropped (including on unwind).
-    /// Callers must hold [`PANIC_HOOK`].
-    fn scoped_panic_hook(
-        handle: impl Fn(&std::panic::PanicHookInfo<'_>) -> bool + Send + Sync + 'static,
-    ) -> impl Drop {
-        type Hook = Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Send + Sync + 'static>;
-        struct Restore(Option<std::sync::Arc<Hook>>);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                if let Some(previous) = self.0.take() {
-                    let restore = move || {
-                        std::panic::set_hook(Box::new(move |info| previous(info)));
-                    };
-                    // `std::panic::set_hook` panics if called from an unwinding thread.
-                    if std::thread::panicking() {
-                        let _ = std::thread::spawn(restore).join();
-                    } else {
-                        restore();
-                    }
-                }
-            }
-        }
-        let previous = std::sync::Arc::new(std::panic::take_hook());
-        let fallback = std::sync::Arc::clone(&previous);
-        std::panic::set_hook(Box::new(move |info| {
-            if !handle(info) {
-                fallback(info);
-            }
-        }));
-        Restore(Some(previous))
-    }
-
     #[test]
     fn reporting_threads_write_once_and_contained_server_panics_write_nothing() {
         let _lock = PANIC_HOOK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1151,87 +926,6 @@ mod tests {
             REPORTED.store(false, Ordering::SeqCst);
             SERVER_CRASHED.store(false, std::sync::atomic::Ordering::Release);
         }
-    }
-
-    static EMERGENCY_TEST_LOCK: Mutex<()> = Mutex::new(());
-
-    fn reset_emergency_save() {
-        *EMERGENCY_SAVE.lock().unwrap() = None;
-        EMERGENCY_SAVE_STATE.store(SAVE_NOT_STARTED, Ordering::Release);
-    }
-
-    #[test]
-    fn emergency_save_second_caller_waits_for_save() {
-        let _serial = EMERGENCY_TEST_LOCK.lock().unwrap();
-        reset_emergency_save();
-        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let saved = std::sync::Arc::new(AtomicBool::new(false));
-        let (started, running) = std::sync::mpsc::channel();
-        let (count, flag) = (calls.clone(), saved.clone());
-        let _hook = on_emergency_save(move || {
-            count.fetch_add(1, Ordering::Relaxed);
-            started.send(()).unwrap();
-            std::thread::sleep(Duration::from_millis(200));
-            flag.store(true, Ordering::Release);
-        });
-        let first = std::thread::spawn(emergency_save);
-        running.recv_timeout(Duration::from_secs(2)).unwrap();
-        let second = std::thread::spawn(move || {
-            emergency_save();
-            assert!(saved.load(Ordering::Acquire));
-        });
-        first.join().unwrap();
-        second.join().unwrap();
-        assert_eq!(calls.load(Ordering::Relaxed), 1);
-    }
-
-    #[test]
-    fn emergency_save_waiter_times_out() {
-        let _serial = EMERGENCY_TEST_LOCK.lock().unwrap();
-        reset_emergency_save();
-        EMERGENCY_SAVE_STATE.store(SAVE_RUNNING, Ordering::Release);
-        let bound = Duration::from_millis(20);
-        let started = Instant::now();
-        emergency_save_with_timeout(bound);
-        assert!(started.elapsed() >= bound);
-        assert!(started.elapsed() < Duration::from_secs(1));
-    }
-
-    #[test]
-    fn emergency_save_registry_calls_once_replaces_and_unregisters() {
-        use std::sync::{Arc, atomic::AtomicUsize};
-        let _serial = EMERGENCY_TEST_LOCK.lock().unwrap();
-        reset_emergency_save();
-        let calls = Arc::new(AtomicUsize::new(0));
-        let count = calls.clone();
-        let old = on_emergency_save(move || {
-            count.fetch_add(1, Ordering::Relaxed);
-        });
-        emergency_save();
-        emergency_save();
-        assert_eq!(calls.load(Ordering::Relaxed), 1);
-        reset_emergency_save();
-        let count = calls.clone();
-        let replaced = on_emergency_save(move || {
-            count.fetch_add(10, Ordering::Relaxed);
-        });
-        let count = calls.clone();
-        let latest = on_emergency_save(move || {
-            count.fetch_add(100, Ordering::Relaxed);
-        });
-        drop(old);
-        drop(replaced);
-        emergency_save();
-        assert_eq!(calls.load(Ordering::Relaxed), 101);
-        reset_emergency_save();
-        let count = calls.clone();
-        let removed = on_emergency_save(move || {
-            count.fetch_add(1000, Ordering::Relaxed);
-        });
-        drop(removed);
-        emergency_save();
-        assert_eq!(calls.load(Ordering::Relaxed), 101);
-        drop(latest);
     }
 
     #[test]
@@ -1375,14 +1069,12 @@ mod tests {
         let caught = std::sync::Arc::new(std::sync::Mutex::new(None));
         let sink = caught.clone();
         let _hook = PANIC_HOOK.lock().unwrap_or_else(|e| e.into_inner());
-        let restore = scoped_panic_hook(move |info| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
             if panic_message(info).contains("the guest crash") {
                 *sink.lock().unwrap() = Some(panic_report(info, "client"));
-                true
-            } else {
-                false
             }
-        });
+        }));
         let _runtime = enter_native_mod(ModCall {
             id: "runtime",
             hook: "dispatch",
@@ -1394,7 +1086,7 @@ mod tests {
             let _scope = package.enter("tick", "Foo.tick(Foo.java:42)").unwrap();
             panic!("the guest crash");
         });
-        drop(restore);
+        std::panic::set_hook(previous);
         let report = caught.lock().unwrap().take().expect("the hook saw it");
         assert!(
             report.error.ends_with(
@@ -1408,28 +1100,6 @@ mod tests {
         assert_eq!(
             attributed("boom".into()),
             "boom\nin native mod runtime, hook dispatch"
-        );
-    }
-
-    /// `ServerWatchdog.run`'s "Performance stats": the random tick rate and the
-    /// level stats ride along with the system details.
-    #[test]
-    fn a_watchdog_report_carries_the_performance_stats() {
-        let report = watchdog_report(
-            "server",
-            "ServerWatchdog detected that a single server tick took 61.00 seconds (should be max 0.05)"
-                .into(),
-            Ok("server stack".into()),
-            "7".into(),
-            "minecraft:overworld: players: 1, entities: 2 [minecraft:pig:2], block_entities: 0 [], block_ticks: 3, fluid_ticks: 4, chunk_source: Chunks[S] W: 9 E: 2".into(),
-        );
-        let text = report.text();
-        assert!(text.contains("\tRandom tick rate: 7"), "{text}");
-        assert!(
-            text.contains(
-                "\tLevel stats: minecraft:overworld: players: 1, entities: 2 [minecraft:pig:2]"
-            ),
-            "{text}"
         );
     }
 
@@ -1449,44 +1119,6 @@ mod tests {
             ],
             log: vec!["[09:05:06] [Render thread/INFO]: load assets: 1.20s".into()],
         }
-    }
-
-    /// `storeDisconnectionReport`: a network protocol error report in `debug/`, the server's bug
-    /// link as an extra comment and the connection's details as their own category.
-    #[test]
-    fn a_disconnect_report_is_a_network_protocol_error_report() {
-        let scratch = tempfile::tempdir().unwrap();
-        let report = Report {
-            description: "Packet handling error".into(),
-            error: "Bad VarInt".into(),
-            stack: String::new(),
-            ..report()
-        };
-        let path = scratch
-            .path()
-            .join("debug")
-            .join(disconnect_file_name(&report.time));
-        let connection = [("Server brand".to_owned(), "vanilla".to_owned())];
-        let written = write_disconnect_report(
-            &report,
-            &path,
-            &connection,
-            Some("https://example.com/bugs"),
-        );
-        assert_eq!(written.as_deref(), Some(path.as_path()));
-        assert!(path.ends_with("debug/disconnect-2026-10-14_09.05.07-client.txt"));
-        let text = std::fs::read_to_string(&path).unwrap();
-        let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines[0], "---- Horizon Network Protocol Error Report ----");
-        assert!(lines[1].starts_with("// "));
-        assert_eq!(
-            lines[2],
-            "// Server bug reporting link: https://example.com/bugs"
-        );
-        assert_eq!(lines[3], "");
-        assert_eq!(lines[5], "Description: Packet handling error");
-        assert_eq!(lines[7], "Bad VarInt");
-        assert!(text.contains("-- Connection --\nDetails:\n\tServer brand: vanilla\n"));
     }
 
     #[test]
@@ -1586,14 +1218,12 @@ mod tests {
         let caught = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink = caught.clone();
         let _hook = PANIC_HOOK.lock().unwrap_or_else(|e| e.into_inner());
-        let restore = scoped_panic_hook(move |info| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
             if panic_message(info).contains("the test crash") {
                 sink.lock().unwrap().push(panic_report(info, "client"));
-                true
-            } else {
-                false
             }
-        });
+        }));
         let _ = std::panic::catch_unwind(|| panic!("the test crash"));
         // The same panic inside a native mod's hook, which the hook sees before the unwind.
         let _ = std::panic::catch_unwind(|| {
@@ -1604,7 +1234,7 @@ mod tests {
             });
             panic!("the test crash")
         });
-        drop(restore);
+        std::panic::set_hook(previous);
         // A caught panic leaves the thread as it found it.
         assert_eq!(attributed("boom".into()), "boom");
         let mut reports = std::mem::take(&mut *caught.lock().unwrap());
@@ -1732,15 +1362,13 @@ mod tests {
         let caught = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink = caught.clone();
         let _hook = PANIC_HOOK.lock().unwrap_or_else(|e| e.into_inner());
-        let restore = scoped_panic_hook(move |info| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
             let error = panic_report(info, "client").error;
             if error.contains("a broken mod") {
                 sink.lock().unwrap().push(error);
-                true
-            } else {
-                false
             }
-        });
+        }));
         let unwound = mod_platform::testing::with_mods(mods.into(), || {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 mod_api::dispatch_component_types(
@@ -1751,7 +1379,7 @@ mod tests {
         });
         // Once the dispatch has unwound, the thread is in no mod.
         let _ = std::panic::catch_unwind(|| panic!("a broken mod's caller"));
-        drop(restore);
+        std::panic::set_hook(previous);
         // The game stops as before: the panic goes on to the dispatch's caller.
         assert!(unwound.is_err());
         let errors = caught.lock().unwrap();
@@ -1762,43 +1390,5 @@ mod tests {
             errors[0]
         );
         assert!(!errors[1].contains("in native mod"), "{}", errors[1]);
-    }
-
-    #[test]
-    fn scoped_panic_hook_forwards_unmatched_panics_and_restores_on_unwind() {
-        let _hook = PANIC_HOOK.lock().unwrap_or_else(|e| e.into_inner());
-        let forwarded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let forwarded_sink = forwarded.clone();
-        let _outer = scoped_panic_hook(move |info| {
-            let msg = panic_message(info);
-            if msg.contains("other test failure") || msg.contains("matched panic") {
-                forwarded_sink.lock().unwrap().push(msg);
-                true
-            } else {
-                false
-            }
-        });
-        let matched = std::sync::Arc::new(std::sync::Mutex::new(0usize));
-        let matched_sink = matched.clone();
-        let _ = std::panic::catch_unwind(|| {
-            let _inner = scoped_panic_hook(move |info| {
-                if panic_message(info).contains("matched panic") {
-                    *matched_sink.lock().unwrap() += 1;
-                    true
-                } else {
-                    false
-                }
-            });
-            let _ = std::panic::catch_unwind(|| panic!("matched panic"));
-            // Unmatched panic is forwarded to the previous hook and unwinds `_inner`.
-            panic!("other test failure");
-        });
-        // After unwind, `_inner` has been restored so "matched panic" now reaches `_outer`.
-        let _ = std::panic::catch_unwind(|| panic!("matched panic"));
-        assert_eq!(*matched.lock().unwrap(), 1);
-        let seen = forwarded.lock().unwrap();
-        assert_eq!(seen.len(), 2);
-        assert!(seen[0].contains("other test failure"), "{}", seen[0]);
-        assert!(seen[1].contains("matched panic"), "{}", seen[1]);
     }
 }

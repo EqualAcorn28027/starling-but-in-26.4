@@ -13,26 +13,6 @@ fn flat() -> RuntimeLevel {
     RuntimeLevel::new("minecraft:overworld", RuntimeGenerator::Flat, 1)
 }
 
-/// The three built-in ids never wait for the table of extra dimensions: a hub resolves one per
-/// player and per tick, and a write in progress (a level opening) must not stall it.
-#[test]
-fn a_built_in_dimension_id_does_not_read_the_extra_table() {
-    let held = super::Dim::hold_extras();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(
-            ["overworld", "the_nether", "the_end"]
-                .map(|name| super::Dim::from_id(&format!("minecraft:{name}"))),
-        );
-    });
-    let found = rx.recv_timeout(std::time::Duration::from_secs(10));
-    drop(held);
-    assert_eq!(
-        found,
-        Ok([super::Dim::Overworld, super::Dim::Nether, super::Dim::End])
-    );
-}
-
 #[test]
 fn the_cap_refuses_the_open_past_it_and_a_removal_frees_a_place() {
     let mut table = RuntimeTable::default();
@@ -123,7 +103,6 @@ struct Opener {
     loads: Seen<String>,
     load_contexts: Seen<(String, String, bool)>,
     unloads: Seen<String>,
-    resets: Seen<()>,
 }
 
 #[mod_api::__subscriptions]
@@ -156,9 +135,6 @@ impl Hooks for Opener {
             host.level(event.dimension).unwrap().in_place(host),
         ));
     }
-    fn levels_reset(&self, _: &mut dyn mod_api::ServerHost, _: &mut mod_api::LevelsResetEvent) {
-        self.resets.lock().unwrap().push(());
-    }
     fn level_unload(&self, _: &mut dyn mod_api::ServerHost, event: &mut LevelUnloadEvent<'_>) {
         self.unloads
             .lock()
@@ -175,7 +151,6 @@ struct Fixture {
     loads: Seen<String>,
     load_contexts: Seen<(String, String, bool)>,
     unloads: Seen<String>,
-    resets: Seen<()>,
 }
 
 /// A mod named `name` that opens `id` each time a level ticks, in a game, for `test`.
@@ -193,7 +168,6 @@ fn with_opener(
         loads: Seen::default(),
         load_contexts: Seen::default(),
         unloads: Seen::default(),
-        resets: Seen::default(),
     };
     let opener = Opener {
         id,
@@ -205,7 +179,6 @@ fn with_opener(
         loads: fixture.loads.clone(),
         load_contexts: fixture.load_contexts.clone(),
         unloads: fixture.unloads.clone(),
-        resets: fixture.resets.clone(),
     };
     let mods = vec![ModEntry::new(name, Box::new(opener))].into();
     mod_platform::testing::with_mods(mods, || {
@@ -321,7 +294,7 @@ fn tick_post(game: &mut super::Game<'_>) {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_mod_opens_only_ids_in_its_own_namespace() {
     for (id, expected) in [
         ("other:x", Err(RuntimeLevelError::OutsideNamespace)),
@@ -351,7 +324,7 @@ fn a_mod_opens_only_ids_in_its_own_namespace() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn nothing_opens_inside_a_tick_and_the_queue_is_applied_after_the_levels() {
     with_opener("phase", "phase:a", flat(), |game, seen| {
         tick_post(game);
@@ -370,7 +343,7 @@ fn nothing_opens_inside_a_tick_and_the_queue_is_applied_after_the_levels() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_handle_from_before_an_unload_never_names_the_reopened_level() {
     with_opener("stale", "stale:a", flat(), |game, seen| {
         tick_post(game);
@@ -396,10 +369,10 @@ fn a_handle_from_before_an_unload_never_names_the_reopened_level() {
     });
 }
 
-/// The idle close drops a runtime level from memory like other extras, but it stays open: entering
+/// The idle close drops a runtime level from memory as any level, but it stays open: entering
 /// it opens it again with the same handle, and only `unload` closes it for good.
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn the_idle_close_keeps_a_runtime_level_open_until_its_unload() {
     with_opener("idle", "idle:a", flat(), |game, seen| {
         tick_post(game);
@@ -425,7 +398,7 @@ fn the_idle_close_keeps_a_runtime_level_open_until_its_unload() {
 /// An unload whose save fails leaves the level open and in place: the mod can unload it again,
 /// and that unload goes through once the save can be written.
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_failed_unload_leaves_the_level_open_for_a_retry() {
     with_opener("stuck", "stuck:a", flat(), |game, _| {
         tick_post(game);
@@ -451,7 +424,7 @@ fn a_failed_unload_leaves_the_level_open_for_a_retry() {
 /// A save a mod asked for, then an unload in the same tick: the save leaves with the level, so
 /// the next tick does not open it again.
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn an_unload_drops_a_save_waiting_for_its_level() {
     with_opener("saved", "saved:a", flat(), |game, seen| {
         tick_post(game);
@@ -469,7 +442,7 @@ fn an_unload_drops_a_save_waiting_for_its_level() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_level_with_a_player_in_it_is_not_unloaded() {
     with_opener("crowd", "crowd:a", flat(), |game, seen| {
         tick_post(game);
@@ -497,7 +470,7 @@ fn a_level_with_a_player_in_it_is_not_unloaded() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_reopened_level_comes_back_from_its_folder_with_its_block() {
     with_opener("keep", "keep:a", flat(), |game, seen| {
         let stone = game
@@ -552,7 +525,7 @@ fn a_reopened_level_comes_back_from_its_folder_with_its_block() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn failed_construction_rolls_back_every_published_table() {
     with_opener("rollback", "rollback:a", flat(), |game, seen| {
         tick_post(game);
@@ -585,7 +558,7 @@ fn failed_construction_rolls_back_every_published_table() {
 /// Deleting an open, empty level closes it, then removes its folder and the structure references
 /// kept beside the world, and the folders they leave empty.
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_delete_closes_the_level_and_removes_its_folder_and_references_file() {
     with_opener("erase", "erase:instance/ab", flat(), |game, seen| {
         tick_post(game);
@@ -624,7 +597,7 @@ fn a_delete_closes_the_level_and_removes_its_folder_and_references_file() {
 
 /// A level that is not open, in the mod's namespace, is only files: what a crash left.
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_delete_of_a_level_that_is_not_open_removes_its_leftovers() {
     with_opener("left", "left:room", flat(), |game, seen| {
         let folder = game.world_root.join("dimensions/left/room");
@@ -657,7 +630,7 @@ fn a_delete_of_a_level_that_is_not_open_removes_its_leftovers() {
 /// The folder of another mod's level, of a vanilla level and of a path that leaves the world is
 /// never touched.
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_delete_outside_the_mods_namespace_is_refused_and_removes_nothing() {
     with_opener("mine", "mine:a", flat(), |game, _| {
         let other = game.world_root.join("dimensions/other/x/region/r.0.0.mca");
@@ -684,7 +657,7 @@ fn a_delete_outside_the_mods_namespace_is_refused_and_removes_nothing() {
 
 /// A level deleted and opened again starts empty: the block placed before is gone.
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_level_opened_again_after_a_delete_starts_empty() {
     with_opener("fresh", "fresh:a", flat(), |game, seen| {
         let stone = game
@@ -729,7 +702,7 @@ fn a_level_opened_again_after_a_delete_starts_empty() {
 /// An open made after the delete of a level that is not open is applied after it: the leftovers
 /// are gone before the level opens.
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn an_open_queued_behind_a_delete_of_leftovers_finds_no_folder() {
     with_opener("behind", "behind:a", flat(), |game, seen| {
         let leftover = game.world_root.join("dimensions/behind/a/region/r.0.0.mca");
@@ -746,7 +719,7 @@ fn an_open_queued_behind_a_delete_of_leftovers_finds_no_folder() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_level_with_a_player_in_it_is_not_deleted() {
     with_opener("guest", "guest:a", flat(), |game, _| {
         tick_post(game);
@@ -780,7 +753,7 @@ fn a_level_with_a_player_in_it_is_not_deleted() {
 /// A delete asked inside a level's tick leaves the level and its files as they are until the
 /// queue is applied after the levels.
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_delete_is_applied_after_the_levels_and_not_inside_a_tick() {
     with_opener("later", "later:a", flat(), |game, seen| {
         tick_post(game);
@@ -804,7 +777,7 @@ fn a_delete_is_applied_after_the_levels_and_not_inside_a_tick() {
 
 /// A delete of a level whose open is still waiting is refused: its open comes first.
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_delete_of_a_level_still_waiting_to_open_is_refused() {
     with_opener("wait", "wait:a", flat(), |game, _| {
         tick_post(game);
@@ -844,7 +817,7 @@ fn a_delete_marks_an_open_level_closing_and_a_second_unload_finds_it_not_open() 
 /// The folders of levels nest: a delete of a level with a level below it, open or only a folder,
 /// is refused and removes nothing of either.
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_delete_of_a_level_with_a_level_below_it_is_refused() {
     with_opener("kid", "kid:instance/ab", flat(), |game, _| {
         let parent_file = game
@@ -880,7 +853,7 @@ fn a_delete_of_a_level_with_a_level_below_it_is_refused() {
 /// A level below that only exists as a folder, as after a crash, stops the delete too, even when
 /// its folder has the name of one a level writes.
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_delete_stops_at_a_folder_that_holds_a_level() {
     with_opener("fold", "fold:unused", flat(), |game, _| {
         let child = game
@@ -931,7 +904,7 @@ fn a_delete_stops_at_a_folder_that_holds_a_level() {
 /// Two ids can name one structure references file (`a_b:c`, `a:b_c`): a delete of one keeps the
 /// file while the other exists, and removes it once the other is gone.
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_delete_keeps_a_references_file_another_level_shares() {
     with_opener("a_b", "a_b:c", flat(), |game, _| {
         let mine = game.world_root.join("dimensions/a_b/c/region/r.0.0.mca");
@@ -960,7 +933,7 @@ fn a_delete_keeps_a_references_file_another_level_shares() {
 /// A removal that fails leaves the level closed, its id kept from `open` until a `delete` has
 /// removed the files.
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_failed_removal_leaves_the_level_closed_and_its_id_closed_to_open() {
     with_opener("stuck2", "stuck2:a", flat(), |game, seen| {
         tick_post(game);
@@ -1004,7 +977,7 @@ fn a_failed_removal_leaves_the_level_closed_and_its_id_closed_to_open() {
 /// An `open` made after the `delete` of leftovers is applied after it; if the removal failed it
 /// is dropped, so the level never starts from the files that are left.
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn an_open_queued_behind_a_failed_removal_is_dropped() {
     with_opener("behind2", "behind2:a", flat(), |game, seen| {
         let leftover = game
@@ -1056,7 +1029,7 @@ fn remove_link(link: &std::path::Path) {
 /// A link under `dimensions` or `data`, or one of the two being a link, is never followed out of
 /// the world, and nothing is removed first.
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs permission to create a symbolic link or junction"]
 fn a_removal_does_not_follow_links_out_of_the_world() {
     let root = TempRoot::new("links");
     let outside = root.0.join("outside");
@@ -1148,7 +1121,7 @@ impl Drop for Lock {
 /// its id is refused to `open`, the file is still there, and a `delete` asked again, once the
 /// file can go, finishes the work.
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_removal_that_fails_part_way_is_finished_by_a_second_delete() {
     with_opener("part", "part:a", flat(), |game, seen| {
         tick_post(game);
@@ -1227,7 +1200,7 @@ impl Drop for UnreadableFolder {
 
 #[cfg(unix)]
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_delete_refuses_unreadable_data_and_removes_nothing() {
     with_opener("blind", "blind:a", flat(), |game, _| {
         let folder = game.world_root.join("dimensions/blind/a");
@@ -1255,7 +1228,7 @@ fn a_delete_refuses_unreadable_data_and_removes_nothing() {
 
 #[cfg(unix)]
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_delete_keeps_references_when_shared_level_metadata_is_unreadable() {
     with_opener("a_b", "a_b:c", flat(), |game, _| {
         let folder = game.world_root.join("dimensions/a_b/c");
@@ -1330,292 +1303,5 @@ fn a_level_the_player_left_in_single_player_still_unloads_and_deletes() {
         game.apply_runtime_levels();
         assert!(!game.runtime_level_is_open("solo:a"));
         assert!(!game.world_root.join("dimensions/solo/a").exists());
-    });
-}
-
-/// Opening and unloading one id again and again, with a new seed each time, leaks its names,
-/// facts and level table once: every later open hands the game the same copies, and the level
-/// reads the seed of the open it is in (arismoko/horizon#4019).
-#[test]
-#[ignore = "daily"]
-fn reopening_one_id_with_any_seed_reuses_the_metadata_its_first_open_leaked() {
-    with_opener("cycle", "cycle:a", flat(), |game, seen| {
-        let _facts_lock = crate::game::world_loading::dimension_facts_test_lock();
-        seen.mode.store(IDLE, Ordering::SeqCst);
-        let key = horizon_core::LevelKey::parse("cycle:a").unwrap();
-        let mut first = None;
-        for seed in [1, 2, 3, i64::MIN, i64::MAX] {
-            let level = RuntimeLevel::new("minecraft:overworld", RuntimeGenerator::Flat, seed);
-            game.levels
-                .runtime
-                .queue_open("cycle", "cycle:a", level)
-                .unwrap();
-            game.apply_runtime_levels();
-            assert!(game.runtime_level_is_open("cycle:a"));
-            assert_eq!(
-                game.levels.runtime.seeds().get("cycle:a").copied(),
-                Some(seed)
-            );
-            let table = game.level_shapes.extra;
-            let level = table.iter().find(|level| level.id == "cycle:a").unwrap();
-            let facts = horizon_world::dimension_type::DimensionFacts::of_level(key);
-            let leaked = (
-                table.as_ptr(),
-                level.id.as_ptr(),
-                level.dimension_type.as_ptr(),
-                std::ptr::from_ref(facts),
-            );
-            assert_eq!(*first.get_or_insert(leaked), leaked);
-            unload_as(game, "cycle", "cycle:a").unwrap();
-            game.apply_runtime_levels();
-            assert!(!game.runtime_level_is_open("cycle:a"));
-            assert_eq!(game.levels.runtime.seeds().get("cycle:a").copied(), None);
-        }
-    });
-}
-
-/// A mod's unload of a world level is refused without permission, without a runtime level of its own to hold the
-/// place, while a player is in the level, or for an id that is not a world level, and a second queued request for
-/// the same level is busy.
-#[test]
-#[ignore = "daily"]
-fn a_world_level_unload_is_refused_until_the_mod_can_hold_the_place_and_nobody_is_inside() {
-    use mod_api::LevelUnloadError;
-    with_opener("uwl", "uwl:hold", flat(), |game, _| {
-        assert_eq!(
-            game.check_world_unload(Some("uwl"), "minecraft:overworld", false),
-            Err(LevelUnloadError::NotPermitted)
-        );
-        assert_eq!(
-            game.check_world_unload(None, "minecraft:overworld", true),
-            Err(LevelUnloadError::NotPermitted)
-        );
-        // No runtime level of the mod is open yet, and unknown ids are not world levels.
-        assert_eq!(
-            game.check_world_unload(Some("uwl"), "minecraft:overworld", true),
-            Err(LevelUnloadError::NoHoldingLevel)
-        );
-        assert_eq!(
-            game.check_world_unload(Some("uwl"), "minecraft:nowhere", true),
-            Err(LevelUnloadError::NotWorldLevel)
-        );
-        tick_post(game);
-        game.apply_runtime_levels();
-        assert_eq!(
-            game.check_world_unload(Some("uwl"), "uwl:hold", true),
-            Err(LevelUnloadError::NotWorldLevel),
-            "a runtime level is closed with unload"
-        );
-        // A player in the Overworld.
-        game.player = Some(
-            horizon_client::motion::PlayerMotion::new(
-                game.motion,
-                horizon_core::geometry::Vec3::new(0.5, 80.0, 0.5),
-            )
-            .unwrap(),
-        );
-        assert_eq!(
-            game.check_world_unload(Some("uwl"), "minecraft:overworld", true),
-            Err(LevelUnloadError::PlayersInside)
-        );
-        game.player = None;
-        assert_eq!(
-            game.check_world_unload(Some("uwl"), "minecraft:overworld", true),
-            Ok(())
-        );
-        assert_eq!(
-            game.check_world_unload(Some("uwl"), "minecraft:overworld", true),
-            Err(LevelUnloadError::Busy)
-        );
-        assert_eq!(
-            game.check_world_unload(Some("uwl"), "minecraft:the_nether", true),
-            Ok(()),
-            "another world level can be queued"
-        );
-    });
-}
-
-/// A world level unload saves and closes the level, fires `level_unload`, keeps its files and lets it open again;
-/// unloading the level in use moves to the mod's runtime level first, and an unloaded level is already unloaded.
-#[test]
-#[ignore = "daily"]
-fn a_world_level_unload_saves_closes_and_reopens_the_vanilla_level() {
-    with_opener("uwl2", "uwl2:hold", flat(), |game, seen| {
-        tick_post(game);
-        game.apply_runtime_levels();
-        let hold = super::Dim::extra("uwl2:hold").unwrap();
-        let overworld = super::Dim::Overworld;
-        let folder = game.world_root.join("dimensions/minecraft/overworld");
-        let file = folder.join("region/r.0.0.mca");
-        write_file(&file);
-        // The mod's level holds the active place; the Overworld is parked.
-        game.enter_level(hold).unwrap();
-        assert!(game.levels.parked.contains_key(&overworld));
-        let unloads_before = seen.unloads.lock().unwrap().len();
-        game.levels.request_save(overworld);
-        assert!(game.levels.save_pending(overworld));
-        assert_eq!(
-            game.check_world_unload(Some("uwl2"), "minecraft:overworld", true),
-            Ok(())
-        );
-        assert!(
-            game.levels.parked.contains_key(&overworld),
-            "still open until the queue is applied"
-        );
-        game.apply_runtime_levels();
-        assert!(
-            !game.levels.save_pending(overworld),
-            "saving and closing satisfies the queued save"
-        );
-        assert!(!game.levels.parked.contains_key(&overworld));
-        assert_eq!(game.dim, hold);
-        {
-            let unloads = seen.unloads.lock().unwrap();
-            assert_eq!(unloads.len(), unloads_before + 1);
-            assert_eq!(unloads.last().unwrap(), "minecraft:overworld");
-        }
-        assert!(file.is_file(), "the files are kept, not deleted");
-        // The Overworld opens again from its files and fires level_load.
-        let loads_before = seen.loads.lock().unwrap().len();
-        game.enter_level(overworld).unwrap();
-        assert_eq!(game.dim, overworld);
-        assert!(game.levels.parked.contains_key(&hold));
-        {
-            let loads = seen.loads.lock().unwrap();
-            assert_eq!(loads.len(), loads_before + 1);
-            assert_eq!(loads.last().unwrap(), "minecraft:overworld");
-        }
-        // Unloading the level in use moves to the mod's runtime level before closing it.
-        assert_eq!(
-            game.check_world_unload(Some("uwl2"), "minecraft:overworld", true),
-            Ok(())
-        );
-        game.apply_runtime_levels();
-        assert_eq!(game.dim, hold);
-        assert!(!game.levels.parked.contains_key(&overworld));
-        // A level that is not loaded is already unloaded: the request changes nothing.
-        let unloads_before = seen.unloads.lock().unwrap().len();
-        game.levels.request_save(overworld);
-        assert!(game.levels.save_pending(overworld));
-        assert_eq!(
-            game.check_world_unload(Some("uwl2"), "minecraft:overworld", true),
-            Ok(())
-        );
-        game.apply_runtime_levels();
-        assert!(
-            !game.levels.save_pending(overworld),
-            "a redundant unload does not leave a request that would reopen the level"
-        );
-        assert_eq!(game.dim, hold);
-        assert_eq!(seen.unloads.lock().unwrap().len(), unloads_before);
-    });
-}
-
-/// A mod's reset of the vanilla levels is refused when it has no permission, no level to hold the place of the one in
-/// use, or a player in one of the three levels, and queued once.
-#[test]
-#[ignore = "daily"]
-fn a_reset_of_the_vanilla_levels_is_refused_until_the_mod_can_hold_the_place_and_nobody_is_inside()
-{
-    use mod_api::LevelResetError;
-    with_opener("rst", "rst:hold", flat(), |game, _| {
-        assert_eq!(
-            game.check_level_reset(Some("rst"), 1, false),
-            Err(LevelResetError::NotPermitted)
-        );
-        assert_eq!(
-            game.check_level_reset(None, 1, true),
-            Err(LevelResetError::NotPermitted)
-        );
-        // No level of the mod is open yet.
-        assert_eq!(
-            game.check_level_reset(Some("rst"), 1, true),
-            Err(LevelResetError::NoHoldingLevel)
-        );
-        tick_post(game);
-        game.apply_runtime_levels();
-        // A player in the Overworld.
-        game.player = Some(
-            horizon_client::motion::PlayerMotion::new(
-                game.motion,
-                horizon_core::geometry::Vec3::new(0.5, 80.0, 0.5),
-            )
-            .unwrap(),
-        );
-        assert_eq!(
-            game.check_level_reset(Some("rst"), 1, true),
-            Err(LevelResetError::PlayersInside)
-        );
-        game.player = None;
-        assert_eq!(game.check_level_reset(Some("rst"), 1, true), Ok(()));
-        assert_eq!(
-            game.check_level_reset(Some("rst"), 2, true),
-            Err(LevelResetError::Busy)
-        );
-    });
-}
-
-/// With nobody in the vanilla levels the reset drops them without a save, removes their terrain files and keeps the
-/// rest, puts the new seed in force and tells the mods.
-#[test]
-#[ignore = "daily"]
-fn a_reset_regenerates_the_vanilla_levels_from_the_new_seed_and_keeps_the_world_border() {
-    with_opener("rst2", "rst2:hold", flat(), |game, seen| {
-        tick_post(game);
-        game.apply_runtime_levels();
-        let hold = super::Dim::extra("rst2:hold").unwrap();
-        game.level.seed = 7;
-        let overworld = game.world_root.join("dimensions/minecraft/overworld");
-        let nether = game.world_root.join("dimensions/minecraft/the_nether");
-        let references = game
-            .world_root
-            .join("data/horizon_structure_references_minecraft_overworld.json");
-        for folder in [&overworld, &nether] {
-            write_file(&folder.join("region/r.0.0.mca"));
-            write_file(&folder.join("data/minecraft/raids.dat"));
-            write_file(&folder.join("data/minecraft/world_border.dat"));
-        }
-        write_file(&references);
-        // The mod's players are in its level.
-        game.enter_level(hold).unwrap();
-        assert_eq!(game.check_level_reset(Some("rst2"), 99, true), Ok(()));
-        game.apply_runtime_levels();
-        assert_eq!(game.level.seed, 99);
-        assert_eq!(game.dim, hold, "the mod's level holds the place");
-        for dim in [super::Dim::Overworld, super::Dim::Nether, super::Dim::End] {
-            assert!(
-                !game.levels.parked.contains_key(&dim),
-                "{dim:?} was dropped"
-            );
-        }
-        for folder in [&overworld, &nether] {
-            assert!(
-                !folder.join("region").exists()
-                    && !folder.join("data/minecraft/raids.dat").exists()
-            );
-            assert!(
-                folder.join("data/minecraft/world_border.dat").is_file(),
-                "the border stays"
-            );
-        }
-        assert!(!references.exists());
-        assert_eq!(seen.resets.lock().unwrap().len(), 1);
-        // The Overworld opens again, fresh.
-        game.enter_level(super::Dim::Overworld).unwrap();
-        assert_eq!(game.dim, super::Dim::Overworld);
-        // The world spawn the reset cleared is found again in the new terrain, as the Overworld's turn does.
-        assert!(game.level.world_spawn.is_none() && game.world_spawn_pending);
-        assert!(
-            game.levels_to_tick().contains(&super::Dim::Overworld),
-            "the search needs the Overworld's turn"
-        );
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-        while game.world_spawn_pending {
-            game.find_pending_world_spawn().unwrap();
-            game.update_world();
-            assert!(std::time::Instant::now() < deadline, "no world spawn found");
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        assert!(game.level.world_spawn.is_some());
     });
 }

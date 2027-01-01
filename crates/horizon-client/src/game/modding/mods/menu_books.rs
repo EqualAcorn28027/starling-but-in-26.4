@@ -57,13 +57,7 @@ mod tests {
         mod_api::Screen {
             width: 176.0,
             height: 166.0,
-            slots: vec![
-                Some(mod_api::ScreenSlot {
-                    position: [8.0, 8.0],
-                    no_item_icon: None,
-                });
-                3
-            ],
+            slots: vec![Some([8.0, 8.0]); 3],
             ..Default::default()
         }
     }
@@ -73,10 +67,8 @@ mod tests {
             slots: 3,
             data_slots: 0,
             results: vec![2],
-            inputs: Vec::new(),
             crafting: None,
             links: None,
-            player_equipment: false,
         }
     }
     #[test]
@@ -104,10 +96,7 @@ mod tests {
     fn screen_cannot_define_slots_outside_actual_storage() {
         let menu = menu();
         let mut geometry = screen();
-        geometry.slots.push(Some(mod_api::ScreenSlot {
-            position: [8.0, 26.0],
-            no_item_icon: None,
-        }));
+        geometry.slots.push(Some([8.0, 26.0]));
         let roles = RecipeBookLayout::Furnace {
             input: 0,
             fuel: 1,
@@ -127,13 +116,7 @@ mod tests {
             ..menu()
         };
         let geometry = mod_api::Screen {
-            slots: vec![
-                Some(mod_api::ScreenSlot {
-                    position: [8.0, 8.0],
-                    no_item_icon: None,
-                });
-                8
-            ],
+            slots: vec![Some([8.0, 8.0]); 8],
             ..screen()
         };
         let roles = RecipeBookLayout::Crafting {

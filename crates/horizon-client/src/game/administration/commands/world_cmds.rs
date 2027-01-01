@@ -1,23 +1,19 @@
 //! `/recipe`, `/damage`, `/rotate`, `/swing`, `/playsound`, `/stopsound`,
-//! `/particle`, `/attribute`, `/ride`, `/spreadplayers` and `/serverpack`.
+//! `/particle`, `/attribute`, `/ride` and `/spreadplayers`.
 use super::{Arg, Context, Game, R, Target, err, wrap_degrees};
 use crate::game::living_attributes::AttributeWrite;
 use crate::game::minecarts::CartHit;
-use crate::game::vehicle_teleport::TeleportMotion;
 use horizon_client::{
-    mobs::{Damage, DamageKind, MobEvent, NamedDamage, Who, finalize, spawn_rules},
-    text::{self, Text},
+    mobs::{Damage, DamageKind, MobEvent, NamedDamage, Who, finalize},
+    scoreboard_cmd::{Holder, Tracker},
+    settings::SOUND_SOURCES,
+    text::Text,
 };
-use horizon_core::geometry::trig;
 use horizon_core::nbt::Tag;
 use horizon_core::random::RandomSource;
 use horizon_protocol::packets::play::{self, Clientbound as C};
 use horizon_world::attribute_map::ValueKind;
 use horizon_world::damage_source::Catalog as DamageCatalog;
-
-#[cfg(test)]
-#[path = "playsound_command_tests.rs"]
-mod playsound_command_tests;
 
 /// Queue bookkeeping for synchronous command damage, preserving prior requests
 /// and unrelated events. The existing game policy handles each extracted request.
@@ -40,141 +36,16 @@ fn take_new_reinforcements(events: &mut Vec<MobEvent>, queued: usize) -> Vec<(u3
 fn num(n: impl std::fmt::Display) -> Text {
     Text::literal(n.to_string())
 }
-/// `UUID.nameUUIDFromBytes`: MD5, version 3, IETF variant.
-fn name_uuid_from_bytes(bytes: &[u8]) -> u128 {
-    let mut h = horizon_protocol::crypto::md5(bytes);
-    h[6] = (h[6] & 0x0f) | 0x30;
-    h[8] = (h[8] & 0x3f) | 0x80;
-    u128::from_be_bytes(h)
+fn holder(text: Text) -> Holder {
+    Holder {
+        name: String::new(),
+        text,
+        display: None,
+    }
 }
 /// `ChatFormatting`-free float text as `Component.translatable` prints a `double`.
 fn java_double_text(v: f64) -> Text {
     Text::literal(horizon_core::java_number::double_to_string(v))
-}
-/// `SpawnArmorTrimsCommand.VANILLA_TRIM_PATTERNS`.
-const VANILLA_TRIM_PATTERNS: [&str; 18] = [
-    "minecraft:sentry",
-    "minecraft:dune",
-    "minecraft:coast",
-    "minecraft:wild",
-    "minecraft:ward",
-    "minecraft:eye",
-    "minecraft:vex",
-    "minecraft:tide",
-    "minecraft:snout",
-    "minecraft:rib",
-    "minecraft:spire",
-    "minecraft:wayfinder",
-    "minecraft:shaper",
-    "minecraft:silence",
-    "minecraft:raiser",
-    "minecraft:host",
-    "minecraft:flow",
-    "minecraft:bolt",
-];
-/// `SpawnArmorTrimsCommand.VANILLA_TRIM_MATERIALS`.
-const VANILLA_TRIM_MATERIALS: [&str; 11] = [
-    "minecraft:quartz",
-    "minecraft:iron",
-    "minecraft:netherite",
-    "minecraft:redstone",
-    "minecraft:copper",
-    "minecraft:gold",
-    "minecraft:emerald",
-    "minecraft:diamond",
-    "minecraft:lapis",
-    "minecraft:amethyst",
-    "minecraft:resin",
-];
-/// `Util.createIndexLookup(order)`: a name's place in `order`, -1 outside it.
-fn trim_order(order: &[&str], name: &str) -> i32 {
-    order
-        .iter()
-        .position(|&n| n == name)
-        .map_or(-1, |at| at as i32)
-}
-/// Every `.json` under `dir`, recursively: a trim id may be nested, as in
-/// `example:armor/coast` under `trim_pattern/armor/`.
-fn trim_json_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            trim_json_files(&path, out);
-        } else if path.extension().is_some_and(|x| x == "json") {
-            out.push(path);
-        }
-    }
-}
-
-/// `ParticleArgument`'s refusal, for an options value the `/particle`
-/// execution cannot decode: the codec's own message, never a silent success.
-fn particle_invalid_options(
-    registries: &horizon_client::command::args::Registries,
-    ty: horizon_client::particles::ParticleType,
-    opts: &Option<horizon_core::nbt::Compound>,
-) -> horizon_client::command::CommandError {
-    use horizon_client::particles::ParticleType;
-    let tag = Tag::Compound(opts.clone().unwrap_or_default());
-    let message = horizon_client::command::args::particle_options(&ty.id(), &tag, registries)
-        .err()
-        .unwrap_or_else(|| {
-            let first = match ty {
-                ParticleType::Block
-                | ParticleType::BlockCrumble
-                | ParticleType::BlockMarker
-                | ParticleType::FallingDust
-                | ParticleType::DustPillar => "block_state",
-                ParticleType::Item => "item",
-                ParticleType::Trail => "target",
-                ParticleType::Vibration => "destination",
-                ParticleType::Geyser
-                | ParticleType::GeyserPlume
-                | ParticleType::GeyserBase
-                | ParticleType::GeyserPoof => "water_blocks",
-                ParticleType::Dust
-                | ParticleType::EntityEffect
-                | ParticleType::TintedLeaves
-                | ParticleType::Flash => "color",
-                ParticleType::DustColorTransition => "from_color",
-                ParticleType::SculkCharge => "roll",
-                ParticleType::Shriek => "delay",
-                _ => "",
-            };
-            if first.is_empty() {
-                "Not a number".to_owned()
-            } else {
-                format!(
-                    "No key {first} in MapLike[{}]",
-                    horizon_client::snbt::to_snbt(&tag)
-                )
-            }
-        });
-    err("particle.invalidOptions", &[&message])
-}
-
-/// Whether `ty`'s options codec requires its fields: without them there is
-/// no particle to draw, so `/particle` reports the codec's refusal instead.
-fn particle_needs_options(ty: horizon_client::particles::ParticleType) -> bool {
-    use horizon_client::particles::ParticleType;
-    matches!(
-        ty,
-        ParticleType::Trail
-            | ParticleType::Vibration
-            | ParticleType::Geyser
-            | ParticleType::GeyserPlume
-            | ParticleType::GeyserBase
-            | ParticleType::GeyserPoof
-            | ParticleType::Dust
-            | ParticleType::DustColorTransition
-            | ParticleType::EntityEffect
-            | ParticleType::TintedLeaves
-            | ParticleType::Flash
-            | ParticleType::SculkCharge
-            | ParticleType::Shriek
-    )
 }
 
 impl Game<'_> {
@@ -196,7 +67,47 @@ impl Game<'_> {
             .collect()
     }
     pub(super) fn cmd_recipe(&mut self, id: &str, ctx: &Context) -> R<i32> {
-        horizon_gameplay::commands::recipe::recipe(self, id, ctx)
+        let targets = self.entities(ctx, "targets", true)?;
+        let give = id == "recipe.give";
+        let recipes: Vec<String> = match ctx.get("recipe") {
+            Some(Arg::Resource(r)) => {
+                if !self.learnable_recipes().contains(r) {
+                    return Err(err("recipe.notFound", &[r]));
+                }
+                vec![r.clone()]
+            }
+            _ => self.learnable_recipes(),
+        };
+        let mut tracker = Tracker::default();
+        for &t in &targets {
+            let h = holder(self.target_name(t));
+            // ServerPlayer.awardRecipes / resetRecipes on the target's own
+            // ServerRecipeBook: a guest's is swapped in for the call, and the
+            // packets go to its client.
+            let n = self
+                .for_player(t, |g| g.change_recipes(give, &recipes))
+                .unwrap_or(0);
+            tracker.track(&h, n);
+        }
+        let verb = if give { "give" } else { "take" };
+        let (message, total) = tracker.message(
+            false,
+            Some(err(&format!("commands.recipe.{verb}.failed"), &[])),
+            |h, total| {
+                Text::translate(
+                    &format!("commands.recipe.{verb}.success.single"),
+                    &[num(total), h.text.clone()],
+                )
+            },
+            |count, total| {
+                Text::translate(
+                    &format!("commands.recipe.{verb}.success.multiple"),
+                    &[num(total), num(count)],
+                )
+            },
+        )?;
+        self.feedback(message);
+        Ok(total)
     }
 
     /// ServerRecipeBook.addRecipes/removeRecipes for the player in place: how
@@ -236,7 +147,6 @@ impl Game<'_> {
             "mob_attack" => DamageKind::MobAttack,
             "mob_attack_no_aggro" => DamageKind::MobAttackNoAggro,
             "arrow" => DamageKind::Arrow,
-            "trident" => DamageKind::Trident,
             "thrown" | "mob_projectile" => DamageKind::Thrown,
             "fireball" | "unattributed_fireball" => DamageKind::Fireball,
             "wither_skull" => DamageKind::WitherSkull,
@@ -249,14 +159,7 @@ impl Game<'_> {
             "lava" => DamageKind::Lava,
             "drown" => DamageKind::Drown,
             "dry_out" => DamageKind::DryOut,
-            "magic" | "indirect_magic" => DamageKind::Magic,
-            // `DamageCommand.damage`: keep `dragonBreath` and its `#no_knockback` tag.
-            "dragon_breath" => DamageKind::Named(horizon_client::mobs::NamedDamage::new(
-                "minecraft:dragon_breath",
-                horizon_client::mobs::NamedDamage::BYPASSES_ARMOR
-                    | horizon_client::mobs::NamedDamage::PANIC_CAUSES
-                    | horizon_client::mobs::NamedDamage::NO_KNOCKBACK,
-            )),
+            "magic" | "indirect_magic" | "dragon_breath" => DamageKind::Magic,
             "sting" => DamageKind::Sting,
             "cactus" => DamageKind::Cactus,
             "sweet_berry_bush" => DamageKind::SweetBerryBush,
@@ -311,16 +214,8 @@ impl Game<'_> {
             _ => by.and_then(|t| self.target_position(t)),
         };
         // Destruction can remove the target before its success message is built.
-        let discarded_name = matches!(
-            target,
-            Target::Item(_)
-                | Target::Boat(_)
-                | Target::Cart(_)
-                | Target::Frame(_)
-                | Target::Painting(_)
-                | Target::Cushion(_)
-        )
-        .then(|| self.target_name(target));
+        let discarded_name = matches!(target, Target::Item(_) | Target::Boat(_) | Target::Cart(_))
+            .then(|| self.target_name(target));
         let hurt = self.hurt_target(target, amount, &ty, by, cause, from);
         if !hurt {
             return Err(err("commands.damage.invulnerable", &[]));
@@ -340,7 +235,7 @@ impl Game<'_> {
     /// kind: the player and mob hurt paths (the direct and causing entity
     /// and the source position kept, the death message and thorns credited
     /// to the causing one), the item, vehicle, dragon and crystal branches.
-    /// False when the kind refuses the damage. `EntityRef::hurt` (arismoko/horizon#924)
+    /// False when the kind refuses the damage. `EntityRef::hurt` (#924)
     /// enters here too — there is no second damage pipeline.
     pub(in crate::game) fn hurt_target(
         &mut self,
@@ -351,44 +246,16 @@ impl Game<'_> {
         cause: Option<Target>,
         from: Option<[f64; 3]>,
     ) -> bool {
-        // Check the world's damage registry before a target-specific path can
-        // mutate state or map the source to a DamageKind.
-        if self.health_resources.damage.id(ty).is_none() {
+        // Resolve the damage registry at the shared command/API boundary before
+        // any target-specific path can mutate state or map it to a DamageKind.
+        if self.motion.health.damage.id(ty).is_none() {
             return false;
         }
-        let mut attack = self.entity_attack(cause.or(by), by);
-        // A guest acting as @s occupies the local player slot. `attack_of`
-        // only supplies the world's owner UUID for that slot.
-        if attack.living_cause == Some(Who::Player) && attack.player_uuid.is_none() {
-            let guest = match cause.or(by) {
-                Some(Target::Guest(conn)) => Some(conn),
-                _ => self.lan_acting,
-            };
-            attack.player_uuid = self.player_uuid_of(guest);
-        }
+        let attacker = cause.or(by).and_then(|t| self.network_entity_id(t));
+        let attack = self.command_attack(attacker.unwrap_or(0), by);
         self.with_attack(attack, |g| {
             g.hurt_target_from_source(target, amount, ty, by, cause, from)
         })
-    }
-
-    /// `DamageCommand.damage` and `DamageSources.explosion`: preserve the
-    /// actual classes of the two entities independently of the damage type.
-    pub(in crate::game) fn entity_attack(
-        &self,
-        causing: Option<Target>,
-        direct: Option<Target>,
-    ) -> horizon_client::health::Attack {
-        let attacker = causing.and_then(|t| self.network_entity_id(t));
-        let mut attack = self.command_attack(attacker.unwrap_or(0), direct);
-        attack.living_cause = match causing {
-            Some(Target::Player | Target::Guest(_)) if attacker.is_some() => Some(Who::Player),
-            // An armor stand is a LivingEntity attacker: it is recorded like a
-            // mob (shared entity id namespace), so the victim saves its UUID
-            // as last_hurt_by_mob.
-            Some(Target::Mob(id) | Target::Stand(id)) => Some(Who::Mob(id)),
-            _ => None,
-        };
-        attack
     }
 
     /// `DamageCommand.damage`: an explicit direct entity keeps its actual class and weapon.
@@ -404,16 +271,6 @@ impl Game<'_> {
                 .unwrap_or(0),
         );
         match direct {
-            Some(
-                Target::Player
-                | Target::Guest(_)
-                | Target::Mob(_)
-                | Target::Stand(_)
-                | Target::Dragon(_),
-            ) => {
-                attack.direct_is_living = true;
-            }
-            Some(Target::Rocket(id) | Target::Hook(id)) => attack.projectile = Some(id as i32),
             Some(Target::Projectile(id)) => {
                 if let Some(shot) = self.creatures.projectiles.iter().find(|shot| shot.id == id) {
                     Self::set_projectile_attack(&mut attack, shot);
@@ -441,9 +298,8 @@ impl Game<'_> {
         from: Option<[f64; 3]>,
     ) -> bool {
         match target {
-            // The causing mob is the one the hit is credited to; the source
-            // position gives the knockback its direction. `DamageCommand` is
-            // `hurtServer` only, so the victim's Thorns don't answer it.
+            // The causing mob is the one the hit is credited to and thorns
+            // answer; the source position gives the knockback its direction.
             Target::Player | Target::Guest(_) => {
                 // `DamageSource(type, by, cause)`: the death message names the
                 // causing entity, else the direct one. A mob is noted by
@@ -457,7 +313,7 @@ impl Game<'_> {
                     _ => Some(None),
                 };
                 // `DamageSource.isCreativePlayer`: a creative player's hit
-                // passes the victim's invulnerability (arismoko/horizon#916).
+                // passes the victim's invulnerability (#916).
                 let creative_source = self.creative_source_of(cause.or(by));
                 // resolvePlayerResponsibleForDamage: remember the causing player's UUID.
                 let by_player = match cause.or(by) {
@@ -471,11 +327,6 @@ impl Game<'_> {
                 let attack = self.current_attack();
                 self.for_player(target, |g| {
                     g.with_attack(attack, |g| {
-                        // Player.hurtServer's `abilities.invulnerable`, which
-                        // `#bypasses_invulnerability` passes.
-                        if g.spectator() && !g.bypasses_invulnerability(ty) {
-                            return false;
-                        }
                         if let Some(name) = named {
                             g.note_direct_entity(ty, name);
                         }
@@ -489,67 +340,32 @@ impl Game<'_> {
                 .unwrap_or(false)
             }
             Target::Mob(id) => {
-                let attacker = self.combat.attack().living_cause;
+                let attacker = cause.or(by).and_then(|t| match t {
+                    Target::Player | Target::Guest(_) => Some(Who::Player),
+                    Target::Mob(i) => Some(Who::Mob(i)),
+                    _ => None,
+                });
                 let attacker_species = match attacker {
                     Some(Who::Mob(i)) => self.mobs.iter().find(|m| m.id == i).map(|m| m.species()),
                     _ => None,
                 };
                 let damage = Damage {
-                    kind: Self::damage_kind(&self.health_resources.damage, ty),
+                    kind: Self::damage_kind(&self.motion.health.damage, ty),
                     attacker,
                     from,
                     attacker_species,
-                    // The command's cause/by entities are its causing and
-                    // direct entities.
-                    direct: cause.is_some() || by.is_some(),
-                    direct_on_fire: false,
                 };
-                // `Shulker.hurtServer`: damage tagged `is_projectile` whose direct entity is a shulker
-                // bullet is a hit by one, whatever sent it.
-                let bullet = matches!(by, Some(Target::Projectile(p)) if self
-                    .creatures
-                    .projectiles
-                    .iter()
-                    .any(|q| q.id == p
-                        && matches!(q.kind, horizon_client::projectiles::ProjectileKind::ShulkerBullet { .. })))
-                    && self.health_resources.damage.id(ty).is_some_and(|kind| {
-                        self.health_resources
-                            .damage
-                            .in_tag(kind, "minecraft:is_projectile")
-                    });
                 // DamageSource.getEntity is the causing player, even when
                 // another client issued the command or supplied the direct entity.
                 let guest = match cause.or(by) {
                     Some(Target::Guest(conn)) if self.lan_acting != Some(conn) => Some(conn),
                     _ => None,
                 };
-                // `DamageSource.getDirectEntity`: the command's `by` entity, which the
-                // damage type cannot name (`/damage ... trident by @s` has a player direct).
-                let direct_type = match by {
-                    None => Some(None),
-                    Some(t) => {
-                        let ty = self.target_type(t);
-                        (!ty.is_empty()).then_some(Some(ty))
-                    }
-                };
-                // Keep the source in scope across the replaceable mob damage call.
-                let previous_bullet_damage =
-                    std::mem::replace(&mut self.command_damage_by_shulker_bullet, bullet);
-                let hurt = if let Some(conn) = guest {
+                if let Some(conn) = guest {
                     let attack = self.current_attack();
                     let hurt = self
                         .as_guest(conn, |g| {
-                            let hurt =
-                                g.with_attack(attack, |g| g.command_damage_mob(id, amount, damage));
-                            // `DamageSource.getDirectEntity` as the command built it, for
-                            // the death message's advancement and loot views.
-                            if hurt
-                                && let Some(direct) = &direct_type
-                                && let Some(m) = g.mobs.iter_mut().find(|m| m.id == id)
-                            {
-                                m.last_direct = Some(direct.clone());
-                            }
-                            hurt
+                            g.with_attack(attack, |g| g.command_damage_mob(id, amount, damage))
                         })
                         .unwrap_or(false);
                     if hurt && let Some(host) = self.lan.as_mut() {
@@ -557,17 +373,8 @@ impl Game<'_> {
                     }
                     hurt
                 } else {
-                    let hurt = self.command_damage_mob(id, amount, damage);
-                    if hurt
-                        && let Some(direct) = &direct_type
-                        && let Some(m) = self.mobs.iter_mut().find(|m| m.id == id)
-                    {
-                        m.last_direct = Some(direct.clone());
-                    }
-                    hurt
-                };
-                self.command_damage_by_shulker_bullet = previous_bullet_damage;
-                hurt
+                    self.command_damage_mob(id, amount, damage)
+                }
             }
             Target::Item(id) => self.hurt_item_entity(id, amount, ty, by, cause.or(by), from),
             Target::Boat(_) | Target::Cart(_) => {
@@ -577,7 +384,7 @@ impl Game<'_> {
                 id,
                 amount,
                 ty,
-                Self::damage_kind(&self.health_resources.damage, ty),
+                Self::damage_kind(&self.motion.health.damage, ty),
                 (
                     by,
                     cause.or(by),
@@ -587,147 +394,14 @@ impl Game<'_> {
             Target::Crystal(id) => self.command_damage_crystal(
                 id,
                 ty,
-                Self::damage_kind(&self.health_resources.damage, ty),
+                Self::damage_kind(&self.motion.health.damage, ty),
                 by,
                 cause.or(by),
                 from,
             ),
             Target::Stand(id) => self.command_damage_stand(id, ty, cause.or(by)),
-            Target::Frame(id) => self.command_damage_frame(id, ty, cause.or(by)),
-            Target::Painting(id) => self.command_damage_painting(id, ty, cause.or(by)),
-            Target::Cushion(id) => self.command_damage_cushion(id, ty, cause.or(by)),
             _ => false,
         }
-    }
-
-    /// `Entity.isInvulnerableToBase` for a hanging decoration: its
-    /// `Invulnerable` tag, which `#bypasses_invulnerability` and a creative
-    /// player pass. The damage type, when the hit may go on.
-    fn hanging_damage_type(
-        &self,
-        id: u32,
-        damage_type: &str,
-        creative: bool,
-    ) -> Option<horizon_world::damage_source::DamageTypeId> {
-        let registry = &self.health_resources.damage;
-        let kind = registry.id(damage_type)?;
-        let invulnerable = self
-            .persist
-            .raw
-            .get(&id)
-            .is_some_and(|tag| horizon_client::entity_nbt::flag(tag, "Invulnerable"));
-        if invulnerable && !creative && !registry.in_tag(kind, "minecraft:bypasses_invulnerability")
-        {
-            return None;
-        }
-        Some(kind)
-    }
-
-    /// `BlockAttachedEntity.hurtServer`'s `mobGriefing` refusal of a mob's hit.
-    fn mob_griefing_refuses(&self, causing: Option<Target>) -> bool {
-        !self
-            .ui
-            .rules
-            .bool_at(horizon_client::gamerules::vanilla::MOB_GRIEFING)
-            && matches!(causing, Some(Target::Mob(_)))
-    }
-
-    /// `ItemFrame.hurtServer`: a filled frame gives its item up (unless the
-    /// source is an explosion, which breaks it whole); a fixed one only gives
-    /// way to a creative player or `#bypasses_invulnerability`.
-    fn command_damage_frame(
-        &mut self,
-        id: u32,
-        damage_type: &str,
-        causing: Option<Target>,
-    ) -> bool {
-        let Some(i) = self.item_frames.iter().position(|f| f.id == id) else {
-            return false;
-        };
-        let (creative, _) = self.causing_abilities(causing);
-        let Some(kind) = self.hanging_damage_type(id, damage_type, creative) else {
-            return false;
-        };
-        if self.item_frames[i].fixed {
-            // `ItemFrame.canHurtWhenFixed`, then `BlockAttachedEntity.hurtServer`.
-            if (!creative
-                && !self
-                    .health_resources
-                    .damage
-                    .in_tag(kind, "minecraft:bypasses_invulnerability"))
-                || self.mob_griefing_refuses(causing)
-            {
-                return false;
-            }
-            // `ItemFrame.dropItem` does nothing for a fixed frame: its item is
-            // removed with the frame, after the break is accepted.
-            return self.hit_frame_from(i, true, causing, creative);
-        }
-        // `ItemFrame.shouldDamageDropItem`: not an explosion, and something held.
-        let explosion = self
-            .health_resources
-            .damage
-            .in_tag(kind, "minecraft:is_explosion");
-        let with_frame = explosion || self.item_frames[i].item.is_none();
-        if with_frame && self.mob_griefing_refuses(causing) {
-            return false;
-        }
-        self.hit_frame_from(i, with_frame, causing, creative)
-    }
-
-    /// `BlockAttachedEntity.hurtServer` from `/damage` for a painting:
-    /// `Painting.hurtServer` kills it, then `dropItem` drops it.
-    fn command_damage_painting(
-        &mut self,
-        id: u32,
-        damage_type: &str,
-        causing: Option<Target>,
-    ) -> bool {
-        let Some(i) = self.paintings.iter().position(|p| p.id == id) else {
-            return false;
-        };
-        let (creative, _) = self.causing_abilities(causing);
-        if self
-            .hanging_damage_type(id, damage_type, creative)
-            .is_none()
-            || self.mob_griefing_refuses(causing)
-        {
-            return false;
-        }
-        let by_player = matches!(causing, Some(Target::Player | Target::Guest(_)));
-        self.break_painting_by(i, by_player, causing)
-    }
-
-    /// `Cushion.hurtServer`: refused for a causing player who may not build or
-    /// may not interact there, else `BlockAttachedEntity.hurtServer`.
-    fn command_damage_cushion(
-        &mut self,
-        id: u32,
-        damage_type: &str,
-        causing: Option<Target>,
-    ) -> bool {
-        let Some(i) = self.cushions.iter().position(|c| c.id == id) else {
-            return false;
-        };
-        let (creative, may_build) = self.causing_abilities(causing);
-        if self
-            .hanging_damage_type(id, damage_type, creative)
-            .is_none()
-            || self.mob_griefing_refuses(causing)
-        {
-            return false;
-        }
-        let pos = self.cushions[i].pos;
-        if matches!(causing, Some(Target::Player | Target::Guest(_)))
-            && (!may_build
-                || !self.may_interact_at(horizon_core::position::BlockPos::new(
-                    pos[0], pos[1], pos[2],
-                )))
-        {
-            return false;
-        }
-        self.break_cushion_by(i, causing);
-        true
     }
 
     /// `VehicleEntity.hurtServer`: report acceptance even when the vehicle survives.
@@ -741,7 +415,7 @@ impl Game<'_> {
         causing: Option<Target>,
         position: Option<[f64; 3]>,
     ) -> bool {
-        let registry = &self.health_resources.damage;
+        let registry = &self.motion.health.damage;
         let Some(kind) = registry.id(damage_type) else {
             return false;
         };
@@ -790,10 +464,11 @@ impl Game<'_> {
             return false;
         }
         match target {
-            Target::Boat(_) => self.boats.iter().position(|b| b.id == id).is_some_and(|i| {
-                self.hurt_boat_result(i, amount, creative, causing)
-                    .is_some()
-            }),
+            Target::Boat(_) => self
+                .boats
+                .iter()
+                .position(|b| b.id == id)
+                .is_some_and(|i| self.hurt_boat_result(i, amount, creative).is_some()),
             Target::Cart(_) => self.carts.iter().position(|c| c.id == id).is_some_and(|i| {
                 self.hurt_cart_result(
                     i,
@@ -810,41 +485,24 @@ impl Game<'_> {
     /// `DamageCommand.damage`: retain the accepted hit's player context and run
     /// `Zombie.hurtServer`'s reinforcement requests before the command returns.
     /// Health-changing hits also raise their damage vibration before return.
-    pub(super) fn command_damage_mob(&mut self, id: u32, amount: f32, damage: Damage) -> bool {
+    fn command_damage_mob(&mut self, id: u32, amount: f32, damage: Damage) -> bool {
         let attack = self.combat.attack();
-        let by_shulker_bullet = self.command_damage_by_shulker_bullet;
         let mut reinforcements = Vec::new();
         let mut health_changed = false;
-        let mut dealt = (0, 0);
         let hurt = self.mobs.iter_mut().find(|m| m.id == id).is_some_and(|m| {
             let queued = m.outbox.len();
             let old_health = m.health;
-            m.dealt_resisted = 0;
-            m.dealt_absorbed = 0;
             let hurt = m.damage(
                 crate::game::entity::damage_level_of!(self, attack),
                 amount,
                 damage,
             );
-            dealt = (
-                std::mem::take(&mut m.dealt_resisted),
-                std::mem::take(&mut m.dealt_absorbed),
-            );
             health_changed = hurt && m.health != old_health;
-            if hurt && by_shulker_bullet {
-                horizon_client::mobs::shulker::hit_by_bullet(m);
-            }
             if hurt {
                 reinforcements = take_new_reinforcements(&mut m.outbox, queued);
             }
             hurt
         });
-        self.settle_creaking_hurt(id);
-        // `getDamageAfterMagicAbsorb` and `actuallyHurt` credit the causing `ServerPlayer`
-        // (`by <player>`), the player in place here, with what Resistance and absorption took.
-        if damage.attacker == Some(Who::Player) {
-            self.award_dealt_stats(dealt.0, dealt.1);
-        }
         if hurt {
             self.resolve_player_responsible(id, damage);
             if damage.attacker == Some(Who::Player) {
@@ -877,252 +535,173 @@ impl Game<'_> {
     // ---- /rotate and /swing -----------------------------------------------------------
 
     pub(super) fn cmd_rotate(&mut self, ctx: &Context) -> R<i32> {
-        horizon_gameplay::commands::rotate::rotate(self, ctx)
-    }
-    pub(super) fn cmd_swing(&mut self, ctx: &Context) -> R<i32> {
-        horizon_gameplay::commands::swing::swing(self, ctx)
-    }
-
-    /// `ServerPackCommand.pushPack`/`popPack`: the packet goes to every
-    /// connection, with no feedback and a 0 result. A push without a uuid
-    /// names the pack `UUID.nameUUIDFromBytes` of the url's bytes, and
-    /// without a hash its hash is empty; `ClientboundResourcePackPushPacket`
-    /// refuses a hash over 40 UTF-16 code units, so nothing is sent then —
-    /// the failure is `command.failed` with that message as hover, as
-    /// `Commands`' catch prints a thrown `IllegalArgumentException`.
-    pub(super) fn cmd_serverpack(&mut self, id: &str, ctx: &Context) -> R<i32> {
-        use horizon_protocol::packets::configuration::{ResourcePackPop, ResourcePackPush};
-
-        let packet = if id == "serverpack.push" {
-            let url = match ctx.get("url") {
-                Some(Arg::Str(s)) => s.clone(),
-                _ => String::new(),
-            };
-            let hash = match ctx.get("hash") {
-                Some(Arg::Str(s)) => s.clone(),
-                _ => String::new(),
-            };
-            let hash_len = hash.encode_utf16().count();
-            if hash_len > 40 {
-                let hover = text::Style {
-                    hover: Some(std::sync::Arc::new(Text::literal(format!(
-                        "Hash is too long (max 40, was {hash_len})"
-                    )))),
-                    ..text::Style::default()
-                };
-                return Err(horizon_client::command::CommandError::new(
-                    Text::tr("command.failed", &[]).with_style(&hover),
-                ));
-            }
-            let pack_id = match ctx.get("uuid") {
-                Some(Arg::Str(s)) => horizon_core::text::parse_java_uuid(s)
-                    .unwrap_or_else(|| name_uuid_from_bytes(url.as_bytes())),
-                _ => name_uuid_from_bytes(url.as_bytes()),
-            };
-            C::ResourcePackPush(ResourcePackPush {
-                id: pack_id,
-                url,
-                hash,
-                required: false,
-                prompt: None,
-            })
-        } else {
-            let pack_id = match ctx.get("uuid") {
-                Some(Arg::Str(s)) => horizon_core::text::parse_java_uuid(s),
-                _ => None,
-            };
-            // `popPack` always names a uuid (`Optional.of`); fail rather
-            // than pop every pack if it is ever missing here.
-            let Some(pack_id) = pack_id else {
-                return Err(err("command.failed", &[]));
-            };
-            C::ResourcePackPop(ResourcePackPop { id: Some(pack_id) })
-        };
-        // ServerPackCommand.sendToAllConnections: every player in play. The
-        // acting player's copy queues with their other packets, as in
-        // `play_sound_to`.
-        let acting = self.lan_acting;
-        let Some(host) = &self.lan else {
+        let targets = super::without_knots(self.entities(ctx, "target", false)?)?;
+        let Some(t) = targets.first().copied() else {
             return Ok(0);
         };
-        let conns: Vec<u32> = host.hub.online_players().map(|g| g.conn).collect();
-        for conn in conns {
-            if Some(conn) == acting {
-                self.guest_packets.push(packet.clone());
+        let Some(pos) = self.target_position(t) else {
+            return Ok(0);
+        };
+        let mut look_at_target = None;
+        let rot = if let Some(Arg::Coords(c)) = ctx.get("rotation") {
+            // RotateCommand.rotate: relative parts are offsets from the command
+            // source's rotation (WorldCoordinates.getRotation); the entity's own
+            // rotation cancels out in Entity.forceSetRotation.
+            c.rotation(self.source_rotation())
+        } else {
+            let mut faced_entity = None;
+            let to = if ctx.has("entity") {
+                let faced = self.entities(ctx, "facingEntity", false)?;
+                let Some(f) = faced.first().copied() else {
+                    return Ok(0);
+                };
+                let mut p = self.target_position(f).unwrap_or(pos);
+                let eyes = matches!(ctx.get("facingAnchor"), Some(Arg::Anchor(true)));
+                if eyes {
+                    p[1] += self.target_eye_height(f);
+                }
+                faced_entity = Some((f, eyes));
+                p
             } else {
-                host.hub.send_to(conn, &packet);
-            }
-        }
-        Ok(0)
-    }
-
-    // ---- /spawn_armor_trims (development builds) ------------------------------------
-
-    /// The `trim_pattern` or `trim_material` entries under the resources
-    /// root, in namespace and file order: each id with its description.
-    fn trim_registry_entries(&self, dir: &str) -> Vec<(String, Text)> {
-        let mut out = Vec::new();
-        let data = self.options.resources.join("data");
-        let Ok(namespaces) = std::fs::read_dir(&data) else {
-            return out;
-        };
-        let mut namespaces: Vec<_> = namespaces
-            .flatten()
-            .filter(|e| e.path().is_dir())
-            .collect();
-        namespaces.sort_by_key(|e| e.file_name());
-        for ns in namespaces {
-            let ns = ns.file_name().to_string_lossy().into_owned();
-            let dir_path = data.join(&ns).join(dir);
-            let mut files = Vec::new();
-            trim_json_files(&dir_path, &mut files);
-            files.sort();
-            for path in files {
-                let Ok(rel) = path.strip_prefix(&dir_path) else {
-                    continue;
-                };
-                let rel_lossy = rel.to_string_lossy();
-                let Some(rel) = rel_lossy.strip_suffix(".json") else {
-                    continue;
-                };
-                let id = format!("{ns}:{}", rel.replace('\\', "/"));
-                let description = std::fs::read(&path)
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-                    .and_then(|v| v.get("description").cloned())
-                    .map(|v| horizon_client::scoreboard::comp_text(&v))
-                    .unwrap_or_else(|| Text::literal(id.clone()));
-                out.push((id, description));
-            }
-        }
-        out
-    }
-
-    /// `SpawnArmorTrimsCommand.spawnArmorTrims`: a grid of armor stands
-    /// around the executing player, each wearing one equippable item with
-    /// one trim material and pattern. The stands wearing the first
-    /// equippable item are named for their trim and stay visible; the rest
-    /// are invisible.
-    pub(super) fn cmd_spawn_armor_trims(&mut self, id: &str, ctx: &Context) -> R<i32> {
-        use horizon_items::equipment::{CHEST, FEET, HEAD, LEGS};
-        use horizon_items::item_data::trim::Holder;
-
-        // `getPlayerOrException`, evaluated before the pattern lookup.
-        self.implied(true)?;
-        let mut materials = self.trim_registry_entries("trim_material");
-        materials.sort_by_key(|(name, _)| trim_order(&VANILLA_TRIM_MATERIALS, name));
-        let mut patterns = self.trim_registry_entries("trim_pattern");
-        patterns.sort_by_key(|(name, _)| trim_order(&VANILLA_TRIM_PATTERNS, name));
-        if id == "spawn_armor_trims.pattern" {
-            let wanted = match ctx.get("pattern") {
-                Some(Arg::Resource(name)) => name.clone(),
-                _ => String::new(),
+                self.position_arg(ctx, "facingLocation").unwrap_or(pos)
             };
-            // `ResourceKeyArgument.getRegistryKey`: an unregistered pattern fails.
-            let Some(at) = patterns.iter().position(|(name, _)| name == &wanted) else {
-                return Err(horizon_client::command::CommandError::new(Text::literal(
-                    format!("Invalid pattern {wanted}"),
-                )));
+            // LookAt.perform: Entity.lookAt from the source's anchor (the
+            // feet, unless `anchored eyes`).
+            let anchored_eyes = self.command_source.is_some_and(|s| s.eyes);
+            let eye = if anchored_eyes {
+                self.target_eye_height(t)
+            } else {
+                0.0
             };
-            let only = patterns.remove(at);
-            patterns = vec![only];
-        }
-        // `findEquippableItemsWithAssets`: a humanoid-armor slot and an
-        // equipment asset, in the item registry's order.
-        let equippable: Vec<(String, usize)> = {
-            let items = self.items();
-            let mut out = Vec::new();
-            for item in &items.registry_order {
-                let Some(info) = items.get(item) else {
-                    continue;
-                };
-                let Some(slot) = info.equip_slot.as_deref() else {
-                    continue;
-                };
-                if !info
-                    .equip_asset
-                    .as_deref()
-                    .is_some_and(|asset| !asset.is_empty())
-                {
-                    continue;
-                }
-                let slot = match slot {
-                    "head" => HEAD,
-                    "chest" => CHEST,
-                    "legs" => LEGS,
-                    "feet" => FEET,
-                    _ => continue,
-                };
-                out.push((item.to_string(), slot));
-            }
-            out
+            let from = [pos[0], pos[1] + eye, pos[2]];
+            look_at_target = Some((anchored_eyes, to, faced_entity));
+            look_at(from, to)
         };
-        let pos = self.source_position();
-        let yaw = self.source_rotation()[0];
-        // `Direction.getNearest(yRot)`: BY_2D south, west, north, east.
-        let (dx, dz) = match ((yaw / 90.0 + 0.5).floor() as i32).rem_euclid(4) {
-            0 => (0, 1),
-            1 => (-1, 0),
-            2 => (0, -1),
-            _ => (1, 0),
-        };
-        let origin = [
-            pos[0].floor() as i32 + dx * 5,
-            pos[1].floor() as i32,
-            pos[2].floor() as i32 + dz * 5,
-        ];
-        for (material_index, (material, material_desc)) in materials.iter().enumerate() {
-            let material_style = material_desc
-                .spans
-                .first()
-                .map(|s| s.style.clone())
-                .unwrap_or_default();
-            for (pattern_index, (pattern, pattern_desc)) in patterns.iter().enumerate() {
-                let trim = (
-                    Holder::Named(material.as_str().into()),
-                    Holder::Named(pattern.as_str().into()),
-                );
-                for (item_index, (item, slot)) in equippable.iter().enumerate() {
-                    let at = horizon_core::geometry::Vec3::new(
-                        f64::from(origin[0]) + 0.5 - item_index as f64 * 3.0,
-                        f64::from(origin[1]) + 0.5 + material_index as f64 * 3.0,
-                        f64::from(origin[2]) + 0.5 + pattern_index as f64 * 10.0,
-                    );
-                    self.next_entity += 1;
-                    let (_, uuid) = horizon_client::mobs::living_random();
-                    self.persist.uuids.insert(self.next_entity, uuid);
-                    let mut stand =
-                        horizon_client::entities::ArmorStand::new(self.next_entity, at, 180.0);
-                    stand.no_gravity = true;
-                    let mut stack = horizon_client::items::ItemStack::new(item, 1);
-                    stack.data_mut().trim = Some(trim.clone());
-                    stand.equipment.set(*slot, Some(stack));
-                    if item_index == 0 {
-                        stand.custom_name = Some(
-                            pattern_desc
-                                .clone()
-                                .with_style(&material_style)
-                                .append(Text::literal(" & "))
-                                .append(material_desc.clone()),
-                        );
-                        stand.name_visible = true;
-                    } else {
-                        stand.invisible = true;
-                    }
-                    self.armor_stands.push(stand);
-                }
-            }
+        // RotateCommand: Entity.forceSetRotation, not a teleport.
+        self.set_rotation(t, rot);
+        if let Some((eyes, to, entity)) = look_at_target {
+            self.send_player_look_at(t, eyes, to, entity);
         }
-        self.feedback(Text::literal(
-            "Armorstands with trimmed armor spawned around you",
-        ));
+        if t == Target::Player {
+            self.pitch = rot[1].clamp(-90.0, 90.0);
+        }
+        let name = self.target_name(t);
+        self.feedback(Text::translate("commands.rotate.success", &[name]));
         Ok(1)
+    }
+    pub(super) fn cmd_swing(&mut self, ctx: &Context) -> R<i32> {
+        let targets = if ctx.get("targets").is_some() {
+            self.entities(ctx, "targets", false)?
+        } else {
+            vec![
+                self.command_source
+                    .and_then(|s| s.entity)
+                    .unwrap_or(Target::Player),
+            ]
+        };
+        let mut tracker = Tracker::default();
+        for t in targets {
+            match t {
+                Target::Player => self.swing_arm(),
+                Target::Mob(id) => {
+                    if let Some(m) = self.mobs.iter_mut().find(|m| m.id == id) {
+                        m.ai.swinging = true;
+                        m.ai.swing_time = -1;
+                    }
+                }
+                // An armor stand is a LivingEntity: it swings (invisibly).
+                Target::Stand(_) => {}
+                _ => continue,
+            }
+            let h = holder(self.target_name(t));
+            tracker.mark(&h);
+        }
+        let (message, total) = tracker.message(
+            false,
+            Some(err("commands.swing.failed.notliving", &[])),
+            |h, _| {
+                Text::translate(
+                    "commands.swing.success.single",
+                    std::slice::from_ref(&h.text),
+                )
+            },
+            |c, _| Text::translate("commands.swing.success.multiple", &[num(c)]),
+        )?;
+        self.feedback(message);
+        Ok(total)
     }
 
     // ---- sounds -----------------------------------------------------------------------
 
     pub(super) fn cmd_playsound(&mut self, ctx: &Context) -> R<i32> {
-        horizon_gameplay::commands::sound::playsound(self, ctx)
+        let Some(Arg::Resource(sound)) = ctx.get("sound").cloned() else {
+            return Ok(0);
+        };
+        let source = ctx
+            .literals
+            .iter()
+            .find_map(|l| SOUND_SOURCES.iter().position(|s| s == l))
+            .unwrap_or(0);
+        let targets = if ctx.get("targets").is_some() {
+            self.entities(ctx, "targets", true)?
+        } else {
+            vec![Target::Player]
+        };
+        let pos = self
+            .position_arg(ctx, "pos")
+            .unwrap_or_else(|| self.source_position());
+        let float = |name: &str, default: f32| match ctx.get(name) {
+            Some(Arg::Float(v)) => *v,
+            _ => default,
+        };
+        let (volume, pitch, min_volume) = (
+            float("volume", 1.0),
+            float("pitch", 1.0),
+            float("minVolume", 0.0),
+        );
+        let range = if volume > 1.0 { 16.0 * volume } else { 16.0 };
+        // PlaySoundCommand: one seed for every player.
+        let seed = self.world.random.next_long();
+        let here = self.dim.id();
+        let mut tracker = Tracker::default();
+        for t in targets {
+            if !matches!(t, Target::Player | Target::Guest(_)) {
+                continue;
+            }
+            // Only players in the source's level hear it.
+            if let Target::Guest(conn) = t
+                && self.command_guest(conn).is_none_or(|g| g.dimension != here)
+            {
+                continue;
+            }
+            let Some(p) = self.target_position(t) else {
+                continue;
+            };
+            let Some((at, v)) = playsound_placement(pos, p, range, volume, min_volume) else {
+                continue;
+            };
+            self.play_sound_to(t, &sound, at, v, pitch, source, seed);
+            tracker.mark(&holder(self.target_name(t)));
+        }
+        let name = Text::literal(sound.clone());
+        let (message, total) = tracker.message(
+            true,
+            Some(err("commands.playsound.failed", &[])),
+            |h, _| {
+                Text::translate(
+                    "commands.playsound.success.single",
+                    &[name.clone(), h.text.clone()],
+                )
+            },
+            |c, _| {
+                Text::translate(
+                    "commands.playsound.success.multiple",
+                    &[name.clone(), num(c)],
+                )
+            },
+        )?;
+        self.feedback(message);
+        Ok(total)
     }
     /// `ClientboundSoundPacket` to one player: a guest's connection is sent
     /// it; the window's own player plays it. `/playsound` and a native mod's
@@ -1152,15 +731,7 @@ impl Game<'_> {
                     host.hub.send_to(conn, &packet);
                 }
             }
-            None => {
-                // PlaySoundCommand sends one packet per target and never a
-                // level sound: this client's own player plays it from the
-                // same seed, and it is not captured for the guests.
-                let capture = self.audio.capture.take();
-                self.audio
-                    .play_seeded(sound, Some(at), volume, pitch, seed, Some(source));
-                self.audio.capture = capture;
-            }
+            None => self.audio.play_on(source, sound, Some(at), volume, pitch),
         }
     }
     /// `StopSoundCommand`: each target's connection gets the packet; the
@@ -1192,7 +763,31 @@ impl Game<'_> {
         }
     }
     pub(super) fn cmd_stopsound(&mut self, ctx: &Context) -> R<i32> {
-        horizon_gameplay::commands::sound::stopsound(self, ctx)
+        let targets = self.entities(ctx, "targets", true)?;
+        let source = ctx
+            .literals
+            .iter()
+            .find_map(|l| SOUND_SOURCES.iter().position(|s| s == l));
+        let sound = match ctx.get("sound") {
+            Some(Arg::Resource(s)) => Some(s.clone()),
+            _ => None,
+        };
+        self.stop_sound_for(&targets, sound.as_deref(), source);
+        let key = match (source, &sound) {
+            (Some(_), Some(_)) => "commands.stopsound.success.source.sound",
+            (Some(_), None) => "commands.stopsound.success.source.any",
+            (None, Some(_)) => "commands.stopsound.success.sourceless.sound",
+            (None, None) => "commands.stopsound.success.sourceless.any",
+        };
+        let mut args = Vec::new();
+        if let Some(s) = &sound {
+            args.push(Text::literal(s.clone()));
+        }
+        if let Some(i) = source {
+            args.push(Text::literal(SOUND_SOURCES[i]));
+        }
+        self.feedback(Text::translate(key, &args));
+        Ok(targets.len() as i32)
     }
 
     // ---- /particle ----------------------------------------------------------------------
@@ -1213,38 +808,91 @@ impl Game<'_> {
             _ => None,
         };
         let field = |key: &str| opts.as_ref().and_then(|c| c.get(&key.into()).cloned());
+        let number = |t: &Tag| -> Option<f32> {
+            Some(match t {
+                Tag::Byte(v) => f32::from(*v),
+                Tag::Short(v) => f32::from(*v),
+                Tag::Int(v) => *v as f32,
+                Tag::Long(v) => *v as f32,
+                Tag::Float(v) => f32::from_bits(*v),
+                Tag::Double(v) => f64::from_bits(*v) as f32,
+                _ => return None,
+            })
+        };
+        let string = |t: &Tag| match t {
+            Tag::String(s) => Some(s.to_string_lossy()),
+            _ => None,
+        };
+        // ExtraCodecs.RGB_COLOR_CODEC: an int or a list of three floats.
+        let rgb = match field("color") {
+            Some(Tag::List(l)) if l.len() >= 3 => [
+                number(&l[0]).unwrap_or(1.0),
+                number(&l[1]).unwrap_or(0.0),
+                number(&l[2]).unwrap_or(0.0),
+            ],
+            Some(Tag::Int(v)) => [
+                ((v >> 16) & 255) as f32 / 255.0,
+                ((v >> 8) & 255) as f32 / 255.0,
+                (v & 255) as f32 / 255.0,
+            ],
+            _ => [1.0, 0.0, 0.0],
+        };
         // The block state of a block particle, for its packet.
         let mut block_state = None;
         let options = match ty {
-            // ItemParticleOption: a bare item id, or a stack template
-            // {id, count, components}. The stack rides along for the packet
-            // (`ItemParticleOption`'s template), the layers for the local draw.
+            ParticleType::Dust => ParticleOptions::dust(
+                rgb,
+                field("scale")
+                    .as_ref()
+                    .and_then(number)
+                    .unwrap_or(1.0)
+                    .clamp(0.01, 4.0),
+            ),
+            // ItemParticleOption: an item id, or a stack {id, ...}.
             ParticleType::Item => {
-                let Some(stack) =
-                    field("item").and_then(|t| crate::game::potions::item_particle_stack(&t))
-                else {
-                    return Err(particle_invalid_options(&self.ui.registries, ty, &opts));
+                let id = match field("item") {
+                    Some(Tag::String(s)) => s.to_string_lossy(),
+                    Some(Tag::Compound(c)) => {
+                        c.get(&"id".into()).and_then(string).unwrap_or_default()
+                    }
+                    _ => String::new(),
                 };
-                ParticleOptions {
-                    item_stack: Some(stack.clone()),
-                    ..self.item_particle(&stack)
-                }
+                let id = if id.contains(':') {
+                    id
+                } else {
+                    format!("minecraft:{id}")
+                };
+                self.item_particle(&horizon_client::items::ItemStack::new(&id, 1))
             }
             ParticleType::ItemSlime | ParticleType::ItemSnowball | ParticleType::ItemCobweb => {
                 self.ensure_item_particle_sprites();
                 ParticleOptions::simple(ty)
             }
             ParticleType::Block
-            | ParticleType::BlockCrumble
             | ParticleType::FallingDust
             | ParticleType::DustPillar
             | ParticleType::BlockMarker => {
-                // BlockParticleOption: a block id, or {id, properties}.
-                let Some(text) = field("block_state")
-                    .as_ref()
-                    .and_then(crate::game::potions::block_state_text)
-                else {
-                    return Err(particle_invalid_options(&self.ui.registries, ty, &opts));
+                // BlockParticleOption: a block id, or {Name, Properties}.
+                let text = match field("block_state") {
+                    Some(Tag::String(s)) => s.to_string_lossy(),
+                    Some(Tag::Compound(c)) => {
+                        let name = c.get(&"Name".into()).and_then(string).unwrap_or_default();
+                        let props: Vec<String> = match c.get(&"Properties".into()) {
+                            Some(Tag::Compound(p)) => p
+                                .iter()
+                                .filter_map(|(k, v)| {
+                                    string(v).map(|v| format!("{}={v}", k.to_string_lossy()))
+                                })
+                                .collect(),
+                            _ => Vec::new(),
+                        };
+                        if props.is_empty() {
+                            name
+                        } else {
+                            format!("{name}[{}]", props.join(","))
+                        }
+                    }
+                    _ => String::new(),
                 };
                 let mut reader = horizon_client::command::Reader::new(&text);
                 let block = horizon_client::command::args::ArgType::BlockState
@@ -1262,28 +910,10 @@ impl Game<'_> {
                             .unwrap_or_else(|| ("block/stone".into(), 0xFFFFFF));
                         ParticleOptions::block(ty, sprite, tint)
                     }
-                    Ok(_) => return Err(particle_invalid_options(&self.ui.registries, ty, &opts)),
-                    Err(e) => return Err(e),
+                    _ => ParticleOptions::simple(ty),
                 }
             }
-            // Every other type with options decodes its own codec
-            // (`ParticleTypes.CODEC`): dust, spells, trail, vibration, sculk
-            // charge, shriek, geysers. A type without options keeps the
-            // defaults; one whose codec refuses its options (and so would
-            // draw nothing) is an error, as `ParticleArgument` reports it.
-            _ => match opts.as_ref() {
-                None if options_text.is_empty() && !particle_needs_options(ty) => {
-                    ParticleOptions::simple(ty)
-                }
-                None => return Err(particle_invalid_options(&self.ui.registries, ty, &opts)),
-                // Options were given and the type's codec refuses them: no
-                // particle, whatever the type (`effect`'s all-optional codec
-                // included) -- never a default drawn as success.
-                Some(c) => match crate::game::potions::particle_options(ty, c) {
-                    Some(options) => options,
-                    None => return Err(particle_invalid_options(&self.ui.registries, ty, &opts)),
-                },
-            },
+            _ => ParticleOptions::simple(ty),
         };
         let pos = self
             .position_arg(ctx, "pos")
@@ -1391,9 +1021,7 @@ impl Game<'_> {
         }
         self.feedback(Text::translate(
             "commands.particle.success",
-            // ParticleCommand.sendParticles: the type's registry key, not the
-            // text the player typed.
-            &[Text::literal(ty.id())],
+            &[Text::literal(name.to_owned())],
         ));
         Ok(reached)
     }
@@ -1567,12 +1195,6 @@ impl Game<'_> {
                                 ],
                             ));
                         }
-                        // onAttributeUpdated: a lowered max_health clamps health.
-                        if attribute == "minecraft:max_health"
-                            && let Some(player) = self.player.as_mut()
-                        {
-                            let _ = player.clamp_health_to_max();
-                        }
                         Ok(Some((
                             1,
                             Text::translate(
@@ -1588,19 +1210,6 @@ impl Game<'_> {
                             AttributeWrite::Remove(modifier_id.clone()),
                         );
                         if removed != Some(true) {
-                            // `getAttributeInstance` creates the instance before
-                            // the remove fails: materialize it so a save packs it.
-                            if removed == Some(false)
-                                && let Some(base) = self.player.as_mut().and_then(|p| {
-                                    p.attributes.value(Some(key.clone()), ValueKind::Base).ok()
-                                })
-                            {
-                                let _ = self.write_attribute(
-                                    target,
-                                    attribute,
-                                    AttributeWrite::Base(base),
-                                );
-                            }
                             return Err(text_error(
                                 "commands.attribute.failed.no_modifier",
                                 &[
@@ -1619,24 +1228,22 @@ impl Game<'_> {
                         )))
                     }
                     _ => {
-                        // getAttributeModifier: getEntityWithAttribute checks
-                        // hasAttribute, then hasModifier and getModifierValue read
-                        // the cached instance or the type's supplier. None of
-                        // them calls getInstance, so a failed lookup leaves the
-                        // attribute map (and the `attributes` list a save packs)
-                        // untouched.
-                        if !player
-                            .attributes
-                            .has_attribute(Some(key.clone()))
-                            .map_err(unavailable)?
-                        {
-                            return Err(no_attribute(&name, &description));
-                        }
-                        let Some(v) = player
-                            .attributes
-                            .modifier_value(Some(key), &modifier_id)
-                            .ok()
+                        let Some(handle) = player.attributes.get_instance(Some(key)).ok().flatten()
                         else {
+                            return Err(no_attribute(&name, &description));
+                        };
+                        let found = player
+                            .attributes
+                            .edit(&handle, |value, _| {
+                                Ok(value
+                                    .modifiers()
+                                    .iter()
+                                    .find(|m| m.id() == modifier_id)
+                                    .map(|m| m.amount()))
+                            })
+                            .ok()
+                            .flatten();
+                        let Some(v) = found else {
                             return Err(text_error(
                                 "commands.attribute.failed.no_modifier",
                                 &[
@@ -1691,18 +1298,10 @@ impl Game<'_> {
                 else {
                     return Err(no_attribute(&name, &description));
                 };
-                // `LivingEntity.collectEquipmentChanges` puts the gear's
-                // modifiers in the same map, so reads see them too.
-                let gear = finalize::equipment_modifiers(
-                    m,
-                    attr.id(),
-                    world_items!(self),
-                    &self.stations().enchantments,
-                );
                 let current = if id == "attribute.base.get" {
                     finalize::base_value(m, attr)
                 } else {
-                    finalize::value_with_gear(m, attr, &gear)
+                    finalize::value(m, attr)
                 };
                 let no_modifier = text_error(
                     "commands.attribute.failed.no_modifier",
@@ -1726,7 +1325,7 @@ impl Game<'_> {
                     }
                     "attribute.base.set" => {
                         // AttributeInstance keeps the raw base and clamps only the
-                        // effective value; the tick's refreshDirtyAttributes clamps Health.
+                        // effective value.
                         self.write_attribute(target, attribute, AttributeWrite::Base(value_arg));
                         Ok(Some((
                             1,
@@ -1752,21 +1351,14 @@ impl Game<'_> {
                         )))
                     }
                     "attribute.modifier.add" => {
-                        // AttributeInstance.hasModifier: the gear's modifiers are in the
-                        // map too (collectEquipmentChanges); the write refuses the other
-                        // ids taken, the modeled transient minecraft:baby included.
-                        let added = if gear.iter().any(|(id, _, _)| id == &modifier_id) {
-                            Some(false)
-                        } else {
-                            AttributeWrite::add(
-                                &modifier_id,
-                                value_arg,
-                                command_operation(ctx),
-                                true,
-                                false,
-                            )
-                            .and_then(|write| self.write_attribute(target, attribute, write))
-                        };
+                        let added = AttributeWrite::add(
+                            &modifier_id,
+                            value_arg,
+                            command_operation(ctx),
+                            true,
+                            false,
+                        )
+                        .and_then(|write| self.write_attribute(target, attribute, write));
                         if added != Some(true) {
                             return Err(text_error(
                                 "commands.attribute.failed.modifier_already_present",
@@ -1788,18 +1380,6 @@ impl Game<'_> {
                             AttributeWrite::Remove(modifier_id.clone()),
                         );
                         if removed != Some(true) {
-                            if removed == Some(false) {
-                                let base = self
-                                    .mobs
-                                    .iter()
-                                    .find(|m| m.id == mob_id)
-                                    .map_or(0.0, |m| finalize::made_base(m, attr));
-                                let _ = self.write_attribute(
-                                    target,
-                                    attribute,
-                                    AttributeWrite::Base(base),
-                                );
-                            }
                             return Err(no_modifier);
                         }
                         Ok(Some((
@@ -1811,15 +1391,10 @@ impl Game<'_> {
                         )))
                     }
                     _ => {
-                        // The gear's modifier replaced a permanent one of its id
-                        // (collectEquipmentChanges). The modeled baby modifier is
-                        // transient and absent from the saved store.
-                        let amount = gear
-                            .iter()
-                            .find(|(id, _, _)| id == &modifier_id)
-                            .map(|(_, amount, _)| *amount)
-                            .or_else(|| finalize::modifier_amount(m, attr, &modifier_id))
-                            .or_else(|| {
+                        // Permanent entries stay authoritative. The modeled baby
+                        // modifier is transient and absent from that saved store.
+                        let amount =
+                            finalize::modifier_amount(m, attr, &modifier_id).or_else(|| {
                                 finalize::transient(m, attr)
                                     .filter(|_| modifier_id == "minecraft:baby")
                                     .map(|(amount, _)| amount)
@@ -1859,11 +1434,7 @@ impl Game<'_> {
         if let Target::Mob(id) = t
             && (matches!(
                 attribute,
-                "minecraft:armor"
-                    | "minecraft:armor_toughness"
-                    | "minecraft:max_absorption"
-                    // `LivingEntity.travelInAir` reads it every tick.
-                    | "minecraft:friction_modifier"
+                "minecraft:armor" | "minecraft:armor_toughness" | "minecraft:max_absorption"
             ) || self.sulfur_archetype_attribute(t, attribute))
         {
             let mob = self.mobs.iter_mut().find(|m| m.id == id)?;
@@ -1891,36 +1462,6 @@ impl Game<'_> {
                 .mobs
                 .iter()
                 .any(|m| m.id == id && m.species() == horizon_client::mobs::Species::SulfurCube)
-    }
-    /// The base of `attribute` on the target's live map (the record the
-    /// save packs), for a mob or an armor stand: a loaded base there beats
-    /// the command map's supplier default. None for other targets, or when
-    /// the type has no such attribute.
-    fn live_attribute_base(&self, target: Target, attribute: &str) -> Option<f64> {
-        let catalog = self.motion.attributes.clone();
-        match target {
-            Target::Mob(id) => {
-                let m = self.mobs.iter().find(|m| m.id == id && !m.removed)?;
-                m.extra.live.read(
-                    &catalog,
-                    &m.kind.id,
-                    attribute,
-                    ValueKind::Base,
-                    || {
-                        crate::entity_nbt::attribute_entries(m)
-                            .into_iter()
-                            .map(|(_, entry)| entry)
-                            .collect()
-                    },
-                )
-            }
-            Target::Stand(id) => {
-                let a = self.armor_stands.iter().find(|a| a.id == id)?;
-                a.live
-                    .read(&catalog, "minecraft:armor_stand", attribute, ValueKind::Base, Vec::new)
-            }
-            _ => None,
-        }
     }
     /// AttributeCommand on a living entity through its generic attribute map.
     fn generic_attribute(
@@ -1958,49 +1499,21 @@ impl Game<'_> {
                 .map(|m| horizon_client::mobs::armor::absorption_bonus(&m.extra.effects)),
             _ => None,
         };
-        let gear = match target {
-            Target::Mob(mob) => self.mobs.iter().find(|m| m.id == mob).map(|m| {
-                let enchantments = &self.stations().enchantments;
-                finalize::equipment_modifiers(m, attribute, world_items!(self), enchantments)
-            }),
-            _ => None,
-        };
-        // `AttributeCommand.getAttributeInstance` (the base-set and modifier
-        // add/remove arms) creates the instance before the write is even
-        // tried, so a stand's save packs it (`AttributeMap.pack`) from then
-        // on — a failed modifier remove included. The get arms and base
-        // reset create none (the map's cached reads; `resetBaseValue` on an
-        // absent instance is a no-op). A stand's live map is the one the
-        // save packs, so it is the one that registers the instance here.
-        if let Target::Stand(stand_id) = target
-            && matches!(
-                id,
-                "attribute.base.set" | "attribute.modifier.add" | "attribute.modifier.remove"
-            )
-            && catalog.default_base("minecraft:armor_stand", key).is_some()
-            && let Some(a) = self.armor_stands.iter_mut().find(|a| a.id == stand_id)
-        {
-            a.live
-                .ensure_instance(&catalog, "minecraft:armor_stand", attribute, Vec::new);
-        }
         let map = self
             .generic_attributes(target, attribute)
             .ok_or_else(no_attribute)?;
         if !map.has(key) {
             return Err(no_attribute());
         }
-        // LivingEntity.collectEquipmentChanges: reads see the gear's modifiers.
-        let mut worn = attribute_gear::with_gear(map, key, gear);
         let (message, args, result) = match id {
             "attribute.get" | "attribute.base.get" => {
-                let seen = worn.as_mut().unwrap_or(map);
                 let v = if id == "attribute.get"
                     && let Some(bonus) = absorption_bonus
                 {
-                    horizon_client::mobs::armor::max_absorption_of(&*seen, 0.0, bonus)
+                    horizon_client::mobs::armor::max_absorption_of(map, 0.0, bonus)
                         .ok_or_else(no_attribute)?
                 } else if id == "attribute.get" {
-                    seen.value(key).map_err(|_| no_attribute())?
+                    map.value(key).map_err(|_| no_attribute())?
                 } else {
                     map.base_value(key).map_err(|_| no_attribute())?
                 };
@@ -2042,17 +1555,12 @@ impl Game<'_> {
                 )
             }
             "attribute.modifier.add" => {
-                // LivingEntity.collectEquipmentChanges: the gear's modifiers are in the map too.
-                let taken_by_gear = worn
-                    .as_ref()
-                    .is_some_and(|w| w.has_modifier(key, modifier_id));
                 let write =
                     AttributeWrite::add(modifier_id, value_arg, operation_named(op), true, false)
                         .ok_or_else(no_attribute)?;
-                if taken_by_gear
-                    || !self
-                        .write_attribute(target, attribute, write)
-                        .ok_or_else(no_attribute)?
+                if !self
+                    .write_attribute(target, attribute, write)
+                    .ok_or_else(no_attribute)?
                 {
                     return Err(text_error(
                         "commands.attribute.failed.modifier_already_present",
@@ -2074,20 +1582,8 @@ impl Game<'_> {
                 )
             }
             "attribute.modifier.remove" => {
-                // The command map starts from supplier defaults; a loaded
-                // non-default base lives on the live map the save packs, so
-                // the materialized instance takes its base from there.
-                let cmd_base = map.base_value(key).unwrap_or(0.0);
-                let base = self
-                    .live_attribute_base(target, attribute)
-                    .unwrap_or(cmd_base);
                 let write = AttributeWrite::Remove(modifier_id.to_owned());
-                let removed = self.write_attribute(target, attribute, write);
-                if removed != Some(true) {
-                    if removed == Some(false) {
-                        let _ =
-                            self.write_attribute(target, attribute, AttributeWrite::Base(base));
-                    }
+                if self.write_attribute(target, attribute, write) != Some(true) {
                     return Err(no_modifier());
                 }
                 (
@@ -2101,9 +1597,7 @@ impl Game<'_> {
                 )
             }
             _ => {
-                let v = worn
-                    .as_ref()
-                    .unwrap_or(map)
+                let v = map
                     .modifier_value(key, modifier_id)
                     .map_err(|_| no_modifier())?;
                 (
@@ -2136,28 +1630,14 @@ impl Game<'_> {
             return self.ride_guest(id, ctx, target, name);
         }
         if id == "ride.dismount" {
-            let Some(v) = self.passenger_vehicle_target(target) else {
+            let Some(v) = self.ride_vehicle(target) else {
                 return Err(err("commands.ride.not_riding", &[&name.plain()]));
             };
             let vehicle_name = self.target_name(v);
             match target {
                 Target::Player => self.stop_riding(),
                 Target::Mob(rider) => self.dismount_mob(rider),
-                Target::General(rider) => {
-                    if let Some(vehicle) = super::super::native_entities::target_id(v) {
-                        self.stop_general_riding(rider, vehicle);
-                    }
-                }
-                _ => {
-                    if let Some(id) = super::super::native_entities::target_id(target) {
-                        let vehicle = super::super::native_entities::target_id(v);
-                        self.unlink_passenger(id);
-                        // `HappyGhast.removePassenger` for the rider getting off.
-                        if let Some(vehicle) = vehicle {
-                            self.happy_ghast_passenger_left(vehicle);
-                        }
-                    }
-                }
+                _ => {}
             }
             self.feedback(Text::translate(
                 "commands.ride.dismount.success",
@@ -2185,7 +1665,7 @@ impl Game<'_> {
             let not_riding = || err("commands.ride.not_riding", &[&name.plain()]);
             let vehicle_name = self
                 .for_player(target, |g| {
-                    let vehicle = g.passenger_vehicle_target(Target::Player)?;
+                    let vehicle = g.ride_vehicle(Target::Player)?;
                     let vehicle_name = g.target_name(vehicle);
                     g.stop_riding();
                     Some(vehicle_name)
@@ -2218,12 +1698,12 @@ impl Game<'_> {
     }
 
     /// `RideCommand.mount` once the targets are known: `target` (the player
-    /// in place, a mob or a general entity) rides `vehicle`, as `startRiding(vehicle, true,
+    /// in place or a mob) rides `vehicle`, as `startRiding(vehicle, true,
     /// true)` forces it (also for `native_mount`).
     pub(in crate::game) fn ride_mount(&mut self, target: Target, vehicle: Target) -> R<()> {
         let name = self.target_name(target);
         let vehicle_name = self.target_name(vehicle);
-        if let Some(current) = self.passenger_vehicle_target(target) {
+        if let Some(current) = self.ride_vehicle(target) {
             let current = self.target_name(current);
             return Err(err(
                 "commands.ride.already_riding",
@@ -2240,48 +1720,7 @@ impl Game<'_> {
             if v == target {
                 return Err(err("commands.ride.mount.failure.loop", &[]));
             }
-            up = self.passenger_vehicle_target(v);
-        }
-        // `target.level() != vehicle.level()`: a selector without a place (`@e[limit=1]`)
-        // reaches every loaded level, so the vehicle can be in another one.
-        if self.target_entity_level(target) != self.target_entity_level(vehicle) {
-            return Err(err("commands.ride.mount.failure.wrong_dimension", &[]));
-        }
-        let generic = || {
-            err(
-                "commands.ride.mount.failure.generic",
-                &[&name.plain(), &vehicle_name.plain()],
-            )
-        };
-        if self.target_type(vehicle) == "minecraft:marker"
-            || !crate::game::spawner::entity_type_saves(&self.target_type(vehicle))
-        {
-            return Err(generic());
-        }
-        // Existing simulated seats keep their rules. Other registered entities
-        // use Entity.startRiding's forced relationship, not a mob-only stand-in.
-        if !matches!(target, Target::Player | Target::General(_))
-            && !matches!(vehicle, Target::General(_))
-            && (!matches!(target, Target::Mob(_))
-                || !matches!(
-                    vehicle,
-                    Target::Mob(_)
-                        | Target::Boat(_)
-                        | Target::Cart(_)
-                        | Target::Tnt(_)
-                        | Target::Cushion(_)
-                ))
-        {
-            let id = crate::game::native_entities::target_id(target).ok_or_else(generic)?;
-            let parent = crate::game::native_entities::target_id(vehicle).ok_or_else(generic)?;
-            if !self.native_mob_may_ride(id, parent, true) {
-                return Err(generic());
-            }
-            // `HappyGhast.addPassenger`: goggles down for the first rider.
-            self.happy_ghast_goggles_down(parent);
-            self.link_loaded_passenger(id, parent);
-            self.note_started_riding(parent);
-            return Ok(());
+            up = self.ride_vehicle(v);
         }
         if !self.start_riding_target(target, vehicle, true) {
             return Err(err(
@@ -2292,18 +1731,6 @@ impl Game<'_> {
         Ok(())
     }
 
-    /// Non-player graph lookup; player/Guest resolution remains with the
-    /// existing command helper (the separate Guest repair owns that method).
-    pub(in crate::game) fn passenger_vehicle_target(&self, target: Target) -> Option<Target> {
-        match super::super::native_entities::target_id(target) {
-            Some(id) => self.passenger_vehicle(id).and_then(|parent| {
-                self.level_entity(parent as i32)
-                    .or_else(|| self.ride_vehicle(target))
-            }),
-            None => self.ride_vehicle(target),
-        }
-    }
-
     /// Entity.getVehicle: the player's mount, or a mob's.
     pub(super) fn ride_vehicle(&self, t: Target) -> Option<Target> {
         let id = match t {
@@ -2312,9 +1739,9 @@ impl Game<'_> {
             Target::Mob(id) => self.mobs.iter().find(|m| m.id == id)?.extra.mount?,
             _ => return None,
         };
-        Some(if self.boat_object(id).is_some() {
+        Some(if self.boats.iter().any(|b| b.id == id) {
             Target::Boat(id)
-        } else if self.cart_object(id).is_some() {
+        } else if self.carts.iter().any(|c| c.id == id) {
             Target::Cart(id)
         } else if self.armor_stands.iter().any(|a| a.id == id) {
             Target::Stand(id)
@@ -2377,9 +1804,6 @@ impl Game<'_> {
         if let Some(mob) = self.mob_object_mut(rider) {
             mob.extra.mount = None;
         }
-        self.unlink_passenger(rider);
-        // `HappyGhast.removePassenger` for a mob rider getting off.
-        self.happy_ghast_passenger_left(v);
         let remaining = self
             .mob_objects()
             .filter(|m| m.extra.mount == Some(v))
@@ -2388,16 +1812,13 @@ impl Game<'_> {
         if let Some(vehicle) = self.mob_object_mut(v) {
             vehicle.extra.rider = remaining;
         }
-        let setdown = if let Some(y) = removed_y {
+        let at = if let Some(y) = removed_y {
             self.mob_object(rider).map(|mob| {
-                (
-                    self.removed_vehicle_dismount_point(
-                        mob.position,
-                        f64::from(mob.width()),
-                        f64::from(mob.height()),
-                        y,
-                    ),
-                    None,
+                self.removed_vehicle_dismount_point(
+                    mob.position,
+                    f64::from(mob.width()),
+                    f64::from(mob.height()),
+                    y,
                 )
             })
         } else {
@@ -2405,12 +1826,8 @@ impl Game<'_> {
                 Some(cart) => self
                     .mob_object(rider)
                     .and_then(|rider| self.cart_dismount_point_from(cart, rider)),
-                None => self.mob_dismount_setdown(v, rider),
+                None => self.mob_dismount_point(v, rider),
             }
-        };
-        let (at, pose) = match setdown {
-            Some((at, pose)) => (Some(at), pose),
-            None => (None, None),
         };
         let Some(m) = self.mob_object_mut(rider) else {
             return;
@@ -2418,14 +1835,8 @@ impl Game<'_> {
         let at = at.unwrap_or(m.position);
         m.extra.passenger = false;
         m.extra.boarding_cooldown = super::super::boat_passengers::BOARDING_COOLDOWN;
-        // `setPos` after `removePassenger`: a shulker lands centred on its block.
-        let at = horizon_client::mobs::shulker::server_dismount_pos(m, at);
         m.position = at;
         m.previous = at;
-        // `setPose`: the dismount pose the vehicle's search fit.
-        if let Some(pose) = pose {
-            horizon_client::mobs::riders::apply_dismount_pose(m, pose.into());
-        }
         self.snap_mob_passengers(rider);
         self.release_removed_vehicle(v);
     }
@@ -2436,28 +1847,13 @@ impl Game<'_> {
         v: u32,
         rider: u32,
     ) -> Option<horizon_core::geometry::Vec3> {
-        self.mob_dismount_setdown(v, rider).map(|(at, _)| at)
-    }
-
-    /// The same setdown with the pose the rider takes there (`setPose`):
-    /// each vehicle's own search — a boat's, a cart's, a mob vehicle's
-    /// (a strider's lava-avoiding search, a horse's sides, an animal's
-    /// blocks, else on top) — standing only for a mob.
-    pub(in crate::game) fn mob_dismount_setdown(
-        &self,
-        v: u32,
-        rider: u32,
-    ) -> Option<(horizon_core::geometry::Vec3, Option<crate::pose::Pose>)> {
         let mob = self.mob_object(rider)?;
         if let Some(vehicle) = self.mob_object(v).filter(|vehicle| vehicle.removed) {
-            return Some((
-                self.removed_vehicle_dismount_point(
-                    mob.position,
-                    f64::from(mob.width()),
-                    f64::from(mob.height()),
-                    vehicle.position.y,
-                ),
-                None,
+            return Some(self.removed_vehicle_dismount_point(
+                mob.position,
+                f64::from(mob.width()),
+                f64::from(mob.height()),
+                vehicle.position.y,
             ));
         }
         let removed_y = self
@@ -2481,24 +1877,24 @@ impl Game<'_> {
                     })
             });
         if let Some(y) = removed_y {
-            return Some((
-                self.removed_vehicle_dismount_point(
-                    mob.position,
-                    f64::from(mob.width()),
-                    f64::from(mob.height()),
-                    y,
-                ),
-                None,
+            return Some(self.removed_vehicle_dismount_point(
+                mob.position,
+                f64::from(mob.width()),
+                f64::from(mob.height()),
+                y,
             ));
         }
+        let (width, yaw) = (f64::from(mob.width()), mob.yaw);
         if let Some(b) = self.boat_object(v) {
-            return Some(self.boat_mob_dismount_full(b, mob));
+            return Some(self.boat_dismount_target(b, width, yaw));
         }
-        if let Some(cart) = self.cart_object(v) {
-            return self.cart_dismount_point_from(cart, mob);
-        }
-        let vehicle = self.mob_object(v)?;
-        Some(self.mount_mob_dismount(vehicle, mob))
+        self.horse_dismount_point(v, rider)
+            .or_else(|| self.cart_dismount_point(v, rider))
+            .or_else(|| {
+                // Entity.getDismountLocationForPassenger: on top of the vehicle.
+                let vehicle = self.mob_object(v)?;
+                Some(super::super::mounts::on_top(vehicle))
+            })
     }
 
     // ---- /spreadplayers -----------------------------------------------------------------------
@@ -2515,25 +1911,22 @@ impl Game<'_> {
         let respect = matches!(ctx.get("respectTeams"), Some(Arg::Bool(true)));
         let max_y = match ctx.get("maxHeight") {
             Some(Arg::Int(h)) => *h,
-            _ => self.world.shape.max_y(),
+            _ => self.world.top_y(),
         };
-        let min_y = self.world.shape.min_y;
-        if max_y < min_y {
+        if max_y < self.world.bottom_y() {
             return Err(err(
                 "commands.spreadplayers.failed.invalid.height",
-                &[&max_y, &min_y],
+                &[&max_y, &self.world.bottom_y()],
             ));
         }
         let targets = super::without_knots(self.entities(ctx, "targets", false)?)?;
         if targets.is_empty() {
             return Err(err("argument.entity.notfound.entity", &[]));
         }
-        // SpreadPlayersCommand.getNumberOfTeams and setPlayerPositions: one
-        // position per entity, or per team with respectTeams. Every `Player`
-        // (the one in place and a server's other players alike) is keyed by
-        // `getTeam()`; a non-player and a team-less player share one.
+        // SpreadPlayersCommand: one position per entity, or per team (every
+        // non-player and team-less player sharing one) with respectTeams.
         let team_of = |g: &mut Self, t: Target| -> Option<String> {
-            if !matches!(t, Target::Player | Target::Guest(_)) {
+            if t != Target::Player {
                 return None;
             }
             g.holder_name(t)
@@ -2675,9 +2068,7 @@ impl Game<'_> {
                 index - 1
             };
             let p = points[i];
-            let y = self
-                .spread_spawn_y(p, max_y)
-                .unwrap_or_else(|| max_y.saturating_add(1));
+            let y = self.spread_spawn_y(p, max_y);
             let mut to = [p[0].floor() + 0.5, f64::from(y), p[1].floor() + 0.5];
             let mut skip = false;
             if mod_api::__private::listened(mod_api::HookId::SpreadPlayersTeleport)
@@ -2702,18 +2093,8 @@ impl Game<'_> {
                     to = moved;
                 }
             }
-            if !skip
-                && !self.teleport_across(
-                    t,
-                    self.source_level(),
-                    to,
-                    None,
-                    false,
-                    TeleportMotion::Stop,
-                )?
-            {
-                // SpreadPlayersCommand passes resetCamera=true.
-                self.teleport_to(t, to, None, false, true);
+            if !skip {
+                self.teleport_to(t, to, None, false);
                 self.teleport_stops(t);
             }
             let closest = points
@@ -2746,49 +2127,36 @@ impl Game<'_> {
         Ok(points.len() as i32)
     }
     /// `SpreadPlayersCommand.Position.getSpawnY`.
-    /// Vanilla's `Level.getBlockState` loads the candidate column during this scan.
-    fn spread_spawn_y(&mut self, p: [f64; 2], max_y: i32) -> Option<i32> {
+    fn spread_spawn_y(&self, p: [f64; 2], max_y: i32) -> i32 {
         let (x, z) = (p[0].floor() as i32, p[1].floor() as i32);
-        let chunk = (x >> 4, z >> 4);
-        if !horizon_client::streaming::chunk_pos_is_valid(chunk.0, chunk.1) {
-            return None;
-        }
-        if !self.streaming.load_full_chunk(&mut self.world, chunk) {
-            return None;
-        }
         let air = |y: i32| {
-            if !self.world.shape.contains_y(y) {
-                return true;
-            }
             let name: &str = &self.res.facts().get(self.world.block(x, y, z)).name;
             matches!(
                 name,
                 "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
             )
         };
-        let mut y = max_y.min(self.world.shape.max_y()) + 1;
+        let mut y = max_y + 1;
         let mut air2 = air(y);
         y -= 1;
         let mut air1 = air(y);
-        while y > self.world.shape.min_y {
+        while y > self.world.bottom_y() {
             y -= 1;
             let current = air(y);
             if !current && air1 && air2 {
-                return Some(y + 1);
+                return y + 1;
             }
             air2 = air1;
             air1 = current;
         }
-        None
+        max_y + 1
     }
     /// `SpreadPlayersCommand.Position.isSafe`.
-    fn spread_safe(&mut self, p: [f64; 2], max_y: i32) -> bool {
-        let Some(spawn_y) = self.spread_spawn_y(p, max_y) else {
-            return false;
-        };
-        let y = spawn_y - 1;
+    fn spread_safe(&self, p: [f64; 2], max_y: i32) -> bool {
+        let y = self.spread_spawn_y(p, max_y) - 1;
         let (x, z) = (p[0].floor() as i32, p[1].floor() as i32);
         let name = self.res.facts().get(self.world.block(x, y, z)).name.clone();
+        let liquid = matches!(&*name, "minecraft:water" | "minecraft:lava");
         let teleportable = self
             .res
             .items()
@@ -2803,16 +2171,8 @@ impl Game<'_> {
             .is_some_and(|set| {
                 set.contains(&*name) || set.contains(name.trim_start_matches("minecraft:"))
             });
-        spread_position_safe(&name, y, max_y, teleportable)
+        y < max_y && !liquid && teleportable
     }
-}
-
-/// `SpreadPlayersCommand.Position.isSafe`'s ground test: the spawn is below
-/// `max_y`, the ground is not `liquid()` (water, lava and the bubble column,
-/// `spawn_rules::liquid_block`), and it is in `entities_can_teleport_to`.
-/// A data pack may add a liquid to that tag; vanilla still rejects it.
-fn spread_position_safe(ground: &str, y: i32, max_y: i32, teleportable: bool) -> bool {
-    y < max_y && !spawn_rules::liquid_block(ground) && teleportable
 }
 
 /// A `CommandError` whose message is a translation with component arguments.
@@ -2820,20 +2180,51 @@ fn text_error(key: &str, args: &[Text]) -> horizon_client::command::CommandError
     horizon_client::command::CommandError::new(Text::translate(key, args))
 }
 
+/// `PlaySoundCommand.playSound`: the point and the volume one target hears the
+/// sound at. A target past `range` hears nothing unless `minVolume` is above
+/// zero, and then the point moves two blocks from the target towards the sound
+/// and the volume is `minVolume`; a target exactly at `range` still hears it
+/// (the command's test is `>`, unlike `PlayerList.broadcast`'s `<`).
+fn playsound_placement(
+    pos: [f64; 3],
+    target: [f64; 3],
+    range: f32,
+    volume: f32,
+    min_volume: f32,
+) -> Option<([f64; 3], f32)> {
+    let d = [pos[0] - target[0], pos[1] - target[1], pos[2] - target[2]];
+    let dist2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+    // PlaySoundCommand compares against Mth.square(float range): the square
+    // rounds in float and only then widens, so a point between that square and
+    // the double square is out of range in vanilla.
+    if dist2 <= f64::from(range * range) {
+        return Some((pos, volume));
+    }
+    if min_volume <= 0.0 {
+        return None;
+    }
+    let dist = dist2.sqrt();
+    Some((
+        [
+            target[0] + d[0] / dist * 2.0,
+            target[1] + d[1] / dist * 2.0,
+            target[2] + d[2] / dist * 2.0,
+        ],
+        min_volume,
+    ))
+}
+
 /// `Entity.lookAt`: yaw and pitch from `from` towards `to`, the yaw wrapped
 /// to -180..180 as `Mth.wrapDegrees` does.
 pub(super) fn look_at(from: [f64; 3], to: [f64; 3]) -> [f32; 2] {
     let (dx, dy, dz) = (to[0] - from[0], to[1] - from[1], to[2] - from[2]);
     let horizontal = (dx * dx + dz * dz).sqrt();
-    // `Entity.lookAt`: `Mth.atan2` times the folded `Mth.RAD_TO_DEG`, cast
-    // to float, then `Mth.wrapDegrees`, as `CommandSourceStack.facing` does.
-    let pitch = wrap_degrees(-trig::atan2_degrees(dy, horizontal));
-    let yaw = wrap_degrees(trig::atan2_degrees(dz, dx) - 90.0);
-    [yaw, pitch]
+    // `Entity.lookAt` turns radians to degrees with the float constant
+    // `57.2957763671875`, not `Math.toDegrees`.
+    let pitch = wrap_degrees((-(dy.atan2(horizontal) * 57.295_776_367_187_5)) as f32);
+    let yaw = (dz.atan2(dx) * 57.295_776_367_187_5) as f32 - 90.0;
+    [wrap_degrees(yaw), pitch]
 }
-
-#[path = "attribute_gear.rs"]
-mod attribute_gear;
 
 /// `AttributeModifier.Operation` by its name in `/attribute … modifier add`.
 fn operation_named(op: &str) -> horizon_world::attributes::Operation {
@@ -2853,22 +2244,6 @@ fn command_operation(ctx: &Context) -> horizon_world::attributes::Operation {
 #[cfg(test)]
 #[path = "attribute_missing_tests.rs"]
 mod attribute_missing_tests;
-
-#[cfg(test)]
-#[path = "stand_effect_tests.rs"]
-mod stand_effect_tests;
-
-#[cfg(test)]
-#[path = "swing_command_tests.rs"]
-mod swing_command_tests;
-
-#[cfg(test)]
-#[path = "serverpack_command_tests.rs"]
-mod serverpack_command_tests;
-
-#[cfg(test)]
-#[path = "spawn_armor_trims_command_tests.rs"]
-mod spawn_armor_trims_command_tests;
 
 #[cfg(test)]
 mod allay_owner_damage_tests {
@@ -2940,9 +2315,8 @@ mod allay_owner_damage_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{look_at, spread_position_safe, take_new_reinforcements};
+    use super::{look_at, playsound_placement, take_new_reinforcements};
     use horizon_client::mobs::{MobEvent, Who};
-    use horizon_gameplay::commands::sound::playsound_placement;
 
     #[test]
     fn command_reinforcements_leave_prior_requests_and_other_events_queued() {
@@ -2982,25 +2356,6 @@ mod tests {
 
     fn assert_angle(got: f32, want: f32) {
         assert!((got - want).abs() < 1.0e-4, "{got} is not {want}");
-    }
-
-    /// `SpreadPlayersCommand.Position.isSafe` is `y < maxHeight && !liquid() &&
-    /// in entities_can_teleport_to`: even with a liquid in that tag (a data pack
-    /// can put one there; the shipped tag holds none of the three), water, lava
-    /// and a bubble column are unsafe ground, and a solid in the tag is safe.
-    #[test]
-    fn a_liquid_ground_is_unsafe_for_spreadplayers_even_in_the_teleport_tag() {
-        assert!(!spread_position_safe("minecraft:water", 63, 64, true));
-        assert!(!spread_position_safe("minecraft:lava", 63, 64, true));
-        assert!(!spread_position_safe(
-            "minecraft:bubble_column",
-            63,
-            64,
-            true
-        ));
-        assert!(spread_position_safe("minecraft:stone", 63, 64, true));
-        assert!(!spread_position_safe("minecraft:stone", 63, 64, false));
-        assert!(!spread_position_safe("minecraft:stone", 64, 64, true));
     }
 
     /// `Entity.lookAt` wraps the yaw with `Mth.wrapDegrees`, so a target to
@@ -3077,8 +2432,7 @@ mod vehicle_damage_command_tests {
     use horizon_client::chunk::Chunk;
     use horizon_core::position::ChunkPos;
     use std::sync::Arc;
-    /// A server game with commands allowed and chunk 0 0 force-loaded.
-    pub(super) fn with_game(test: impl FnOnce(&mut Game<'_>)) {
+    fn with_game(test: impl FnOnce(&mut Game<'_>)) {
         let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
         let settings = Settings::default();
         let loaded = load_resources(
@@ -3128,7 +2482,7 @@ mod vehicle_damage_command_tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn generic_commands_reach_actual_vehicle_damage_and_drop() {
         with_game(|game| {
             game.creative = true; // issuer creative is not an attacker
@@ -3239,7 +2593,6 @@ mod vehicle_damage_command_tests {
                 max_players: 3,
                 integrated: false,
                 levels: Default::default(),
-                level_seeds: Default::default(),
             },
         )
         .unwrap();
@@ -3307,7 +2660,7 @@ mod vehicle_damage_command_tests {
             .count()
     }
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources; real registered Guest context and issuer feedback"]
     fn direct_guest_attributes_adopt_the_target_and_restore_the_issuer() {
         use crate::game::commands::Target;
         use horizon_client::motion::PlayerMotion;
@@ -3435,7 +2788,7 @@ mod vehicle_damage_command_tests {
         });
     }
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources; existing target/operation reply controls"]
     fn existing_attribute_operations_keep_their_exact_success_messages() {
         use horizon_client::motion::PlayerMotion;
         use horizon_core::geometry::Vec3;
@@ -3483,23 +2836,12 @@ mod vehicle_damage_command_tests {
 
 impl Game<'_> {
     /// `PoiTypes`: the point of interest type of a block state.
-    pub(in crate::game) fn poi_type(
-        &self,
-        state: horizon_world::registry::BlockStateId,
-    ) -> Option<&str> {
+    pub(super) fn poi_type(&self, state: horizon_world::registry::BlockStateId) -> Option<&str> {
         let table = &self.stations().professions;
         let state = self.pack.assets.registry.state(state)?;
         table.pois.name(table.pois.classify(state)?)
     }
 }
-
-#[cfg(test)]
-#[path = "particle_command_tests.rs"]
-mod particle_command_tests;
-
-#[cfg(test)]
-#[path = "attribute_tests.rs"]
-mod attribute_tests;
 
 #[cfg(test)]
 mod attribute_modifier_command_tests {
@@ -3570,10 +2912,6 @@ mod attribute_modifier_command_tests {
     fn a_command_modifier_is_saved_with_the_player() {
         with_game(|game| {
             game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)).unwrap());
-            game.reset_entity_residency();
-            game.native_lifecycle
-                .begin_open(mod_api::Authority::IntegratedServer);
-            crate::game::native_entity_refs::tests::bind_local_player(game, 1, 1);
             assert!(game.run_command(
                 "attribute @s minecraft:step_height modifier add test:a 0.4 add_value"
             ));
@@ -3610,11 +2948,3 @@ mod attribute_modifier_command_tests {
         });
     }
 }
-
-#[cfg(test)]
-#[path = "attribute_equipment_tests.rs"]
-mod attribute_equipment_tests;
-
-#[cfg(test)]
-#[path = "guest_vehicle_relation_tests.rs"]
-mod guest_vehicle_relation_tests;

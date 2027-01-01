@@ -14,6 +14,7 @@ impl Game<'_> {
         }
         let registry = self.pack.assets.registry;
         let waxed = self
+            .res
             .transformers()
             .waxed(registry, registry.state(state)?)?;
         registry.resolve(&waxed).ok()
@@ -42,24 +43,11 @@ impl Game<'_> {
     }
 
     /// The use a tool ability makes outside the transform table: `new`, the ability's sound
-    /// and particle, no loot, one point of damage and no transform type. There is no
-    /// transform, so the loot pops from the middle (there is none), the use consumes a
-    /// stackable stack as a transform's default does, and the new state is not adjusted
-    /// to its neighbours.
+    /// and particle, no loot, one point of damage and no transform type.
     pub(in crate::game) fn tool_ability_result(
         new: BlockStateId,
         ability: mod_api::ToolAbility,
-    ) -> (
-        BlockStateId,
-        String,
-        Option<String>,
-        u32,
-        String,
-        String,
-        String,
-        bool,
-        bool,
-    ) {
+    ) -> (BlockStateId, String, Option<String>, u32, String, String) {
         use mod_api::ToolAbility::*;
         let (sound, particle) = match ability {
             AxeStrip => ("minecraft:item.axe.strip", "none"),
@@ -67,7 +55,7 @@ impl Game<'_> {
             AxeWaxOff => ("minecraft:item.axe.wax_off", "wax_off"),
             ShovelFlatten => ("minecraft:item.shovel.flatten", "none"),
             HoeTill => ("minecraft:item.hoe.till", "none"),
-            ShovelDouse | FirestarterLight => unreachable!(),
+            ShovelDouse => unreachable!(),
             _ => unreachable!("ToolAbility: unhandled variant"),
         };
         (
@@ -77,9 +65,6 @@ impl Game<'_> {
             1,
             particle.to_owned(),
             String::new(),
-            "from_middle".to_owned(),
-            true,
-            false,
         )
     }
 }

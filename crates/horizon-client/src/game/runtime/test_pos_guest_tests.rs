@@ -13,11 +13,8 @@ use std::sync::{Arc, atomic::AtomicI32, mpsc};
 
 pub(super) const GUEST: &str = "H274Guest";
 
-/// A host on a stone floor with one connected, placed guest (conn 2), and
-/// what the guest is sent.
-pub(super) fn game(
-    resources: &mut Option<std::sync::Arc<Resources>>,
-) -> (Game<'_>, mpsc::Receiver<horizon_client::lan::Out>) {
+/// A host on a stone floor with one connected, placed guest (conn 2).
+pub(super) fn game(resources: &mut Option<std::sync::Arc<Resources>>) -> Game<'_> {
     let root = std::path::PathBuf::from(
         std::env::var_os("HORIZON_TEST_RESOURCES")
             .expect("set HORIZON_TEST_RESOURCES to prepared resources"),
@@ -85,11 +82,10 @@ pub(super) fn game(
             max_players: 2,
             integrated: false,
             levels: Default::default(),
-            level_seeds: Default::default(),
         },
     )
     .unwrap();
-    let (tx, rx) = mpsc::channel();
+    let (tx, _rx) = mpsc::channel();
     let mut guest = Guest::new(
         Joined {
             conn: 2,
@@ -112,7 +108,7 @@ pub(super) fn game(
     // Its view, as the client sent it: straight down.
     guest.pitch = 90.0;
     game.lan.as_mut().unwrap().hub.guests.push(guest);
-    (game, rx)
+    game
 }
 
 /// Runs `command`: whether it succeeded and what the issuer was told.
@@ -127,10 +123,10 @@ fn run(game: &mut Game<'_>, command: &str) -> (bool, Vec<String>) {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn test_pos_as_a_guest_uses_the_guest_s_view() {
     let mut game_resources = None;
-    let (mut game, _rx) = game(&mut game_resources);
+    let mut game = game(&mut game_resources);
     // One test box, under the guest (TestCommand.createTestPositionAround:
     // around the host, who stands there for it).
     game.player.as_mut().unwrap().position = Vec3::new(16.5, 100.0, 0.5);
@@ -168,10 +164,10 @@ fn test_pos_as_a_guest_uses_the_guest_s_view() {
 /// connected player and a guest whose view finds no test are refused as
 /// before, and every place and view is back afterwards.
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn test_pos_refuses_other_sources_and_restores_the_views() {
     let mut game_resources = None;
-    let (mut game, _rx) = game(&mut game_resources);
+    let mut game = game(&mut game_resources);
     game.player.as_mut().unwrap().position = Vec3::new(16.5, 100.0, 0.5);
     assert!(run(&mut game, "test create minecraft:always_pass 10 10 10").0);
     game.player.as_mut().unwrap().position = Vec3::new(4.5, 101.0, 6.5);

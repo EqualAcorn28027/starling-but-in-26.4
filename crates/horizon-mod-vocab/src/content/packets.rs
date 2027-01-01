@@ -26,28 +26,6 @@ impl ServerboundPlayPacket {
     }
 }
 
-/// A clientbound play packet encoded in the server's vanilla protocol, for one player.
-///
-/// The game resolves the type name and decodes its body once before sending it: a body the
-/// player's client could not read is refused, not sent. Nothing applies the packet on the
-/// server side: the server's own state does not change.
-#[derive(Clone, Debug, PartialEq)]
-#[non_exhaustive]
-#[derive(horizon_mod_api_macros::Wire)]
-pub struct ClientboundPlayPacket {
-    /// Packet type, for example `minecraft:set_player_team` or `minecraft:set_objective`.
-    pub id: Identifier,
-    /// Vanilla packet body, without the packet id, length prefix or compression framing.
-    pub body: Vec<u8>,
-}
-
-impl ClientboundPlayPacket {
-    /// Construct a packet envelope; the game validates the body when it is submitted.
-    pub fn new(id: Identifier, body: Vec<u8>) -> Self {
-        Self { id, body }
-    }
-}
-
 /// Why the client could not submit a play packet.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -90,33 +68,6 @@ pub enum SendPacketError {
         size: u64,
         /// Maximum number of payload bytes vanilla accepts.
         limit: u64,
-    },
-}
-
-/// Why sending a list of clientbound play packets failed.
-///
-/// The whole list is checked before anything is sent. When `bundle` is true,
-/// `BundleTooLong` is checked before per-packet validation. `Packet.index` is the
-/// first refused packet; no packet is sent when any packet is refused.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-#[derive(horizon_mod_api_macros::Wire)]
-pub enum SendPacketsError {
-    /// There is no server connection or the player is not reachable.
-    NotConnected,
-    /// The bundled list is longer than vanilla's bundle limit.
-    BundleTooLong {
-        /// Number of packets submitted.
-        size: u64,
-        /// Maximum number of packets in a bundle.
-        limit: u64,
-    },
-    /// A packet in the list was refused; nothing was sent.
-    Packet {
-        /// Zero-based index of the first refused packet.
-        index: u64,
-        /// Why that packet was refused.
-        error: SendPacketError,
     },
 }
 

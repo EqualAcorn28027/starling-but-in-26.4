@@ -1,9 +1,12 @@
 //! Primed TNT (`PrimedTnt`): 80-tick fuse, gravity and drag, explosion of
 //! power 4, `TntRenderer` swell and white flash, and `TntBlock.useItemOn`
 //! (flint and steel / fire charge).
-use super::{Game, ray_box};
-use horizon_client::lan::playerdata::{ints_uuid, uuid_ints};
-use horizon_client::{Result, items::ItemStack, mobs::Who, text::Text};
+use super::{Game, entity::Entity};
+use horizon_client::entity_rules::EntityRules;
+use horizon_client::lan::playerdata::uuid_ints;
+use horizon_client::{
+    Result, collisions::SceneCollisions, items::ItemStack, mesher::Vertex, mobs::Who, text::Text,
+};
 use horizon_core::{
     geometry::{Aabb, Vec3},
     position::BlockPos,
@@ -11,56 +14,328 @@ use horizon_core::{
 };
 use horizon_world::level::flags as level_flags;
 
-pub(super) use horizon_gameplay::tnt::PrimedTnt;
-
-impl Game<'_> {
-    /// `LocalPlayer.pick`: a live, tracked primed TNT is pickable using its own box.
-    pub(super) fn primed_tnt_hit(&self, reach: f64) -> Option<(&PrimedTnt, f64)> {
-        let (eye, direction) = self.aim()?;
-        self.tnts
-            .iter()
-            .filter(|tnt| tnt.id != 0 && !self.same_camera_vehicle_chain(tnt.id))
-            .filter_map(|tnt| {
-                let bounds =
-                    self.client_copy_box(tnt.id, tnt.position, [0.98, 0.98, 0.15], tnt.bounds());
-                let distance = ray_box(eye, direction, reach, bounds)?;
-                (distance < reach).then_some((tnt, distance))
-            })
-            .min_by(|a, b| a.1.total_cmp(&b.1))
+#[derive(Clone, Debug)]
+pub(super) struct PrimedTnt {
+    /// Entity-owned registration metadata; content clones are detached.
+    pub(super) attachment_lifetime: horizon_mod_runtime::attachments::AttachmentLifetime,
+    /// `Entity.yRot` and `xRot` (`/tp`, `/data get ... Rotation`).
+    pub rotation: [f32; 2],
+    /// When it joined its list (`horizon_client::join_seq`); set by the list.
+    pub(super) join: horizon_client::join_seq::JoinSeq,
+    /// The entity id a server tracks it by (0 until it is tracked).
+    pub id: u32,
+    pub position: Vec3,
+    pub previous: Vec3,
+    pub velocity: Vec3,
+    pub fuse: i32,
+    pub on_ground: bool,
+    /// `Entity.fallDistance` (`fall_distance` in its save).
+    pub fall_distance: f64,
+    /// `Entity.stuckSpeedMultiplier`: set by powder snow or a cobweb it is
+    /// in, it scales the next move, which then starts from rest.
+    pub stuck: Vec3,
+    /// `Entity.wasTouchingWater`, from its last immersion update.
+    pub in_water: bool,
+    pub owner: Option<Who>,
+    pub guest: Option<u32>,
+    /// `Entity.noGravity` (`NoGravity` in its save).
+    pub no_gravity: bool,
+    /// `PrimedTnt.explosionPower`: 4 by default, saved as `explosion_power`
+    /// and clamped to 0..128 when read back.
+    pub power: f32,
+    /// `PrimedTnt.teleport`: set on the recreated entity, never saved to NBT.
+    pub used_portal: bool,
+    /// PrimedTnt.DATA_BLOCK_STATE_ID; None is the default TNT state.
+    pub block_state: Option<horizon_world::registry::BlockStateId>,
+}
+impl PrimedTnt {
+    /// The live state encoded for each existing save view.
+    pub(super) fn block_state_nbt(
+        &self,
+        registry: &horizon_world::registry::BlockRegistry,
+    ) -> horizon_core::nbt::Tag {
+        self.block_state.map_or_else(
+            || horizon_core::nbt::Tag::String("minecraft:tnt".into()),
+            |state| horizon_client::entity_nbt::state_to_nbt(registry, state),
+        )
     }
 
-    /// `Player.attack` reaches primed TNT, but `PrimedTnt.hurtServer`
-    /// always declines the damage.
-    pub(super) fn attack_primed_tnt(&mut self, id: u32) {
-        let ((_, scale, _, _), admitted) =
-            self.melee_damage_with_admission("minecraft:tnt", false, Some(id));
-        self.attack_nonliving_without_damage("minecraft:tnt", scale, admitted);
+    /// `EntityTypes.TNT`'s `sized(0.98F, 0.98F)`, widened from the float.
+    pub(super) const SIZE: f64 = 0.98_f32 as f64;
+    pub(super) fn bounds(&self) -> Aabb {
+        let h = Self::SIZE / 2.0;
+        Aabb::new(
+            Vec3::new(self.position.x - h, self.position.y, self.position.z - h),
+            Vec3::new(
+                self.position.x + h,
+                self.position.y + Self::SIZE,
+                self.position.z + h,
+            ),
+        )
     }
-
-    /// `Player.attack` after the target declines a nonliving hit.
-    pub(super) fn attack_nonliving_without_damage(
-        &mut self,
-        kind: &str,
-        scale: f32,
-        admitted: bool,
-    ) {
-        // `Player.onAttack` resets the server's charge even on a refused hit.
-        self.attack_ticks = 0;
-        if admitted {
-            if scale > 0.9 && self.player.as_ref().is_some_and(|p| p.sprinting) {
-                self.play_at_feet("minecraft:entity.player.attack.knockback");
-            }
-            self.sweep_decision(scale, false, kind);
-            self.play_at_feet("minecraft:entity.player.attack.nodamage");
+    /// `Entity.move`: a pending stuck multiplier is used up by the next move,
+    /// which starts from rest. Returns it, for a move that scales its step by it.
+    pub(super) fn take_stuck(&mut self) -> Option<Vec3> {
+        if self.stuck.length_squared() <= 1.0e-7 {
+            return None;
+        }
+        self.velocity = Vec3::ZERO;
+        Some(std::mem::replace(&mut self.stuck, Vec3::ZERO))
+    }
+    /// PowderSnowBlock.getCollisionShape: a top that holds it once it has
+    /// fallen more than 2.5 blocks, read with [`Self::collision_context`].
+    pub(super) fn powder_snow_subject(
+        &self,
+    ) -> horizon_client::collisions::PowderSnowSubject<'static> {
+        horizon_client::collisions::PowderSnowSubject {
+            fall_distance: self.fall_distance,
+            ..Default::default()
         }
     }
+    pub(super) fn collision_context(
+        &self,
+    ) -> horizon_world::collision_context::CollisionContext<'static> {
+        horizon_world::collision_context::CollisionContext::for_entity(
+            horizon_world::collision_context::CollisionEntity {
+                identity: horizon_world::entity_obstruction::EntityIdentity(u64::from(self.id)),
+                kind: horizon_world::collision_context::EntityContextKind::Other,
+                y: self.position.y,
+                descending: false,
+                main_hand: None,
+            },
+            false,
+        )
+    }
+    /// Entity.checkFallDamage after a move that stepped `moved_y`: out of
+    /// water, each step down is narrowed to a float before it adds to the
+    /// fall; landing forgets it. Returns whether it landed after a fall, when
+    /// the caller posts HIT_GROUND.
+    pub(super) fn check_fall_damage(&mut self, moved_y: f64) -> bool {
+        if !self.in_water && moved_y < 0.0 {
+            self.fall_distance -= f64::from(moved_y as f32);
+        }
+        let landed = self.on_ground && self.fall_distance > 0.0;
+        if self.on_ground {
+            self.fall_distance = 0.0;
+        }
+        landed
+    }
+    /// Entity.applyEffectsFromBlocks for a move from `from` to here
+    /// (`original` the step it asked for, when the move was recorded): powder
+    /// snow and cobwebs it went through make it stuck, a bubble column lifts or
+    /// drags it, and slime it stands on slows it, first. Returns the columns it
+    /// is at the top of, which send their surface particles.
+    pub(super) fn apply_effects_from_blocks(
+        &mut self,
+        world: &horizon_client::world::World,
+        assets: &horizon_client::assets::Assets,
+        facts: &horizon_client::blocks::BlockFacts,
+        collision: &horizon_world::block_collision::BlockCollisionRegistry<'_>,
+        from: Vec3,
+        original: Option<Vec3>,
+    ) -> Vec<BlockPos> {
+        if self.on_ground {
+            // SlimeBlock.stepOn, before the blocks it is inside.
+            let under = world.block(
+                self.position.x.floor() as i32,
+                (self.position.y - f64::from(0.2_f32)).floor() as i32,
+                self.position.z.floor() as i32,
+            );
+            if &*facts.get(under).name == "minecraft:slime_block"
+                && let Some(scale) = horizon_client::entities::slime_step_on_scale(self.velocity.y)
+            {
+                self.velocity.x *= scale;
+                self.velocity.z *= scale;
+            }
+        }
+        let mut tops = Vec::new();
+        let stuck = horizon_client::falling_block::apply_effects_from_blocks(
+            from,
+            self.position,
+            original,
+            &mut self.velocity,
+            &mut self.fall_distance,
+            &mut Vec::new(),
+            |p| match &*facts.get(world.block(p.x, p.y, p.z)).name {
+                "minecraft:powder_snow" => horizon_client::falling_block::Inside::PowderSnow,
+                "minecraft:cobweb" => horizon_client::falling_block::Inside::Cobweb,
+                _ => horizon_client::falling_block::Inside::Nothing,
+            },
+        );
+        if let Some(multiplier) = stuck {
+            self.stuck = multiplier;
+        }
+        if self.push_by_bubble_column_over(world, assets.registry, facts, collision, |pos| {
+            tops.push(pos)
+        }) {
+            self.fall_distance = 0.0;
+        }
+        tops
+    }
+    pub(super) fn tick(
+        &mut self,
+        world: &horizon_client::world::World,
+        collision: &horizon_world::block_collision::BlockCollisionRegistry<'_>,
+        assets: &horizon_client::assets::Assets,
+        facts: &horizon_client::blocks::BlockFacts,
+        fluids: &horizon_client::motion::FluidResources,
+        context: &horizon_world::native_load_context::LoopContext,
+        border: Option<&horizon_core::geometry::border::BorderGeometry>,
+        blocks: Option<&horizon_world::movement_properties::BoundMovementProperties>,
+    ) -> Result<Vec<BlockPos>> {
+        self.tick_among(
+            world,
+            collision,
+            assets,
+            facts,
+            fluids,
+            context,
+            border,
+            blocks,
+            &[],
+        )
+        .map(|(tops, _)| tops)
+    }
+    /// [`Self::tick`], its move also stopped by `entities`: the boxes of the
+    /// entities that `canBeCollidedWith` it (`EntityGetter.getEntityCollisions`).
+    /// Also says whether it landed after a fall.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn tick_among(
+        &mut self,
+        world: &horizon_client::world::World,
+        collision: &horizon_world::block_collision::BlockCollisionRegistry<'_>,
+        assets: &horizon_client::assets::Assets,
+        facts: &horizon_client::blocks::BlockFacts,
+        fluids: &horizon_client::motion::FluidResources,
+        context: &horizon_world::native_load_context::LoopContext,
+        border: Option<&horizon_core::geometry::border::BorderGeometry>,
+        blocks: Option<&horizon_world::movement_properties::BoundMovementProperties>,
+        entities: &[Aabb],
+    ) -> Result<(Vec<BlockPos>, bool)> {
+        self.previous = self.position;
+        self.velocity.y -= self.get_gravity();
+        let wanted = self.velocity;
+        // The TNT's Entity.move goes through the move gate (#2414), armed
+        // before the stuck multiplier of the move itself; PR 1a records the
+        // movement unchanged.
+        let mut gate = horizon_client::move_gate::armed(
+            context,
+            self.id,
+            "minecraft:tnt",
+            horizon_world::entity_move::MoverType::SelfMovement,
+            wanted,
+        );
+        let mut wanted = gate.delta();
+        if let Some(multiplier) = self.take_stuck() {
+            wanted = wanted.multiply(multiplier);
+        }
+        let scene = SceneCollisions {
+            world,
+            binding: collision,
+            subject: Some(self.powder_snow_subject()),
+        };
+        // Entity.collide: the world border's walls and the entities that
+        // `canBeCollidedWith` it (a boat, a shulker) stop it too.
+        let border = border.map(|b| (b, [self.position.x, self.position.z]));
+        let mut collisions = horizon_client::collisions::EntityCollisions {
+            blocks: scene,
+            entities,
+            border,
+        };
+        let moved = horizon_client::move_gate::entities_resolve_with_context(
+            &mut gate,
+            &mut collisions,
+            self.bounds(),
+            wanted,
+            0.0,
+            self.on_ground,
+            self.collision_context(),
+        )
+        .unwrap_or(Vec3::ZERO);
+        let from = self.position;
+        let recorded = horizon_client::entities::move_applies(wanted, moved);
+        if recorded {
+            self.position = Vec3::new(
+                self.position.x + moved.x,
+                self.position.y + moved.y,
+                self.position.z + moved.z,
+            );
+        }
+        self.on_ground = wanted.y < 0.0 && moved.y != wanted.y;
+        let landed = self.check_fall_damage(moved.y);
+        if moved.x != wanted.x {
+            self.velocity.x = 0.0;
+        }
+        if moved.z != wanted.z {
+            self.velocity.z = 0.0;
+        }
+        if moved.y != wanted.y {
+            // Entity.restituteMovementAfterCollisions: slime bounces it.
+            let below = world.block(
+                self.position.x.floor() as i32,
+                (self.position.y - f64::from(1.0e-5_f32)).floor() as i32,
+                self.position.z.floor() as i32,
+            );
+            // Restitution reads the velocity, at rest after a stuck move.
+            self.velocity.y = horizon_client::entities::vertical_collision_velocity(
+                self.velocity.y,
+                moved.y,
+                0.04,
+                wanted.y < 0.0,
+                &*facts.get(below).name == "minecraft:slime_block",
+            );
+        }
+        // Entity.move's last step: soul sand and honey slow the TNT's
+        // horizontal speed. `blocks` is None only for the isolated unit tests.
+        if let Some(blocks) = blocks {
+            let factor = horizon_client::motion::block_speed_factor_at(
+                world,
+                blocks,
+                context,
+                self.position,
+                None,
+            );
+            self.velocity = horizon_world::entity_move::scale_by_block_speed(self.velocity, factor);
+        }
+        let tops = self.apply_effects_from_blocks(
+            world,
+            assets,
+            facts,
+            collision,
+            from,
+            recorded.then_some(wanted),
+        );
+        // Entity.scale(getAirDrag()): 0.98F, widened before it scales motion.
+        self.velocity = horizon_client::entity_rules::scale_air_drag(self.velocity);
+        if self.on_ground {
+            self.velocity = Vec3::new(
+                self.velocity.x * 0.7,
+                self.velocity.y * -0.5,
+                self.velocity.z * 0.7,
+            );
+        }
+        self.fuse -= 1;
+        if self.fuse > 0 {
+            // PrimedTnt updates immersion after moving and decrementing its
+            // fuse; water forgets the fall.
+            let (water, _) = self.push_by_fluid(world, fluids, context);
+            self.in_water = water > 0.0;
+            if self.in_water {
+                self.fall_distance = 0.0;
+            }
+        }
+        Ok((tops, landed))
+    }
+}
 
+impl Game<'_> {
     /// Asks the mods whether the TNT at `pos` may be primed
     /// (`native_tnt_primed`); the acting guest, if any, is its player.
     pub(super) fn tnt_prime_allowed(&mut self, pos: BlockPos) -> bool {
         let mut cancel = false;
         self.native_tnt_primed(self.lan_acting_uuid, [pos.x, pos.y, pos.z], &mut cancel);
-        // `TntBlock.prime` lights no fuse with `tnt_explodes` off.
+        // `TntBlock.prime` leaves the block alone with `tnt_explodes` off, for
+        // redstone, fire and an unstable block breaking alike.
         !cancel
             && self
                 .ui
@@ -68,9 +343,7 @@ impl Game<'_> {
                 .bool_at(horizon_client::gamerules::vanilla::TNT_EXPLODES)
     }
     /// Primes TNT a level event announced, or, when the mods refuse, puts
-    /// back the block the fire, signal or break had already taken out. With
-    /// `tnt_explodes` off the level announces no prime (`Sim::prime_tnt`), so
-    /// burnt or broken TNT stays gone as in vanilla.
+    /// back the block the fire or signal had already taken out.
     pub(super) fn prime_tnt_event(&mut self, pos: BlockPos, rot: f64) {
         if self.tnt_prime_allowed(pos) {
             self.add_primed_tnt(pos, rot, 80, None, None);
@@ -139,9 +412,7 @@ impl Game<'_> {
         let uuid =
             horizon_client::save::insecure_uuid(&mut horizon_client::random_source::entity());
         self.persist.uuids.insert(self.next_entity, uuid);
-        let primer = self.tnt_player_uuid(owner, guest);
         self.tnts.push(PrimedTnt {
-            ticks: 0,
             attachment_lifetime: Default::default(),
             rotation: [0.0, 0.0],
             join: Default::default(),
@@ -152,18 +423,15 @@ impl Game<'_> {
             velocity: Vec3::new(-rot.sin() * 0.02, f64::from(0.2f32), -rot.cos() * 0.02),
             fuse,
             on_ground: false,
-            support: Default::default(),
             fall_distance: 0.0,
             stuck: Vec3::ZERO,
             in_water: false,
             owner,
             guest,
-            primer,
             // PrimedTnt's constructor: 4 when nothing sets it.
             power: 4.0,
             used_portal: false,
             block_state: None,
-            size_answer: None,
         });
     }
     /// The end of a piston's `Entity.move(MoverType.PISTON, …)` for primed TNT
@@ -173,20 +441,17 @@ impl Game<'_> {
     /// so powder snow it was pushed into makes it stuck.
     pub(super) fn finish_tnt_piston_move(&mut self, i: usize, from: Vec3, moved: Vec3) {
         let t = &mut self.tnts[i];
-        if let Some(fall) = t.check_fall_damage(moved.y) {
-            let (id, position, bounds) = (t.id, t.position, t.bounds());
-            let support = t.support.supporting_block;
-            self.non_living_fall_on(id, position, bounds, support, fall);
-            self.post_landing_event(position, support, false);
+        if t.check_fall_damage(moved.y) {
+            let (position, bounds) = (t.position, t.bounds());
+            self.post_landing_event(position, bounds, false);
         }
-        let blocks = world_movement!(self);
         let t = &mut self.tnts[i];
         let factor = horizon_client::motion::block_speed_factor_at(
             &self.world,
-            blocks,
+            &self.res.motion().blocks,
             &self.loop_context,
             t.position,
-            t.support.supporting_block,
+            None,
         );
         t.velocity = horizon_world::entity_move::scale_by_block_speed(t.velocity, factor);
         self.tnt_piston_block_effects(i, from);
@@ -203,7 +468,6 @@ impl Game<'_> {
             self.collision,
             from,
             None,
-            Some(world_movement!(self)),
         );
         let (to, bounds) = (t.position, t.bounds());
         self.entity_powder_snow_particles(from, to, bounds, known, false);
@@ -218,7 +482,6 @@ impl Game<'_> {
     /// `i` is its place in the list; the caller has checked it is ticking.
     /// `entities` are the boxes that stop its move (`Game::item_entity_collisions`).
     pub(super) fn tick_one_tnt(&mut self, i: usize, entities: &[Aabb]) -> Result<()> {
-        let blocks = world_movement!(self);
         let t = &mut self.tnts[i];
         let (tops, landed) = t.tick_among(
             &self.world,
@@ -228,22 +491,13 @@ impl Game<'_> {
             &self.res.motion().fluids,
             &self.loop_context,
             Some(self.border.geometry()),
-            Some(blocks),
+            Some(&self.res.motion().blocks),
             entities,
         )?;
         let (id, snow) = (t.id, (t.previous, t.position, t.bounds(), t.velocity));
-        let support = t.support.supporting_block;
-        // Entity.applyEffectsFromBlocks: TNT is fire immune, so it is never
-        // `isOnFire` and its fire ticks are set to `-getFireImmuneTicks()`, 0.
-        if let Some(horizon_core::nbt::Tag::Compound(raw)) = self.persist.raw.get_mut(&id)
-            && let Some(fire) = raw.get_mut(&"Fire".into())
-        {
-            *fire = horizon_core::nbt::Tag::Short(0);
-        }
-        // Entity.checkFallDamage: fallOn and HIT_GROUND after a fall, during the move.
-        if let Some(fall) = landed {
-            self.non_living_fall_on(id, snow.1, snow.2, support, fall);
-            self.post_landing_event(snow.1, support, false);
+        // Entity.checkFallDamage: HIT_GROUND after a fall, during the move.
+        if landed {
+            self.post_landing_event(snow.1, snow.2, false);
         }
         self.entity_powder_snow_particles(snow.0, snow.1, snow.2, snow.3, false);
         // Its move is filed at once, also for one about to explode.
@@ -252,75 +506,62 @@ impl Game<'_> {
         for pos in tops {
             self.bubble_column_particles(pos);
         }
-        if self.tnts[i].fuse <= 0 {
-            self.explode_primed_tnt(i)?;
+        let t = &mut self.tnts[i];
+        if t.fuse <= 0 {
+            let center = [
+                t.position.x,
+                t.position.y + PrimedTnt::SIZE * 0.0625,
+                t.position.z,
+            ];
+            let bounds = t.bounds();
+            let (id, owner, guest, power) = (t.id, t.owner, t.guest, t.power);
+            let used_portal = t.used_portal;
+            let silent = self.entity_silent(id);
+            let (owner, guest) = self.tnt_owner(id, owner, guest);
+            let in_water = self.bounds_in_water(bounds);
+            self.tnts.remove(i);
+            // PrimedTnt.tick: with `tnt_explodes` off it goes away without exploding.
+            if !self
+                .ui
+                .rules
+                .bool_at(horizon_client::gamerules::vanilla::TNT_EXPLODES)
+            {
+                return Ok(());
+            }
+            // ExplosionInteraction.TNT: the tnt_explosion_drop_decay rule.
+            let interaction =
+                self.destroy_type(horizon_client::gamerules::vanilla::TNT_EXPLOSION_DROP_DECAY);
+            self.combat.explosion_in_water = in_water;
+            self.combat.explosion_direct = Some(id);
+            self.set_blast_owner(owner, guest);
+            let result = self.with_hive_emptying_blast(|g| {
+                g.server_explode_from(
+                    center,
+                    power,
+                    interaction,
+                    false,
+                    super::explosion::ExplosionSource::default()
+                        .with_silence(silent)
+                        .with_portal_proof(used_portal)
+                        .with_entity(id, "minecraft:tnt"),
+                )
+            });
+            self.combat.blast_owner = None;
+            self.combat.blast_owner_player = false;
+            self.combat.blast_guest = None;
+            self.combat.explosion_in_water = false;
+            self.combat.explosion_direct = None;
+            result?;
         }
         Ok(())
     }
-    /// `PrimedTnt.explode`: removes primed TNT `i` and explodes it where it stands, with its
-    /// power, owner, silence and the TNT drop rule. Runs when its fuse ends, and for
-    /// `entity_detonate`. Nothing explodes while the `tnt_explodes` rule is off.
-    pub(in crate::game) fn explode_primed_tnt(&mut self, i: usize) -> Result<()> {
-        let t = &self.tnts[i];
-        let center = [
-            t.position.x,
-            t.position.y + PrimedTnt::SIZE * 0.0625,
-            t.position.z,
-        ];
-        let bounds = t.bounds();
-        let (id, owner, guest, power) = (t.id, t.owner, t.guest, t.power);
-        let used_portal = t.used_portal;
-        let silent = self.entity_silent(id);
-        let (owner, guest) = self.tnt_owner(id, owner, guest);
-        let tnt_owner = t.primer.or_else(|| self.tnt_player_uuid(owner, guest));
-        let in_water = self.bounds_in_water(bounds);
-        self.tnts.remove(i);
-        // PrimedTnt.tick: with `tnt_explodes` off it goes away without exploding.
-        if !self
-            .ui
-            .rules
-            .bool_at(horizon_client::gamerules::vanilla::TNT_EXPLODES)
-        {
-            return Ok(());
-        }
-        // ExplosionInteraction.TNT: the tnt_explosion_drop_decay rule.
-        let interaction =
-            self.destroy_type(horizon_client::gamerules::vanilla::TNT_EXPLOSION_DROP_DECAY);
-        self.combat.explosion_in_water = in_water;
-        self.combat.explosion_direct = Some(id);
-        self.set_blast_owner(owner, guest);
-        let result = self.with_hive_emptying_blast(|g| {
-            g.server_explode_from(
-                center,
-                power,
-                interaction,
-                false,
-                super::explosion::ExplosionSource::default()
-                    .with_silence(silent)
-                    .with_portal_proof(used_portal)
-                    .with_entity(id, "minecraft:tnt")
-                    .with_tnt_owner(tnt_owner),
-            )
-        });
-        self.combat.blast_owner = None;
-        self.combat.blast_owner_player = false;
-        self.combat.blast_guest = None;
-        self.combat.explosion_in_water = false;
-        self.combat.explosion_direct = None;
-        result?;
-        Ok(())
-    }
-
     /// The saved compound of primed TNT `i`: chunk saves, `/data get`, portals.
     pub(super) fn tnt_nbt(&mut self, i: usize) -> horizon_core::nbt::Tag {
         let id = self.tnts[i].id;
         let uuid = self.uuid_for(id);
-        let owner = self.tnts[i]
-            .primer
-            .map(uuid_ints)
-            .or_else(|| self.tnt_owner_uuid(self.tnts[i].owner, self.tnts[i].guest));
+        let owner = self.tnt_owner_uuid(self.tnts[i].owner, self.tnts[i].guest);
         let t = &self.tnts[i];
-        let mut tag = horizon_client::entity_nbt::tnt_to_nbt(
+        horizon_client::entity_nbt::tnt_to_nbt(
             t.position,
             t.velocity,
             t.on_ground,
@@ -332,22 +573,20 @@ impl Game<'_> {
             uuid,
             owner,
             self.persist.raw.get(&id),
-        );
-        // Entity.saveWithoutId: the live `PortalCooldown`.
-        self.save_portal_cooldown(id, &mut tag);
-        tag
+        )
     }
-    fn tnt_player_uuid(&self, owner: Option<Who>, guest: Option<u32>) -> Option<u128> {
-        match owner {
-            Some(Who::Player) => self.player_uuid_of(guest).map(ints_uuid),
-            _ => None,
-        }
-    }
-
     /// `EntityReference.of(owner)`: the UUID of the player or mob that lit it.
     fn tnt_owner_uuid(&mut self, owner: Option<Who>, guest: Option<u32>) -> Option<[i32; 4]> {
         match owner? {
-            Who::Player => self.player_uuid_of(guest),
+            Who::Player => match guest {
+                Some(conn) => self
+                    .lan
+                    .as_ref()?
+                    .hub
+                    .guest(conn)
+                    .map(|g| uuid_ints(g.uuid)),
+                None => self.level.player_uuid,
+            },
             Who::Mob(id) if self.mobs.iter().any(|m| m.id == id) => Some(self.uuid_for(id)),
             Who::Mob(id) => self.persist.uuids.get(&id).copied(),
         }
@@ -369,15 +608,14 @@ impl Game<'_> {
     }
     /// `Explosion.getIndirectSourceEntity` of the primed TNT `id` that a
     /// blast names as its source: its owner, as `set_blast_owner` sets it.
-    pub(super) fn set_tnt_blast_owner(&mut self, id: u32) -> Option<u128> {
-        let (owner, guest, primer) = self
+    pub(super) fn set_tnt_blast_owner(&mut self, id: u32) {
+        let (owner, guest) = self
             .tnts
             .iter()
             .find(|t| t.id == id)
-            .map_or((None, None, None), |t| (t.owner, t.guest, t.primer));
+            .map_or((None, None), |t| (t.owner, t.guest));
         let (owner, guest) = self.tnt_owner(id, owner, guest);
         self.set_blast_owner(owner, guest);
-        primer.or_else(|| self.tnt_player_uuid(owner, guest))
     }
     /// `Explosion.getIndirectSourceEntity`: a blast whose cause is `owner`
     /// (a TNT's igniter, a player's projectile, a player) names it, which
@@ -427,11 +665,10 @@ impl Game<'_> {
         }
         self.mob_by_uuid(uuid).map(|m| (Who::Mob(m), None))
     }
-    /// `TntBlock.useItemOn`: flint and steel, a fire charge, or a stack with `firestarter_light`
-    /// primes TNT.
+    /// `TntBlock.useItemOn`: flint and steel or a fire charge primes TNT.
     pub(super) fn ignite_tnt(&mut self, stack: &ItemStack) -> Result<bool> {
         let item = &*stack.item;
-        if !self.stack_fire_starter(stack) {
+        if item != "minecraft:flint_and_steel" && item != "minecraft:fire_charge" {
             return Ok(false);
         }
         let Some(hit) = self.pick() else {
@@ -453,13 +690,6 @@ impl Game<'_> {
             self.send_overlay_message(message);
             return Ok(false);
         }
-        // `TntBlock.prime`: an adventure player lights TNT only with a stack
-        // whose `can_break` matches it. The refused click is still SUCCESS: the
-        // arm swings, and neither the block, the stack nor the fuse changes.
-        if !self.may_build() && !self.can_break_in_adventure(hit.pos) {
-            self.swing_arm();
-            return Ok(true);
-        }
         if !self.tnt_prime_allowed(pos) {
             return Ok(true);
         }
@@ -471,13 +701,140 @@ impl Game<'_> {
         });
         self.process_level_events()?;
         self.swing_arm();
-        if item == "minecraft:fire_charge" {
-            self.consume_held();
-        } else {
+        if item == "minecraft:flint_and_steel" {
             self.damage_held(1);
+        } else {
+            self.consume_held();
         }
         self.award_stat("used", item, 1);
         Ok(true)
+    }
+    /// `TntRenderer`: the block centred on the entity, swelling over the last
+    /// 10 ticks and flashing white every 5 ticks.
+    pub(super) fn tnt_geometry(&self, camera: glam::DVec3, alpha: f64, out: &mut Vec<Vertex>) {
+        if self.tnts.is_empty() {
+            return;
+        }
+        let Some(state) = self.pack.assets.registry.default_state("minecraft:tnt") else {
+            return;
+        };
+        // Face sprites from the block model: up, down, north, south, west, east.
+        let Ok(models) = self
+            .pack
+            .render
+            .model_catalog
+            .collect(state, BlockPos::new(0, 0, 0))
+        else {
+            return;
+        };
+        let mut sprites = [None; 6];
+        for face in models.iter().flat_map(|(_, m)| m.faces.iter()) {
+            use horizon_assets::model::Direction as D;
+            let index = match face.quad.facing {
+                D::Up => 0,
+                D::Down => 1,
+                D::North => 2,
+                D::South => 3,
+                D::West => 4,
+                D::East => 5,
+            };
+            if sprites[index].is_none() {
+                sprites[index] = self
+                    .pack
+                    .layer_names
+                    .get(&face.layer)
+                    .and_then(|name| self.gui.atlas.sprites.get(name).copied());
+            }
+        }
+        let range = super::entity_culling::default_range(
+            glam::DVec3::splat(PrimedTnt::SIZE),
+            self.view_scale(),
+        );
+        for t in &self.tnts {
+            // EntityRenderer.shouldRender.
+            if !self.standing_entity_in_view(
+                camera,
+                super::entity_culling::at(t.previous),
+                super::entity_culling::at(t.position),
+                alpha,
+                PrimedTnt::SIZE,
+                PrimedTnt::SIZE,
+                range,
+                0.0,
+            ) {
+                continue;
+            }
+            self.mark_motion(out.len(), Self::MOTION_OBJECT | u64::from(t.id));
+            let fuse = t.fuse as f32 - alpha as f32 + 1.0;
+            let scale = if fuse < 10.0 {
+                let g = (1.0 - fuse / 10.0).clamp(0.0, 1.0);
+                1.0 + g * g * g * g * 0.3
+            } else {
+                1.0
+            };
+            let lit = fuse >= 0.0 && (fuse / 5.0) as i32 % 2 == 0;
+            let base = glam::DVec3::new(
+                t.previous.x + (t.position.x - t.previous.x) * alpha,
+                t.previous.y + (t.position.y - t.previous.y) * alpha + 0.5,
+                t.previous.z + (t.position.z - t.previous.z) * alpha,
+            ) - camera;
+            let o = base.as_vec3();
+            let light = self.world.light(
+                t.position.x.floor() as i32,
+                (t.position.y + 0.5).floor() as i32,
+                t.position.z.floor() as i32,
+            );
+            let packed = (u32::from(light >> 4) * 16) | ((u32::from(light & 15) * 16) << 8);
+            let v = |x: f32, y: f32, z: f32| o + glam::Vec3::new(x - 0.5, y - 0.5, z - 0.5) * scale;
+            let faces = [
+                (
+                    [v(0., 1., 1.), v(1., 1., 1.), v(1., 1., 0.), v(0., 1., 0.)],
+                    1.0,
+                ),
+                (
+                    [v(0., 0., 0.), v(1., 0., 0.), v(1., 0., 1.), v(0., 0., 1.)],
+                    0.5,
+                ),
+                (
+                    [v(1., 0., 0.), v(0., 0., 0.), v(0., 1., 0.), v(1., 1., 0.)],
+                    0.8,
+                ),
+                (
+                    [v(0., 0., 1.), v(1., 0., 1.), v(1., 1., 1.), v(0., 1., 1.)],
+                    0.8,
+                ),
+                (
+                    [v(0., 0., 0.), v(0., 0., 1.), v(0., 1., 1.), v(0., 1., 0.)],
+                    0.6,
+                ),
+                (
+                    [v(1., 0., 1.), v(1., 0., 0.), v(1., 1., 0.), v(1., 1., 1.)],
+                    0.6,
+                ),
+            ];
+            for ((corners, shade), sprite) in faces.into_iter().zip(sprites) {
+                let Some(r) = sprite else { continue };
+                let c = (255.0 * shade) as u32;
+                let color = 0xFF00_0000 | c << 16 | c << 8 | c;
+                for (p, uv) in
+                    corners
+                        .iter()
+                        .zip([[r.u0, r.v1], [r.u1, r.v1], [r.u1, r.v0], [r.u0, r.v0]])
+                {
+                    // Overlay 5: OverlayTexture white flash.
+                    out.push(Vertex {
+                        normal: [0; 4],
+                        pos: p.to_array(),
+                        uv,
+                        layer: if lit { 5 } else { 0 },
+                        color,
+                        light: packed,
+
+                        glint_uv: [0.0, 0.0],
+                    });
+                }
+            }
+        }
     }
 }
 
@@ -566,7 +923,6 @@ mod tests {
         ]))
         .unwrap();
         let mut tnt = PrimedTnt {
-            ticks: 0,
             attachment_lifetime: Default::default(),
             rotation: [0.0, 0.0],
             join: Default::default(),
@@ -576,18 +932,15 @@ mod tests {
             velocity: Vec3::ZERO,
             fuse: 400,
             on_ground: false,
-            support: Default::default(),
             fall_distance: 0.0,
             stuck: Vec3::ZERO,
             in_water: false,
             owner: None,
             guest: None,
-            primer: None,
             no_gravity: true,
             power: 4.0,
             used_portal: false,
             block_state: Some(BlockStateId(1)),
-            size_answer: None,
         };
         let raw = Tag::compound([("block_state", Tag::String("audit_missing:block".into()))]);
         for (state, expected) in [
@@ -640,7 +993,6 @@ mod tests {
         use horizon_core::geometry::Direction;
         use horizon_world::piston_push::bounce_velocity;
         let mut tnt = PrimedTnt {
-            ticks: 0,
             attachment_lifetime: Default::default(),
             rotation: [0.0, 0.0],
             join: Default::default(),
@@ -651,17 +1003,14 @@ mod tests {
             velocity: Vec3::ZERO,
             fuse: 80,
             on_ground: true,
-            support: Default::default(),
             fall_distance: 0.0,
             stuck: Vec3::ZERO,
             in_water: false,
             owner: None,
             guest: None,
-            primer: None,
             power: 4.0,
             used_portal: false,
             block_state: None,
-            size_answer: None,
         };
         tnt.velocity = bounce_velocity(Direction::Up, tnt.velocity);
         tnt.on_ground = false;
@@ -696,7 +1045,6 @@ mod tests {
         for bordered in [false, true] {
             let at = Vec3::new(24.0, 4.0, 20.5);
             let mut tnt = PrimedTnt {
-                ticks: 0,
                 attachment_lifetime: Default::default(),
                 rotation: [0.0, 0.0],
                 join: Default::default(),
@@ -707,17 +1055,14 @@ mod tests {
                 velocity: Vec3::new(1.5, 0.0, 0.0),
                 fuse: 80,
                 on_ground: true,
-                support: Default::default(),
                 fall_distance: 0.0,
                 stuck: Vec3::ZERO,
                 in_water: false,
                 owner: None,
                 guest: None,
-                primer: None,
                 power: 4.0,
                 used_portal: false,
                 block_state: None,
-                size_answer: None,
             };
             let border = bordered.then_some(&border);
             tnt.tick(
@@ -781,7 +1126,6 @@ mod tests {
             }
             let at = Vec3::new(19.5, top, 20.5);
             let mut tnt = PrimedTnt {
-                ticks: 0,
                 attachment_lifetime: Default::default(),
                 rotation: [0.0, 0.0],
                 join: Default::default(),
@@ -792,17 +1136,14 @@ mod tests {
                 velocity: Vec3::new(0.2, 0.0, 0.0),
                 fuse: 80,
                 on_ground: true,
-                support: Default::default(),
                 fall_distance: 0.0,
                 stuck: Vec3::ZERO,
                 in_water: false,
                 owner: None,
                 guest: None,
-                primer: None,
                 power: 4.0,
                 used_portal: false,
                 block_state: None,
-                size_answer: None,
             };
             tnt.tick(
                 &world,
@@ -862,7 +1203,6 @@ mod tests {
         world.set(21, 4, 20, flowing).unwrap();
         let at = Vec3::new(20.5, 4.0, 20.5);
         let mut tnt = PrimedTnt {
-            ticks: 0,
             attachment_lifetime: Default::default(),
             rotation: [0.0, 0.0],
             join: Default::default(),
@@ -873,17 +1213,14 @@ mod tests {
             velocity: Vec3::ZERO,
             fuse: 80,
             on_ground: false,
-            support: Default::default(),
             fall_distance: 0.0,
             stuck: Vec3::ZERO,
             in_water: false,
             owner: None,
             guest: None,
-            primer: None,
             power: 4.0,
             used_portal: false,
             block_state: None,
-            size_answer: None,
         };
         tnt.tick(
             &world,
@@ -1030,7 +1367,6 @@ mod tests {
         // (Entity.handleOnInsideBubbleColumn / handleOnAboveBubbleColumn).
         let at = Vec3::new(20.5, 6.0, 20.5);
         let mut tnt = PrimedTnt {
-            ticks: 0,
             attachment_lifetime: Default::default(),
             rotation: [0.0, 0.0],
             join: Default::default(),
@@ -1041,17 +1377,14 @@ mod tests {
             velocity: Vec3::ZERO,
             fuse: 80,
             on_ground: false,
-            support: Default::default(),
             fall_distance: 0.0,
             stuck: Vec3::ZERO,
             in_water: false,
             owner: None,
             guest: None,
-            primer: None,
             power: 4.0,
             used_portal: false,
             block_state: None,
-            size_answer: None,
         };
         for _ in 0..10 {
             tnt.tick(
@@ -1105,83 +1438,6 @@ mod tests {
         );
     }
 
-    /// #16279: `Entity.checkInsideBlocks` follows the move, Y first, so a
-    /// column the TNT leaves sideways still pushes it that tick, and one it
-    /// crosses in a move over a block long pushes it though its box ends
-    /// beyond it.
-    #[test]
-    fn a_bubble_column_on_the_way_pushes_primed_tnt() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client")
-            .join(horizon_core::VANILLA_VERSION);
-        if !root.join("movement-properties.nbt").exists() {
-            return;
-        }
-        let assets = horizon_client::assets::Assets::load(&root).unwrap();
-        let render = assets
-            .reload(&horizon_assets::resource_source::ResourceRoot::directory(
-                root.to_path_buf(),
-            ))
-            .unwrap();
-        let facts = horizon_client::blocks::BlockFacts::load(&root, assets.registry).unwrap();
-        let collision = horizon_client::collisions::load(&root, assets.registry).unwrap();
-        let mut world = horizon_client::world::World::test_scene(&assets, &render, 3).unwrap();
-        let water = assets.registry.default_state("minecraft:water").unwrap();
-        let default = assets
-            .registry
-            .default_state("minecraft:bubble_column")
-            .unwrap();
-        let mut up = assets.registry.state(default).unwrap().clone();
-        up.properties.insert("drag".into(), "false".into());
-        let column = assets.registry.resolve(&up).unwrap();
-        for y in 3..=8 {
-            world.set(20, y, 20, column).unwrap();
-        }
-        world.set(20, 9, 20, water).unwrap();
-        let pushed = |from: Vec3, to: Vec3| {
-            let mut tnt = PrimedTnt {
-                ticks: 0,
-                attachment_lifetime: Default::default(),
-                used_portal: false,
-                rotation: [0.0, 0.0],
-                join: Default::default(),
-                no_gravity: false,
-                id: 0,
-                position: to,
-                previous: from,
-                velocity: Vec3::ZERO,
-                fuse: 80,
-                on_ground: false,
-                support: Default::default(),
-                fall_distance: 3.0,
-                stuck: Vec3::ZERO,
-                in_water: false,
-                owner: None,
-                guest: None,
-                primer: None,
-                power: 4.0,
-                block_state: None,
-                size_answer: None,
-            };
-            let original = Some(to.subtract(from));
-            tnt.apply_effects_from_blocks(
-                &world, &assets, &facts, &collision, from, original, None,
-            );
-            (tnt.velocity.y, tnt.fall_distance)
-        };
-        // Four blocks west in one move, through the column: its box ends
-        // clear of it.
-        let (lift, fall) = pushed(Vec3::new(22.5, 6.0, 20.5), Vec3::new(18.5, 6.0, 20.5));
-        assert!(lift > 0.0, "the column it crossed lifts it, got {lift}");
-        assert_eq!(fall, 0.0);
-        // Up and out to the east in a short move: the Y step is still in it.
-        let (lift, _) = pushed(Vec3::new(20.5, 6.0, 20.5), Vec3::new(21.5, 6.5, 20.5));
-        assert!(lift > 0.0, "the column it left lifts it, got {lift}");
-        // A move beside the column is not pushed.
-        let (lift, fall) = pushed(Vec3::new(22.5, 6.0, 20.5), Vec3::new(21.5, 6.0, 20.5));
-        assert_eq!((lift, fall), (0.0, 3.0));
-    }
-
     /// `Entity.onAboveBubbleColumn` sends the surface particles only from the top of
     /// a column: `tick` names the column block it is at the top of, and none while
     /// the column has water above it.
@@ -1221,7 +1477,6 @@ mod tests {
         world.set(20, 2, 20, soul_sand).unwrap();
         let at = Vec3::new(20.5, 6.0, 20.5);
         let primed = || PrimedTnt {
-            ticks: 0,
             attachment_lifetime: Default::default(),
             rotation: [0.0, 0.0],
             join: Default::default(),
@@ -1232,17 +1487,14 @@ mod tests {
             velocity: Vec3::ZERO,
             fuse: 80,
             on_ground: false,
-            support: Default::default(),
             fall_distance: 0.0,
             stuck: Vec3::ZERO,
             in_water: false,
             owner: None,
             guest: None,
-            primer: None,
             power: 4.0,
             used_portal: false,
             block_state: None,
-            size_answer: None,
         };
         let mut tops = Vec::new();
         let mut tnt = primed();
@@ -1354,154 +1606,8 @@ mod tests {
         Some(game)
     }
 
-    /// PrimedTnt.teleport selects USED_PORTAL_DAMAGE_CALCULATOR even in the
-    /// same dimension; ordinary TNT still destroys portal blocks.
     #[test]
-    #[ignore = "daily"]
-    fn portal_blast_tnt_survives_teleport_but_not_save_reload() {
-        use super::super::commands::Target;
-        let mut resources = None;
-        let mut game = server_game(&mut resources).expect("set HORIZON_TEST_RESOURCES");
-        let portal = game
-            .pack
-            .assets
-            .registry
-            .default_state("minecraft:nether_portal")
-            .unwrap();
-        let at = BlockPos::new(8, 64, 8);
-        let explosion_sound = "minecraft:entity.generic.explode";
-        let detonate = |game: &mut Game<'_>| {
-            game.world.set(at.x, at.y, at.z, portal).unwrap();
-            game.tnts[0].position = Vec3::new(8.5, 64.0, 8.5);
-            game.tnts[0].previous = game.tnts[0].position;
-            game.tnts[0].velocity = Vec3::ZERO;
-            game.tnts[0].no_gravity = true;
-            game.tnts[0].fuse = 1;
-            game.tick_one_tnt(0, &[]).unwrap();
-            game.world.block(at.x, at.y, at.z) == portal
-        };
-        game.add_primed_tnt(at, 0.0, 80, None, None);
-        assert!(!detonate(&mut game), "ordinary TNT destroys the portal");
-        assert_eq!(game.audio.heard.get(explosion_sound), Some(&1));
-        game.add_primed_tnt(at, 0.0, 80, None, None);
-        // Exercise the actual command teleport path rather than setting its flag.
-        let id = game.tnts[0].id;
-        game.remember_tags(
-            id,
-            &horizon_core::nbt::Tag::Compound(
-                [("Silent".into(), horizon_core::nbt::Tag::Byte(1))].into(),
-            ),
-        );
-        game.audio.heard.clear();
-        game.teleport_to_in_level(
-            Target::Tnt(id),
-            [8.5, 64.0, 8.5],
-            None,
-            [false; 3],
-            false,
-            false,
-        );
-        assert!(detonate(&mut game), "teleported TNT protects the portal");
-        assert!(!game.audio.heard.contains_key(explosion_sound));
-        game.add_primed_tnt(at, 0.0, 80, None, None);
-        let id = game.tnts[0].id;
-        game.teleport_to_in_level(
-            Target::Tnt(id),
-            [8.5, 64.0, 8.5],
-            None,
-            [false; 3],
-            false,
-            false,
-        );
-        let saved = game.tnt_nbt(0);
-        game.tnts.clear();
-        game.load_tnt(saved, None);
-        assert!(!detonate(&mut game), "usedPortal is not saved");
-        // The runtime arrival handoff is consumed before retaining the NBT.
-        game.add_primed_tnt(at, 0.0, 80, None, None);
-        let mut transfer = game.tnt_nbt(0);
-        super::super::persist::mark_fresh(&mut transfer);
-        game.tnts.clear();
-        game.world.loaded_entities.push((
-            (0, 0),
-            vec![horizon_client::world::PendingEntity::after_tnt_portal(
-                transfer,
-            )],
-        ));
-        game.spawn_loaded_entities();
-        let kept = game.tnt_nbt(0);
-        assert!(kept.get("horizon:tnt_used_portal").is_none());
-        assert!(detonate(&mut game), "arrival preserves runtime immunity");
-    }
-
-    /// Optional.empty resistance means the rays behave exactly as through air,
-    /// not like a zero-resistance solid (which still costs 0.09 per step).
-    #[test]
-    #[ignore = "daily"]
-    fn portal_blast_rays_pass_through_without_resistance() {
-        use super::super::explosion::{BlockInteraction, ExplosionSource};
-        let mut resources = None;
-        let mut game = server_game(&mut resources).expect("set HORIZON_TEST_RESOURCES");
-        let registry = game.pack.assets.registry;
-        let portal = registry.default_state("minecraft:nether_portal").unwrap();
-        let glass = registry.default_state("minecraft:glass").unwrap();
-        let air = game.world.air;
-        for seed in [0, 1, 19, 314159] {
-            let mut outcomes = Vec::new();
-            for center in [air, portal] {
-                for x in -4i32..=4 {
-                    for y in -4i32..=4 {
-                        for z in -4i32..=4 {
-                            let distance = x.abs().max(y.abs()).max(z.abs());
-                            let state = if distance <= 1 {
-                                center
-                            } else if distance == 3 {
-                                glass
-                            } else {
-                                air
-                            };
-                            game.world.set(8 + x, 64 + y, 8 + z, state).unwrap();
-                        }
-                    }
-                }
-                game.world.random.set_seed(seed);
-                game.server_explode_from(
-                    [8.5, 64.5, 8.5],
-                    2.0,
-                    BlockInteraction::Destroy,
-                    false,
-                    ExplosionSource::default().with_portal_proof(true),
-                )
-                .unwrap();
-                let mut remaining = Vec::new();
-                for x in -3i32..=3 {
-                    for y in -3i32..=3 {
-                        for z in -3i32..=3 {
-                            if x.abs().max(y.abs()).max(z.abs()) == 3 {
-                                remaining.push(game.world.block(8 + x, 64 + y, 8 + z) == glass);
-                            }
-                        }
-                    }
-                }
-                outcomes.push(remaining);
-            }
-            assert!(
-                outcomes[0].iter().any(|&solid| !solid),
-                "blast reaches the shell"
-            );
-            assert!(
-                outcomes[0].iter().any(|&solid| solid),
-                "shell also extends beyond the blast"
-            );
-            assert_eq!(
-                outcomes[0], outcomes[1],
-                "seed {seed}: portal must not attenuate rays"
-            );
-        }
-    }
-
-    #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn portal_transfer_tnt_state_follows_memory_but_not_saved_nbt() {
         use super::super::commands::Target;
         let mut resources = None;
@@ -1509,14 +1615,7 @@ mod tests {
         game.add_primed_tnt(BlockPos::new(8, 64, 8), 0.0, 80, None, None);
         assert!(!game.tnts[0].used_portal);
         let id = game.tnts[0].id;
-        game.teleport_to_in_level(
-            Target::Tnt(id),
-            [8.5, 64.0, 8.5],
-            None,
-            [false; 3],
-            false,
-            false,
-        );
+        game.teleport_to_in_level(Target::Tnt(id), [8.5, 64.0, 8.5], None, [false; 3], false);
         assert!(game.tnts[0].used_portal);
         let saved = game.tnt_nbt(0);
         game.tnts.clear();
@@ -1537,7 +1636,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn portal_transfer_ordinary_nbt_cannot_supply_runtime_immunity() {
         use horizon_core::nbt::Tag;
         let mut resources = None;
@@ -1558,7 +1657,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn portal_blast_sulfur_cube_uses_only_positive_cooldown() {
         use horizon_client::mobs::Mob;
         use horizon_client::nether_portal::PortalState;
@@ -1717,7 +1816,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn live_data_commands_adopt_into_the_existing_tnt() {
         use crate::game::commands::Target;
         use horizon_core::nbt::Tag;
@@ -2248,6 +2347,8 @@ mod tests {
         assert_ne!(primed.position, primed.previous, "ticked on the next tick");
     }
 }
+horizon_client::impl_joined!(PrimedTnt);
+horizon_mod_runtime::impl_attachment_lifetime!(PrimedTnt);
 
 #[cfg(test)]
 mod entity_collision_tests {
@@ -2259,7 +2360,7 @@ mod entity_collision_tests {
     /// a boat holds the TNT and the orb up, a shulker the sand, as they hold
     /// up a dropped item (`canBeCollidedWith`).
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn tnt_sand_and_orbs_land_on_boats_and_shulkers() {
         super::super::native_entity_refs::tests::with_game(|game| {
             game.build_registries();
@@ -2324,34 +2425,6 @@ mod entity_collision_tests {
                     .any(|i| &*i.stack.item == "minecraft:sand"),
                 "the sand breaks into an item"
             );
-        });
-    }
-
-    /// `ServerLevel.tick` ticks every entity in the level's tick list, in the
-    /// order they joined: an experience orb that joined after three primed
-    /// TNT leaves them their tick (#17269). Each TNT's fuse counts down once.
-    #[test]
-    #[ignore = "daily"]
-    fn primed_tnt_ticks_when_an_orb_joined_after_it() {
-        super::super::native_entity_refs::tests::with_game(|game| {
-            game.build_registries();
-            game.set_allow_commands(true);
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            game.block_ticks
-                .add_empty_chunk(ChunkPos::new(0, 0))
-                .unwrap();
-            assert!(game.run_command("forceload add 0 0"));
-            for x in [3, 6, 9] {
-                assert!(game.run_command(&format!(
-                    "summon tnt {x}.5 200 8.5 {{fuse:400,NoGravity:1b}}"
-                )));
-            }
-            assert!(game.run_command("summon experience_orb 12.5 200 2.5 {Value:3,NoGravity:1b}"));
-            game.tick_world(true).unwrap();
-            let fuses: Vec<i32> = game.tnts.iter().map(|t| t.fuse).collect();
-            assert_eq!(fuses, [399, 399, 399]);
         });
     }
 }

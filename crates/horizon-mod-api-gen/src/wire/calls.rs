@@ -59,7 +59,6 @@ pub(super) fn rust_ty(types: &Types<'_>, ty: &Ty, ret: bool) -> String {
             let m = if *mutable { "mut " } else { "" };
             format!("&{lifetime}{m}dyn {}", trait_path(name))
         }
-        Ty::StrPairVisitor => "&mut dyn FnMut(&str, &str)".into(),
     }
 }
 
@@ -237,7 +236,6 @@ pub(super) fn guest(
             "Host" => "fn backend(&self) -> Option<crate::BackendRef<'_>> { Some(crate::BackendRef::of(self)) }\nfn capability_providers(&self) -> &'static dyn crate::CapabilityProviders { &Guest }\n",
             "ServerHost" => "fn backend_mut(&mut self) -> Option<crate::BackendMutRef<'_>> { Some(crate::BackendMutRef::of(self)) }\n",
             "ClientHost" => "fn client_backend_mut(&mut self) -> Option<crate::ClientBackendMutRef<'_>> { Some(crate::ClientBackendMutRef::of(self)) }\n",
-            "LevelHost" => "fn block_states(&self) -> crate::BlockStates<'_> { crate::BlockStates::of(self) }\n",
             _ => "",
         });
         for (id, m) in all
@@ -250,15 +248,7 @@ pub(super) fn guest(
             } else {
                 ""
             };
-            // A denied call is gated out of the trait on wasm: only a native guest build has it.
-            if super::WASM_DENIED
-                .iter()
-                .any(|(o, n, _)| *o == m.owner && *n == m.name)
-            {
-                out.push_str("#[cfg(not(target_arch = \"wasm32\"))]\n");
-            }
-            let name = super::names::import_name(types, m, false);
-            writeln!(out, "{}", import_body(types, m, id, &name, prefix)).unwrap();
+            writeln!(out, "{}", import_body(types, m, id, prefix)).unwrap();
         }
         for m in dropped.iter().filter(|m| {
             !exports().contains(&m.owner) && m.via.as_deref().unwrap_or(m.owner) == owner
@@ -266,7 +256,7 @@ pub(super) fn guest(
             // Frame accessors are local proxies, not absent capabilities. Their service
             // methods cross the wire and the engine owns the phase check there.
             if super::frame_accessor(m) {
-                writeln!(out, "{}", import_body(types, m, 0, "", "")).unwrap();
+                writeln!(out, "{}", import_body(types, m, 0, "")).unwrap();
                 continue;
             }
             // What the API keeps off wasm exists only on a native build of the guest.
@@ -296,14 +286,7 @@ pub(super) fn guest(
             .enumerate()
             .filter(|(_, m)| m.owner == *owner)
         {
-            let name = super::names::import_name(types, m, true);
-            out.push_str(&import_body(
-                types,
-                m,
-                all.len() + id,
-                &name,
-                "w.put(&self.0);",
-            ));
+            out.push_str(&import_body(types, m, all.len() + id, "w.put(&self.0);"));
         }
         out.push_str("}\n");
     }
@@ -403,8 +386,8 @@ pub(super) fn mutable_scalar(ty: &Ty) -> bool {
 /// The mod's body of import `id`: its arguments encoded, one crossing, the answer decoded. A
 /// frame object it returns is a local proxy; file capabilities retain their root selector.
 /// A handler it passes is kept under every trait it answers as and crosses as its id.
-fn import_body(types: &Types<'_>, m: &Method, id: usize, name: &str, prefix: &str) -> String {
-    let normal = uncached_import_body(types, m, id, name, prefix);
+fn import_body(types: &Types<'_>, m: &Method, id: usize, prefix: &str) -> String {
+    let normal = uncached_import_body(types, m, id, prefix);
     let cache = match m.name.as_str() {
         "entity_kind" => Some("cached_equip_kind(p0)"),
         "entity_position" => Some("cached_equip_position(p0)"),
@@ -426,15 +409,7 @@ fn import_body(types: &Types<'_>, m: &Method, id: usize, name: &str, prefix: &st
         normal
     }
 }
-/// On wasm the call goes through its own import, `name`; a native build of the guest (the
-/// tests' transport) sends the game's id instead.
-fn uncached_import_body(
-    types: &Types<'_>,
-    m: &Method,
-    id: usize,
-    name: &str,
-    prefix: &str,
-) -> String {
+fn uncached_import_body(types: &Types<'_>, m: &Method, id: usize, prefix: &str) -> String {
     let sig = rust_sig(types, m);
     let guest = "crate::wire::guest";
     if let Some((root, _, _)) = super::FILE_ROOTS
@@ -462,29 +437,17 @@ fn uncached_import_body(
             format!("&Guest as &dyn {}", trait_path(target))
         };
         return format!(
-            "{sig} {{ let w = {guest}::begin(); let r = host_import!({name:?}, {id}u32, w); let answer: Result<(), {error}> = r.take().expect(\"the host answered with an invalid frame-access result\"); answer.map(|()| {value}) }}"
+            "{sig} {{ let w = {guest}::begin(); let r = {guest}::host({id}u32, w); let answer: Result<(), {error}> = r.take().expect(\"the host answered with an invalid frame-access result\"); answer.map(|()| {value}) }}"
         );
     }
     let mut put = String::new();
     let mut back = Vec::new();
-    let mut visitor_param = None;
     for (i, (_, ty)) in m.params.iter().enumerate() {
         if mutable_scalar(ty) {
             back.push((i, held(types, ty).unwrap()));
         }
         match ty {
             Ty::Dyn(..) => {}
-            Ty::StrPairVisitor => {
-                if visitor_param.is_some()
-                    || !matches!(&m.ret, Ty::Result(ok, _) if **ok == Ty::Unit)
-                {
-                    return format!(
-                        "{sig} {{ {guest}::unsupported(\"{}::{}\") }}",
-                        m.owner, m.name
-                    );
-                }
-                visitor_param = Some(i);
-            }
             Ty::Handler(..) => put.push_str(&format!("w.put_owned(p{i});")),
             ty if has_frame(ty) || (matches!(ty, Ty::Ref(_, true)) && !mutable_scalar(ty)) => {
                 return format!(
@@ -540,15 +503,7 @@ fn uncached_import_body(
     } else {
         prefix.to_string()
     };
-    let take = if let Some(vi) = visitor_param {
-        let Ty::Result(_, err) = &m.ret else {
-            unreachable!("visitor_param requires Result<(), E>");
-        };
-        let err_ty = held_in(types, err, true).unwrap();
-        format!(
-            "let answer: Result<Vec<(String, String)>, {err_ty}> = r.take().expect(\"the host answered with a value of the wrong type\"); answer.map(|pairs| {{ for (k, v) in &pairs {{ p{vi}(k, v); }} }})"
-        )
-    } else if !back.is_empty() {
+    let take = if !back.is_empty() {
         let shape = back
             .iter()
             .map(|(_, t)| t.as_str())
@@ -572,7 +527,7 @@ fn uncached_import_body(
         )
     };
     format!(
-        "{sig} {{ let mut w = {guest}::begin(); {prefix} {put} let r = host_import!({name:?}, {id}u32, w); {take} }}"
+        "{sig} {{ let mut w = {guest}::begin(); {prefix} {put} let r = {guest}::host({id}u32, w); {take} }}"
     )
 }
 
@@ -594,7 +549,7 @@ fn held_in(types: &Types<'_>, ty: &Ty, statics: bool) -> Option<String> {
                     .join(",")
             )
         }
-        Ty::Dyn(..) | Ty::StrPairVisitor => return None,
+        Ty::Dyn(..) => return None,
         Ty::Handler(..) => rust_ty(types, ty, false),
         Ty::Tuple(items) => format!(
             "({},)",
@@ -684,7 +639,7 @@ pub(super) fn snapshot(types: &Types<'_>, ty: &Ty, place: &str) -> Option<String
         }
         Ty::Ref(t, _) => snapshot(types, t, &format!("*({place})"))?,
         Ty::Option(t) => format!(
-            "match &({place}) {{ Some(x) => {{ w.put(&crate::wire::OPTION_SOME); {} }}, None => w.put(&crate::wire::OPTION_NONE) }}",
+            "match &({place}) {{ Some(x) => {{ w.put(&1u8); {} }}, None => w.put(&0u8) }}",
             snapshot(types, t, "*x")?
         ),
         Ty::Array(t, _) => format!("for x in &({place}) {{ {} }}", snapshot(types, t, "*x")?),
@@ -780,23 +735,6 @@ pub(super) fn writeback_fields(
                     owned: rust_ty(types, &view.snapshot, false),
                     reference: false,
                     optional: false,
-                    view: true,
-                    append: false,
-                });
-            }
-            continue;
-        }
-        if let Ty::Option(t) = &f.ty
-            && let Ty::Named(d) = &**t
-            && let Some(view) = &types.defs[*d].view
-        {
-            if mutable && view.mutable {
-                own.push(Writeback {
-                    local,
-                    path: format!("{name}.{}", f.rust),
-                    owned: format!("Option<{}>", rust_ty(types, &view.snapshot, false)),
-                    reference: false,
-                    optional: true,
                     view: true,
                     append: false,
                 });
@@ -951,22 +889,6 @@ fn borrowed_prepared(
             let _ = send;
             continue;
         }
-        // Optional view fields (`Option<ModBlockEntityView<'_>>`) decode into a local `Option<Pointee>`.
-        if let Ty::Option(t) = &f.ty
-            && let Ty::Named(d) = &**t
-            && let Some(view) = &types.defs[*d].view
-        {
-            let pointee = rust_ty(types, &view.pointee, false);
-            writeln!(
-                read,
-                "let mut {local}_held: Option<{pointee}> = input.take()?; let {local} = {local}_held.as_{}().map({}::new);",
-                if view.mutable { "mut" } else { "ref" },
-                types.defs[*d].rust,
-            )
-            .unwrap();
-            build.push(format!("{}: {local}", f.rust));
-            continue;
-        }
         // Optional references to borrowed records need a local record before borrowing it.
         if let Ty::Option(t) = &f.ty
             && let Ty::Ref(inner, false) = &**t
@@ -992,16 +914,14 @@ fn borrowed_prepared(
     for leaf in writeback_fields(types, def, name, mutable)? {
         if leaf.append {
             write!(back, "out.put({name}.__wire_changes());").unwrap();
+        } else if leaf.optional {
+            write!(back, "out.put_opt({}.as_deref());", leaf.path).unwrap();
         } else if leaf.view {
-            if leaf.optional {
-                write!(back, "out.put_opt({}.as_ref());", leaf.path).unwrap();
-            } else if d.rust.ends_with("BlockEntityTickEvent") {
+            if d.rust.ends_with("BlockEntityTickEvent") {
                 write!(back, "if *{name}.reply == crate::BlockEntityTickReply::Changed {{ {}.__wire_put_snapshot(out); }}", leaf.path).unwrap();
             } else {
                 write!(back, "{}.__wire_put_snapshot(out);", leaf.path).unwrap();
             }
-        } else if leaf.optional {
-            write!(back, "out.put_opt({}.as_deref());", leaf.path).unwrap();
         } else {
             write!(
                 back,
@@ -1086,8 +1006,7 @@ pub(super) fn dispatchable(types: &Types<'_>, m: &Method) -> bool {
 /// The guest's `hook`: one arm for every export a mod can be called through, reading the
 /// arguments from the buffer, calling the mod, and writing the answer then each `&mut`
 /// argument back whole (the host takes from it the fields a mod may change). The arms'
-/// ids are the exports' name hashes (`names::export_id`); the exports that need more than
-/// that are returned by name.
+/// ids are the exports' positions; the exports that need more than that are returned by name.
 pub(super) fn dispatch(
     types: &Types<'_>,
     methods: &[Method],
@@ -1100,8 +1019,7 @@ pub(super) fn dispatch(
     let mut arms = String::new();
     let mut preparation = String::new();
     let mut apart = Vec::new();
-    for m in &all {
-        let id = super::names::export_id(m.owner, &m.name);
+    for (id, m) in all.iter().enumerate() {
         if !dispatchable(types, m) {
             apart.push(format!("{}::{}", m.owner, m.name));
             continue;
@@ -1132,9 +1050,6 @@ pub(super) fn dispatch(
         let mut back = String::new();
         for (i, (_, ty)) in m.params.iter().enumerate() {
             match ty {
-                Ty::Dyn(_, true) if args.iter().any(|arg| arg == "&mut host") => {
-                    args.push("&mut Guest".to_string());
-                }
                 Ty::Dyn(_, true) => args.push("&mut host".to_string()),
                 Ty::Dyn(..) => args.push("&host".to_string()),
                 Ty::Named(d) if types.defs[*d].lifetimes != 0 => {
@@ -1210,11 +1125,11 @@ pub(super) fn dispatch(
         let call = format!("receiver.{}({})", m.name, args.join(", "));
         let answer = if m.owner == "Hooks" && m.name == "subscribed" {
             format!(
-                "{call}.iter().flatten().map(|id| {{ let listener = receiver.listeners().iter().find(|l| l.hook.is_some_and(|h| h as usize == *id as usize)); (hook_name(*id).to_string(), listener.map_or(0, |l| l.priority), listener.is_some_and(|l| l.receive_cancelled)) }}).collect::<crate::wire::SubscribedAnswer>()"
+                "{call}.iter().flatten().map(|id| {{ let listener = receiver.listeners().iter().find(|l| l.hook.is_some_and(|h| h as usize == *id as usize)); (hook_name(*id).to_string(), listener.map_or(0, |l| l.priority), listener.is_some_and(|l| l.receive_cancelled)) }}).collect::<Vec<_>>()"
             )
         } else if is_subscription(m) {
             format!(
-                "{call}.iter().flatten().map(|id| hook_name(*id).to_string()).collect::<crate::wire::SubscriptionAnswer>()"
+                "{call}.iter().flatten().map(|id| hook_name(*id).to_string()).collect::<Vec<String>>()"
             )
         } else {
             call
@@ -1224,12 +1139,12 @@ pub(super) fn dispatch(
         }
         writeln!(
             arms,
-            "{id} => {{ #[inline(never)] #[allow(unused_mut, unused_variables)] fn invoke(input: &mut crate::wire::Reader<'_>, out: &mut crate::wire::Writer) -> Result<(), crate::wire::WireError> {{ let mut host = Guest; let receiver = {receiver}; {body} let answer = {answer}; out.put_owned(answer); {back} Ok(()) }} invoke(input, out)? }}"
+            "{id} => {{ let receiver = {receiver}; {body} let answer = {answer}; out.put_owned(answer); {back} }}"
         )
         .unwrap();
     }
     let code = format!(
-        "// @generated by horizon-mod-api-gen; do not edit.\n{preparation}\npub fn hook(id: u32, input: &mut crate::wire::Reader<'_>, out: &mut crate::wire::Writer) -> Result<(), crate::wire::WireError> {{\nmatch id {{\n{arms}_ => return Err(crate::wire::WireError::Tag(id)) }}\nOk(())\n}}\n"
+        "// @generated by horizon-mod-api-gen; do not edit.\n{preparation}\npub fn hook(id: u32, input: &mut crate::wire::Reader<'_>, out: &mut crate::wire::Writer) -> Result<(), crate::wire::WireError> {{\nlet mut host = Guest;\nmatch id {{\n{arms}_ => return Err(crate::wire::WireError::Tag(id)) }}\nOk(())\n}}\n"
     );
     (code, apart)
 }

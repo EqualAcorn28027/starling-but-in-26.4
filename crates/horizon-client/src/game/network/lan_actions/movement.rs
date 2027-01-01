@@ -86,13 +86,10 @@ impl Game<'_> {
         let Some(creative) = self.lan.as_mut().and_then(|host| {
             host.hub
                 .update_guest(conn, |g| {
-                    // A landing's window runs out by the tick, gliding again or not.
-                    g.glide_landing = g.glide_landing.saturating_sub(1);
                     if !g.fall_flying {
                         if let Some(m) = g.motion.as_mut() {
                             m.fall_fly_ticks = 0;
                         }
-                        g.glide_support = false;
                         return None;
                     }
                     let creative = g.creative();
@@ -110,7 +107,7 @@ impl Game<'_> {
         };
         if self.guest_can_glide(conn) != Some(true) {
             if let Some(host) = self.lan.as_mut() {
-                let _ = host.hub.update_guest(conn, |g| g.end_glide());
+                let _ = host.hub.update_guest(conn, |g| g.fall_flying = false);
             }
             return;
         }
@@ -127,7 +124,7 @@ impl Game<'_> {
                 return;
             }
             if (next / 10) % 2 == 0 && !creative {
-                game.wear_glider(1, next);
+                game.wear_glider(1);
             }
             let ctx = game.player_context(None);
             game.post_game_event("minecraft:elytra_glide", at, ctx);
@@ -139,7 +136,7 @@ impl Game<'_> {
     /// is a full collision box that is also a full render cube
     /// (`BlockBehaviour.isSuffocating`'s default; glass and the like opt
     /// out), as the mobs' check has it. A block sharing volume with one of
-    /// guest `conn`'s collision exclusions is no wall (arismoko/horizon#3717).
+    /// guest `conn`'s collision exclusions is no wall (#3717).
     pub(super) fn in_wall(&self, conn: u32, at: [f64; 3], body: Dimensions) -> bool {
         let y = (at[1] + f64::from(body.eye_height)).floor() as i32;
         let [xs, zs] = eye_columns(at, body);

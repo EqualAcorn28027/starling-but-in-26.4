@@ -1,11 +1,11 @@
-//! arismoko/horizon#968/#3720: crack effects wait for commit; explicit block-update requests survive abort.
+//! #968: a level's break progress and block updates wait for the outermost commit.
 use super::native_entity_refs::tests::with_game;
 use horizon_client::chunk::Chunk;
 use mod_api::HostTransaction;
 use std::sync::Arc;
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn crack_packets_wait_for_root_commit_and_preserve_fifo() {
     use super::native_guest_turn_tests::with_guests;
     use horizon_client::lan::{Out, PlayerSender};
@@ -81,8 +81,8 @@ fn crack_packets_wait_for_root_commit_and_preserve_fifo() {
 }
 
 #[test]
-#[ignore = "daily"]
-fn break_progress_waits_for_commit_but_explicit_block_updates_survive_abort() {
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
+fn break_progress_and_block_updates_wait_for_the_commit() {
     with_game(|game| {
         game.options.dedicated = Some(Vec::new());
         game.world
@@ -98,7 +98,7 @@ fn break_progress_waits_for_commit_but_explicit_block_updates_survive_abort() {
         });
         assert!(aborted.is_err());
         assert!(!game.destroying.contains_key(&-7), "no crack after abort");
-        assert!(game.world.block_log.as_ref().unwrap().contains(&(2, 64, 2)));
+        assert!(!game.world.block_log.as_ref().unwrap().contains(&(2, 64, 2)));
 
         let host: &mut dyn mod_api::ServerHost = game;
         host.transaction(|host, _| {
@@ -119,57 +119,8 @@ fn break_progress_waits_for_commit_but_explicit_block_updates_survive_abort() {
     });
 }
 
-/// A change in a chunk loaded for a player's view but past the simulation distance is logged for
-/// the players who hold it (`ChunkHolder.blockChanged` reads the full status): the chunk is never
-/// sent again while it stays in view, so a change kept from it stayed missing there.
 #[test]
-#[ignore = "daily"]
-fn a_change_past_the_simulation_distance_is_sent() {
-    with_game(|game| {
-        game.options.dedicated = Some(Vec::new());
-        game.tickets.update(Some(crate::ticket_levels::Sources {
-            players: vec![(0, 0)],
-            view_distance: 8,
-            simulation_distance: 4,
-            ..Default::default()
-        }));
-        let levels = game.tickets.levels();
-        assert!(!levels.block_ticking(7, 0) && levels.loaded_ticking(7, 0));
-        game.world
-            .chunks
-            .insert((7, 0), Arc::new(Chunk::empty(7, 0)));
-        game.world.block_log = Some(Vec::new());
-        // as `setblock` writes it: `Level.setBlock` with `UPDATE_CLIENTS`
-        let stone = game
-            .pack
-            .assets
-            .registry
-            .default_state("minecraft:stone")
-            .unwrap();
-        let pos = horizon_core::position::BlockPos::new(7 * 16 + 2, 64, 2);
-        game.with_level(|b, level, ticks| {
-            b.set_block(
-                level,
-                ticks,
-                pos,
-                stone,
-                horizon_world::level::flags::UPDATE_CLIENTS,
-            );
-        });
-        assert_eq!(game.world.block(7 * 16 + 2, 64, 2), stone);
-        assert!(
-            game.world
-                .block_log
-                .as_ref()
-                .unwrap()
-                .contains(&(7 * 16 + 2, 64, 2))
-        );
-        game.world.block_log = None;
-    });
-}
-
-#[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn bone_meal_on_an_invalid_block_changes_nothing() {
     with_game(|game| {
         game.options.dedicated = Some(Vec::new());
@@ -193,7 +144,7 @@ fn bone_meal_on_an_invalid_block_changes_nothing() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn biome_writes_roll_back_and_only_the_root_commit_notifies_clients() {
     use super::native_guest_turn_tests::with_guests;
     use horizon_client::lan::PlayerSender;
@@ -296,7 +247,7 @@ fn biome_writes_roll_back_and_only_the_root_commit_notifies_clients() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn biome_negative_min_y_and_unwind_restore_without_publication() {
     use super::native_guest_turn_tests::with_guests;
     use horizon_client::lan::PlayerSender;

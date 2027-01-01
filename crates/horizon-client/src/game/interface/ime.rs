@@ -2,7 +2,7 @@
 //! field through the same sinks the keyboard and `horizon-ctl type` use.
 //! The window only asks the OS for an input method while such a field has
 //! focus, so movement keys keep arriving as plain key events.
-use super::{Game, Screen, books::BookScreen, editor_overlay::EditorOverlay};
+use super::{Game, Screen, books::BookScreen};
 use horizon_client::{
     hud::HudBatch,
     preedit::{self, PreeditEvent},
@@ -22,11 +22,10 @@ impl Game<'_> {
             // `title_edit` types into it).
             return title.has_caret_field() || title.focused_field().is_some();
         }
-        if let Some(editor) = self.active_editor_overlay() {
-            return editor == EditorOverlay::Sign
-                || matches!(self.book, Some(BookScreen::Edit { .. }));
+        if self.sign_edit.is_some() || matches!(self.book, Some(BookScreen::Edit { .. })) {
+            return true;
         }
-        match self.screen {
+        let focused = match self.screen {
             Screen::Chat | Screen::CommandBlock | Screen::Social => true,
             Screen::DebugOptions => self
                 .debug_options
@@ -42,11 +41,17 @@ impl Game<'_> {
                 self.mod_browser_typing() || self.recipe_search_focused() || self.station_typing()
             }
             _ => false,
-        }
+        };
+        focused || cfg!(target_os = "android") && self.widget_text_focused()
     }
 
     /// Allow the input method only while a text box has focus.
     pub(super) fn sync_ime(&mut self) {
+        // On Android asking for the input method shows the keyboard: there a tap on the field
+        // decides (touch.rs), not its focus.
+        if cfg!(target_os = "android") {
+            return;
+        }
         let want = self.text_field_focused();
         if want != self.ime_allowed
             && let Some(window) = &self.window
@@ -69,16 +74,13 @@ impl Game<'_> {
         let event = PreeditEvent::from_winit(text, cursor);
         // ScreenEvent.Preedit.Pre, then the screen's handler (the focused
         // field takes it), then Preedit.Post when no field did.
-        let empty = PreeditEvent::default();
-        let shown = event.as_ref().unwrap_or(&empty);
-        if self.dispatch_preedit_pre_hook(shown) {
+        let shown = event.clone().unwrap_or_default();
+        if self.dispatch_preedit_pre_hook(&shown) {
             return;
         }
-        if taken {
-            preedit::set_preedit(event);
-        } else {
-            preedit::set_preedit(None);
-            self.dispatch_preedit_post_hook(shown);
+        preedit::set_preedit(event.filter(|_| taken));
+        if !taken {
+            self.dispatch_preedit_post_hook(&shown);
         }
     }
 
@@ -121,6 +123,7 @@ impl Game<'_> {
     /// input method's candidate window to the caret
     /// (`TextInputManager.setTextInputArea`, in window pixels).
     pub(super) fn flush_ime(&mut self, hud: &mut HudBatch) {
+        self.touch_text_field(preedit::take_focused_field());
         preedit::draw_overlay(hud, &self.gui.atlas);
         let Some([x0, y0, x1, y1]) = preedit::take_text_input_area() else {
             return;
@@ -173,8 +176,10 @@ impl Game<'_> {
         }
         if self.title_input_active() {
             self.title_edit(Some(text), false);
-        } else if let Some(editor) = self.active_editor_overlay() {
-            self.editor_input(editor, None, Some(text));
+        } else if self.book.is_some() {
+            self.book_input(None, Some(text));
+        } else if self.sign_edit.is_some() {
+            self.sign_input(None, Some(text));
         } else {
             match self.screen {
                 Screen::Chat => self.chat_type(text),

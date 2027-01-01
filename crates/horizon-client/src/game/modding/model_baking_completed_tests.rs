@@ -92,14 +92,14 @@ pub(in crate::game) fn reload(game: &mut super::Game<'_>) {
 /// does not; a reload fires it once more before `client_resources_reloaded`, the handle from it
 /// resolves and the first load's is stale.
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_client_mod_hears_model_baking_completed_once_per_load_and_keeps_its_handles() {
     let _fixture = horizon_client::models::standalone_fixture(vec![PART.into()]);
     let (kept, mods) = keeper();
     with_mods(mods, || {
         with_client_game(|game| {
             // The first load, as `run` fires them before `client_setup`.
-            game.publish_initial_client_models().unwrap();
+            game.publish_initial_client_models();
             let first = {
                 let kept = kept.lock().unwrap();
                 assert_eq!(
@@ -147,7 +147,7 @@ fn a_client_mod_hears_model_baking_completed_once_per_load_and_keeps_its_handles
 
 /// Real Game/resource-load/model-registry proof, not a GPU render proof.
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn standalone_forms_resolve_as_one_model_and_republish_after_resource_reload() {
     use horizon_client::models::StandaloneFormRegistration;
     use mod_api::StandaloneModelForm;
@@ -175,7 +175,7 @@ fn standalone_forms_resolve_as_one_model_and_republish_after_resource_reload() {
     let (kept, mods) = keeper();
     with_mods(mods, || {
         with_client_game(|game| {
-            game.publish_initial_client_models().unwrap();
+            game.publish_initial_client_models();
             let [Ok(turned), Ok(assembly), Err(ModelError::UnknownModel)] =
                 kept.lock().unwrap().forms[0]
             else {
@@ -240,7 +240,7 @@ fn standalone_forms_resolve_as_one_model_and_republish_after_resource_reload() {
 /// A reload whose application is refused fires nothing: the mod hears no
 /// `model_baking_completed`, and the handle from the last successful load stays right.
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_failed_reload_fires_no_model_baking_completed() {
     use super::{Progress, packs::stage_pack};
     let _fixture = horizon_client::models::standalone_fixture(vec![PART.into()]);

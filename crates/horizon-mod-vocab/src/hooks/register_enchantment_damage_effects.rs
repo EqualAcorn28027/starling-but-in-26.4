@@ -25,8 +25,7 @@ nodes retain the vanilla evaluator without constructing API weapon snapshots."#]
         side = "server",
         contract = "collect",
         out = "effects",
-        context = "registration",
-        neoforge = "RegisterEvent"
+        context = "registration"
     )]
     fn register_enchantment_damage_effects();
 }

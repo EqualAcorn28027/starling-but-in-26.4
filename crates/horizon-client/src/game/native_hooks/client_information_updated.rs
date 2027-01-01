@@ -29,14 +29,7 @@ impl Game<'_> {
             && let Some(g) = self
                 .lan
                 .as_ref()
-                // The first row of the uuid, as the scan found it: from the index, not a visit of every
-                // guest per join.
-                .and_then(|host| {
-                    host.hub
-                        .guests
-                        .uuid_index(player)
-                        .and_then(|i| host.hub.guests.get(i))
-                })
+                .and_then(|host| host.hub.guests.iter().find(|g| g.uuid == player))
         {
             let entity_id = g.entity_id;
             let new = crate::game::lan::client_info(&g.info);
@@ -87,7 +80,7 @@ mod client_information_updated_tests {
     /// The information a guest joins with is heard once, from the defaults,
     /// before the login.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn the_joined_client_information_is_heard_before_the_login() {
         let heard = Heard::default();
         let mods: mod_api::Mods =

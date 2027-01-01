@@ -9,7 +9,7 @@ pub(super) enum MenuOpen {
 
 /// Per-guest state of the gameplay code that lives outside `Guest`.
 #[derive(Default)]
-pub(in crate::game) struct GuestPlay {
+pub(super) struct GuestPlay {
     mining: Option<Mining>,
     destroy_delay: u32,
     using: Option<(usize, u32)>,
@@ -25,8 +25,6 @@ pub(in crate::game) struct GuestPlay {
     pub(super) chat_spam: u32,
     /// `commandSpamThrottler`: 20 for each command, one less each tick.
     pub(super) command_spam: u32,
-    /// The log lines of the guest's quiet command batches (`lan_quiet.rs`).
-    pub(in crate::game) quiet_log: crate::game::lan_quiet::QuietLog,
     /// The recipe viewer's transfer checks (`horizon:recipe_check`): 20 for
     /// each, one less each tick; one from 200 goes unanswered.
     pub(super) recipe_checks: u32,
@@ -37,33 +35,21 @@ pub(in crate::game) struct GuestPlay {
     suggestion_budget: bool,
     /// The guest's `Player.getCooldowns()` (`Game::cooldowns` for its turn).
     pub(super) cooldowns: horizon_client::cooldowns::Cooldowns,
-    attack_ticks: i32,
-    /// The guest's own attack-strength charge (`Game::hand_strength` for its
-    /// turn), so a guest's reset never clears the host's indicator.
-    hand_strength: horizon_client::attack_strength::AttackStrength,
+    attack_ticks: u32,
     /// The main hand's item at the guest's last tick (`Game::attack_item`).
     attack_item: Option<std::sync::Arc<str>>,
-    /// Whether that last-tick stack was broken at the tick: between turns the
-    /// selected stack can already be a swapped-in broken one, whose brokenness
-    /// must not gate the last-tick item's attack speed until the next tick.
-    attack_item_broken: bool,
     swing: horizon_client::first_person::SwingState,
     /// The block being dug and the face the client aimed at.
     digging: Option<([i32; 3], [i32; 3])>,
-    /// `ServerPlayerGameMode.gameTicks`: the ticks this player's game mode has run, counted from
-    /// its join or its last respawn (a new `ServerPlayerGameMode`), not the server's clock.
-    pub(super) game_ticks: u64,
-    /// The `game_ticks` the digging started on (ServerPlayerGameMode.destroyProgressStart).
+    /// The server tick the digging started (ServerPlayerGameMode.destroyProgressStart).
     dig_start: u64,
     /// The block that clock is for (ServerPlayerGameMode.destroyPos). A START is the only writer
     /// that names one (death, a new ServerPlayerGameMode, clears it), so an abort, or a STOP that
     /// arrives out of reach, leaves it: the STOP of a dig resumed on the same block is still
-    /// measured from the first START's ticks (arismoko/horizon#4124).
+    /// measured from the first START's ticks (#4124).
     destroy_pos: Option<[i32; 3]>,
-    /// A block the client stopped digging before the server's time was up, and the dig's
-    /// `dig_start` (ServerPlayerGameMode.hasDelayedDestroy, delayedDestroyPos, delayedTickStart).
-    /// 26.3 measures its progress from that start tick itself, not from the ticks since
-    /// (`guest_delayed_destroy`).
+    /// A block the client stopped digging before the server's time was up: it breaks once
+    /// its progress since `dig_start` is complete (ServerPlayerGameMode.hasDelayedDestroy).
     delayed: Option<([i32; 3], u64)>,
     last_progress: i32,
     /// Swings the guest's actions started this tick, for the players around
@@ -90,17 +76,13 @@ pub(in crate::game) struct GuestPlay {
     /// `Stats.LEAVE_GAME` is counted: a guest is saved more than once on the
     /// way out, the statistic is awarded once (`Game::award_leave_game`).
     pub(super) left_game: bool,
-    last_inventory: Option<u64>,
+    last_inventory: u64,
     /// `ServerPlayer.levitationStartPos` and `levitationStartTime`.
     levitation: Option<([f64; 3], u64)>,
     /// The fall, lava ride, Nether trip and blast the guest's advancements track.
     marks: super::advancements::TravelMarks,
     /// `Entity.portalProcess` and `portalCooldown` (game/world/server_travel.rs).
     pub(super) portal: horizon_client::nether_portal::PortalState,
-    /// The answer of the last `tick_server_travel` that found no portal block in the box of the guest where it
-    /// stood, with what it was worked out from: the box's width and height bits (the traveller's pose dimensions)
-    /// and the memo over its cells.
-    pub(super) portal_quiet: Option<([u64; 2], horizon_client::lan::box_memo::BoxMemo)>,
     /// `ServerPlayer.wonGame`: the End poem is showing, the player waits for
     /// its client's PERFORM_RESPAWN (`respawn_requested`).
     pub(super) won_game: bool,
@@ -110,15 +92,12 @@ pub(in crate::game) struct GuestPlay {
     /// This player entity's age and level-up sound cooldown.
     level_up_sound: horizon_client::entities::LevelUpSound,
     /// What last killed the guest outright (`/kill`): the death message's key.
-    pub(in crate::game) death_cause: Option<String>,
+    death_cause: Option<String>,
     /// The equipment modifiers on the guest's attributes (`apply_equipment`)
     /// and the armour and main hand they were put on for: the hub's player
     /// is a `ServerPlayer` too, whose worn armour counts
     /// (`LivingEntity.collectEquipmentChanges`).
     modifiers: Vec<(String, String)>,
-    /// Whether `apply_equipment` has run for this guest (see
-    /// `Game::equipment_modifiers_applied`).
-    equipment_applied: bool,
     equipped: Option<Vec<Option<ItemStack>>>,
     craft_grid: Vec<Option<ItemStack>>,
     /// The guest's cast fishing hook (`Player.fishing`).
@@ -146,8 +125,7 @@ pub(super) struct GuestCommand {
 pub(super) enum TurnRefused {
     /// No guest has that `conn` at that place in the list, or it has no body.
     Gone,
-    /// The guest is already taking a turn: its record holds an outer player's state. Or a turn
-    /// of theirs was interrupted inside a swap: it holds another player's (`leave_guest`).
+    /// The guest is already taking a turn: its record holds an outer player's state.
     Nested,
 }
 
@@ -159,12 +137,7 @@ pub(super) struct GuestSwap {
     i: usize,
     play: GuestPlay,
     player: Option<PlayerMotion>,
-    player_save_projection: (
-        Option<horizon_world::living_fall::ImpulseContext>,
-        Option<bool>,
-    ),
-    /// Whether the game's own warden spawn tracker was loaded (`sculk.tracker_loaded`).
-    warden_loaded: bool,
+    player_save_projection: (Option<i32>, Option<bool>),
     /// The guest's eye height and the game's.
     eye: (f32, f32),
     yaw: f32,
@@ -177,6 +150,9 @@ pub(super) struct GuestSwap {
     previous_mode: Option<horizon_client::command::args::GameMode>,
     /// The abilities of the turn this one nests in.
     abilities: Option<horizon_client::lan::abilities::PlayerAbilities>,
+    /// The host's cached interaction ranges, restored after the guest turn.
+    entity_reach: f64,
+    block_reach: f64,
     /// The host's command permission, swapped for the guest's for its turn.
     permission: u8,
     xp: Experience,
@@ -202,10 +178,8 @@ pub(super) struct GuestSwap {
     cooldowns: horizon_client::cooldowns::Cooldowns,
     /// The guest's `takeXpDelay` (`Game::xp_delay` for its turn).
     xp_delay: u32,
-    attack_ticks: i32,
-    hand_strength: horizon_client::attack_strength::AttackStrength,
+    attack_ticks: u32,
     attack_item: Option<std::sync::Arc<str>>,
-    attack_item_broken: bool,
     swing: horizon_client::first_person::SwingState,
     left: bool,
     right: bool,
@@ -219,9 +193,9 @@ pub(super) struct GuestSwap {
         Option<[f64; 3]>,
     ),
     message: Option<(String, std::time::Instant)>,
-    host_ender: Option<((i32, i32, i32), Option<u64>)>,
+    host_ender: Option<(i32, i32, i32)>,
     adv_loaded: bool,
-    last_inventory: Option<u64>,
+    last_inventory: u64,
     levitation: Option<([f64; 3], u64)>,
     marks: super::advancements::TravelMarks,
     death_cause: Option<String>,
@@ -238,8 +212,6 @@ pub(super) struct GuestSwap {
     ),
     /// Whether the outer turn is a fake player.
     acting_fake: bool,
-    /// Whether the outer turn is the hidden virtual operator.
-    acting_virtual_operator: bool,
     /// That turn's other-player building boxes.
     building_boxes: BuildingPlayers,
     /// That turn's `known_movement`.
@@ -254,49 +226,23 @@ pub(super) struct GuestSwap {
     cooldown_events: Vec<(std::sync::Arc<str>, i32)>,
     /// The player-source sounds queued for that guest.
     player_sounds: Vec<(String, [f64; 3], f32, f32)>,
-    /// The `Level.playSound(player, …)` sounds queued for that guest, with their source.
-    level_sounds: Vec<(String, [f64; 3], f32, f32, mod_api::SoundSource)>,
+    block_sounds: Vec<(String, [f64; 3], f32, f32)>,
     /// The host's count of swings started, kept while the guest acts.
     swings: u32,
     /// How many projectiles there were: those added since are the guest's.
     projectiles: usize,
     /// The host's equipment modifiers.
     modifiers: Vec<(String, String)>,
-    /// The host's `equipment_modifiers_applied`.
-    equipment_applied: bool,
 }
 
 impl GuestPlay {
-    /// `PlayerList.respawn`: the new `ServerPlayer` starts with an empty `ItemCooldowns`
-    /// (`Player.<init>`, `createItemCooldowns`), which `ServerPlayer.restoreFrom` never copies.
-    pub(in crate::game) fn forget_item_cooldowns(&mut self) {
-        self.cooldowns = Default::default();
-        self.shield_cooldown = 0;
-    }
-
     /// The guest's `Player.attackStrengthTicker` outside its turn.
-    pub(in crate::game) fn attack_ticks(&self) -> i32 {
+    pub(in crate::game) fn attack_ticks(&self) -> u32 {
         self.attack_ticks
-    }
-    pub(in crate::game) fn set_attack_ticks(&mut self, ticks: i32) {
-        self.attack_ticks = ticks;
-    }
-    /// Fresh play state for a scoped fake-player action: starts with a full attack charge
-    /// (100 ticks, matching a local player's initial `attack_ticks`) so weapon attacks deal
-    /// full damage.
-    pub(in crate::game) fn scoped() -> Self {
-        Self {
-            attack_ticks: 100,
-            ..Self::default()
-        }
     }
     /// The main-hand item of the guest's last tick (`Game.attack_item`).
     pub(in crate::game) fn attack_item(&self) -> Option<&str> {
         self.attack_item.as_deref()
-    }
-    /// Whether the last-tick stack named by `attack_item` was broken then.
-    pub(in crate::game) fn attack_item_broken(&self) -> bool {
-        self.attack_item_broken
     }
     /// The item in use: its slot and for how many ticks.
     pub(super) fn using(&self) -> Option<(usize, u32)> {
@@ -316,13 +262,14 @@ impl GuestPlay {
     }
     /// The `ServerPlayerGameMode.destroyProgressStart` a STOP on `pos` is measured from: the clock
     /// belongs to the block the START named (`destroyPos`), and only a START writes either, so a
-    /// dig resumed after a fall still runs on the first START's ticks (arismoko/horizon#4124).
+    /// dig resumed after a fall still runs on the first START's ticks (#4124).
     fn dig_start_for(&self, pos: [i32; 3]) -> Option<u64> {
         (self.destroy_pos == Some(pos)).then_some(self.dig_start)
     }
-    /// A dig that ends without a break (such as an abort): the guest holds attack no more
-    /// (`digging` is `as_guest`'s left button and `tick_mining`'s `forced_hit`), while the clock
-    /// `destroy_pos` names stays for a STOP when the guest is in reach (arismoko/horizon#4124).
+    /// A dig that ends without a break, an abort or a STOP from out of reach: the guest holds
+    /// attack no more (`digging` is `as_guest`'s left button and `tick_mining`'s `forced_hit`),
+    /// while the clock `destroy_pos` names stays for the STOP that comes when the guest is back
+    /// in reach (#4124).
     fn dig_ended(&mut self) {
         self.digging = None;
         self.mining = None;
@@ -350,110 +297,99 @@ impl Rules for ItemRules<'_> {
 }
 
 /// `Player.isWithinEntityInteractionRange(entity, buffer)` for a guest: the
-/// eyes closer than the live entity interaction range (3, 5 in creative) plus
+/// eyes closer than the entity interaction range (3, 5 in creative) plus
 /// `buffer` to the entity's box.
 pub(super) fn guest_within_entity_range(
     g: &horizon_client::lan::guest::Guest,
     bounds: &horizon_core::geometry::Aabb,
     buffer: f64,
 ) -> bool {
-    let range = g.entity_interaction_range() + buffer;
-    horizon_client::lan::guest::eye_to_aabb_distance_squared(g.eye(), bounds) < range * range
+    let eye = [g.position[0], g.position[1] + g.eye_height(), g.position[2]];
+    let (lo, hi) = (bounds.min_position(), bounds.max_position());
+    let d = [
+        eye[0] - eye[0].clamp(lo.x, hi.x),
+        eye[1] - eye[1].clamp(lo.y, hi.y),
+        eye[2] - eye[2].clamp(lo.z, hi.z),
+    ];
+    let range = if g.creative() { 5.0 } else { 3.0 } + buffer;
+    d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < range * range
 }
+fn direction(face: i32) -> [i32; 3] {
+    match face {
+        0 => [0, -1, 0],
+        1 => [0, 1, 0],
+        2 => [0, 0, -1],
+        3 => [0, 0, 1],
+        4 => [-1, 0, 0],
+        _ => [1, 0, 0],
+    }
+}
+
 fn building_player(g: &horizon_client::lan::guest::Guest) -> BuildingPlayer {
     BuildingPlayer {
         conn: Some(g.conn),
-        dimension: Dim::from_name(g.dimension),
-        bounds: g.blocks_building().then(|| g.bounds()),
+        dimension: Dim::from_id(&g.dimension),
+        bounds: (g.participates_in_player_simulation()
+            && g.placed
+            && g.loaded
+            && !g.dead
+            && !g.spectator())
+        .then(|| g.bounds()),
         borrowed: false,
     }
 }
 
-use horizon_client::lan::guest_list::GuestList;
-
 thread_local! {
     /// The hub's bodies for the turns of one `tick_guests`, built once instead
-    /// of for every turn (players x turns a tick), with the guest list's layout
-    /// they were built for. A guest's entry is refreshed when its turn ends
-    /// ([`refresh_building_player`]), so the turns after it see it where it went
-    /// (a pearl, a death, spectator mode).
-    static BUILDING_CACHE: std::cell::RefCell<Option<(u64, HubBodies)>> =
+    /// of for every turn (players x turns a tick). A guest's entry is refreshed
+    /// when its turn ends ([`refresh_building_player`]), so the turns after it
+    /// see it where it went (a pearl, a death, spectator mode).
+    static BUILDING_CACHE: std::cell::RefCell<Option<HubBodies>> =
         const { std::cell::RefCell::new(None) };
-}
-
-/// The bodies of the simulation guests as they are now.
-pub(super) fn built_bodies(guests: &GuestList) -> (u64, HubBodies) {
-    guests.drain_written(|_, _| {});
-    (
-        guests.layout(),
-        shared(guests.simulation_iter().map(building_player)),
-    )
-}
-
-/// The cached bodies, if they were built for these guests as they are laid out, else bodies
-/// built afresh from the guests.
-pub(super) fn bodies_of(guests: &GuestList, cache: Option<&(u64, HubBodies)>) -> HubBodies {
-    match cache {
-        Some((built_for, bodies)) if *built_for == guests.layout() => bodies.clone(),
-        _ => shared(guests.simulation_iter().map(building_player)),
-    }
-}
-
-/// Copies every guest written since the last time into the cached bodies (none when the guests
-/// were laid out differently since: [`bodies_of`] builds afresh then).
-pub(super) fn refresh_bodies(guests: &GuestList, (built_for, bodies): &(u64, HubBodies)) {
-    if *built_for == guests.layout() {
-        guests.drain_written(|place, g| bodies[place].set(building_player(g)));
-    }
 }
 
 /// The hub's current bodies, across dimensions. A borrowed ancestor's
 /// live body takes precedence over this saved state until its turn returns.
 fn building_players(host: &LanHost) -> HubBodies {
-    BUILDING_CACHE.with(|c| bodies_of(&host.hub.guests, c.borrow().as_ref()))
+    let guests: Vec<_> = host.hub.guests.simulation_iter().collect();
+    let kept = BUILDING_CACHE.with(|c| {
+        c.borrow()
+            .as_ref()
+            .filter(|list| {
+                list.len() == guests.len()
+                    && list
+                        .iter()
+                        .zip(&guests)
+                        .all(|(p, g)| p.get().conn == Some(g.conn))
+            })
+            .cloned()
+    });
+    kept.unwrap_or_else(|| shared(guests.into_iter().map(building_player)))
 }
 
 /// Builds the hub's bodies once for the turns to come (`Some`), or drops them.
 pub(super) fn building_cache(host: Option<&LanHost>) {
-    let bodies = host.map(|host| built_bodies(&host.hub.guests));
+    let bodies = host.map(|host| shared(host.hub.guests.simulation_iter().map(building_player)));
     BUILDING_CACHE.with(|c| *c.borrow_mut() = bodies);
 }
 
 /// The cached bodies as they are now in the hub, after `conn`'s turn (or its
-/// death step): every guest written since the last refresh, not only the
-/// actor, as a turn can move, kill or change another guest too (`/tp`, an
-/// attack, an explosion), and the turns after it must see that guest where
-/// it is now, as a list built afresh would. The guest list notes each write
-/// (`drain_written`), so the work follows the guests that changed,
-/// not their number. Copies into the shared cells, no allocation.
+/// death step). Every entry, not only the actor's: a turn can move, kill or
+/// change another guest too (`/tp`, an attack, an explosion), and the turns
+/// after it must see that guest where it is now, as a list built afresh would.
+/// Copies into the shared cells, no allocation.
 fn refresh_building_player(host: &LanHost, _conn: u32) {
     BUILDING_CACHE.with(|c| {
-        if let Some(cache) = c.borrow().as_ref() {
-            #[cfg(test)]
-            if REFRESH_EVERY_GUEST.get() {
-                return refresh_every_guest(&host.hub.guests, cache);
+        if let Some(list) = c.borrow().as_ref()
+            && list.len() == host.hub.guests.simulation_iter().count()
+        {
+            for (p, g) in list.iter().zip(host.hub.guests.simulation_iter()) {
+                if p.get().conn == Some(g.conn) {
+                    p.set(building_player(g));
+                }
             }
-            refresh_bodies(&host.hub.guests, cache);
         }
     });
-}
-
-#[cfg(test)]
-thread_local! {
-    /// Test only: refresh every guest's body after each turn, as the code did before the guest
-    /// list noted its writes. The tests that compare the two run a scenario under each.
-    static REFRESH_EVERY_GUEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Test only: the refresh of every body, whatever was written.
-#[cfg(test)]
-fn refresh_every_guest(guests: &GuestList, (built_for, bodies): &(u64, HubBodies)) {
-    if *built_for == guests.layout() {
-        for (cell, g) in bodies.iter().zip(guests.simulation_iter()) {
-            cell.set(building_player(g));
-        }
-        guests.drain_written(|_, _| {});
-    }
 }
 
 /// Kept at LAN action scope to preserve its derived internals point identity.
@@ -516,7 +452,7 @@ enum StopDig {
 
 /// The STOP branch's decision: a STOP is measured from the START that named its block
 /// (`destroyPos`, which an abort or a STOP from out of reach leaves alone), whose ticks times
-/// `getDestroyProgress` decide between the break and the delayed dig (arismoko/horizon#4124).
+/// `getDestroyProgress` decide between the break and the delayed dig (#4124).
 fn stop_dig(play: &GuestPlay, pos: [i32; 3], air: bool, ticks: u64, per_tick: f32) -> StopDig {
     match play.dig_start_for(pos) {
         None => StopDig::Other,
@@ -535,7 +471,7 @@ fn copied_respawn_point(has_config: bool, spawn: Option<[f64; 3]>) -> Option<Opt
 }
 
 /// ServerPlayer.swingAndResetAttackStrength resets only when a use starts a swing.
-fn reset_use_attack_strength(ticker: &mut i32, before: u32, after: u32) {
+fn reset_use_attack_strength(ticker: &mut u32, before: u32, after: u32) {
     if before != after {
         *ticker = 0;
     }
@@ -579,7 +515,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "requires prepared game resources"]
     fn menu_rules_match_guest_packets_and_prediction() {
         use horizon_client::{
             chunk::Chunk,
@@ -652,10 +588,8 @@ mod tests {
                     slots: 27,
                     data_slots: 0,
                     results: Vec::new(),
-                    inputs: Vec::new(),
                     crafting: None,
                     links: None,
-                    player_equipment: false,
                 }));
                 for is_mod in [false, true] {
                     game.world.block_entities.insert(
@@ -676,7 +610,6 @@ mod tests {
                     host.hub.open_container(
                         12,
                         "minecraft:generic_9x3",
-                        None,
                         horizon_core::nbt::Tag::String("test".into()),
                         pos,
                         Slots::Block(pos),
@@ -972,7 +905,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "requires prepared game resources"]
     fn crafting_guest_self_swap_keeps_eight_items() {
         use horizon_client::chunk::Chunk;
         use horizon_protocol::packets::play::{ContainerClick, Serverbound};
@@ -1031,428 +964,8 @@ mod tests {
         });
     }
 
-    /// `InventoryMenu.removed` and `CraftingMenu.removed` run `super.removed` (the
-    /// cursor stack back) before `clearContainer` (the grid back), so in an empty
-    /// inventory the cursor stack takes the first slot and the grid the second.
     #[test]
-    #[ignore = "daily"]
-    fn closing_a_crafting_grid_puts_the_cursor_stack_back_first() {
-        use horizon_client::{chunk::Chunk, items::ItemStack};
-        use horizon_protocol::packets::play::{ContainerClose, Serverbound};
-        use std::sync::Arc;
-        super::super::native_guest_turn_tests::with_guests(|game| {
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            let table = game
-                .pack
-                .assets
-                .registry
-                .default_state("minecraft:crafting_table")
-                .unwrap();
-            game.world.set(1, 64, 1, table).unwrap();
-            let log = ItemStack::new("minecraft:oak_log", 1);
-            let cobblestone = ItemStack::new("minecraft:cobblestone", 1);
-            let mut placed = Vec::new();
-            for table_window in [false, true] {
-                game.lan.as_mut().unwrap().hub.guests.update(0, |guest| {
-                    guest.inventory.iter_mut().for_each(|slot| *slot = None);
-                    guest.selected = 0;
-                });
-                let window = if table_window {
-                    game.lan_open_crafting(12, [1, 64, 1]);
-                    let crafting = &mut game
-                        .lan
-                        .as_mut()
-                        .unwrap()
-                        .menus
-                        .get_mut(&12)
-                        .unwrap()
-                        .crafting;
-                    let (window, _, menu, _) = crafting.table.as_mut().unwrap();
-                    menu.load_slot(1, Some(log.clone()));
-                    *window
-                } else {
-                    game.lan.as_mut().unwrap().hub.guests.update(0, |guest| {
-                        guest.craft_grid[0] = Some(log.clone());
-                    });
-                    0
-                };
-                game.lan.as_mut().unwrap().hub.guests.update(0, |guest| {
-                    guest.carried = Some(cobblestone.clone());
-                });
-                game.lan_guest_packet(
-                    12,
-                    Serverbound::ContainerClose(ContainerClose { container: window }),
-                );
-                let guest = &game.lan.as_ref().unwrap().hub.guests[0];
-                assert_eq!(guest.carried, None);
-                placed.push((guest.inventory[0].clone(), guest.inventory[1].clone()));
-            }
-            let expected = (Some(cobblestone.clone()), Some(log.clone()));
-            assert_eq!(placed, vec![expected.clone(), expected]);
-        });
-    }
-
-    /// handleContainerClick acts on the current menu only: behind an open
-    /// crafting table (a window the hub's `menu` does not hold), a click
-    /// naming the inventory (window 0) changes nothing; once the table is
-    /// closed, the same click picks the stack up.
-    #[test]
-    #[ignore = "daily"]
-    fn an_inventory_click_behind_an_open_table_changes_nothing() {
-        use horizon_client::chunk::Chunk;
-        use horizon_client::items::ItemStack;
-        use horizon_protocol::packets::play::{ContainerClick, Serverbound};
-        use std::sync::Arc;
-        super::super::native_guest_turn_tests::with_guests(|game| {
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            let table = game
-                .pack
-                .assets
-                .registry
-                .default_state("minecraft:crafting_table")
-                .unwrap();
-            game.world.set(1, 64, 1, table).unwrap();
-            let stone = ItemStack::new("minecraft:stone", 8);
-            game.lan.as_mut().unwrap().hub.guests.update(0, |guest| {
-                guest.inventory[0] = Some(stone.clone());
-            });
-            game.lan_open_crafting(12, [1, 64, 1]);
-            assert!(game.guest_menu_still_valid(12), "the table is in reach");
-            let table_open = |game: &crate::game::Game<'_>| {
-                game.lan
-                    .as_ref()
-                    .unwrap()
-                    .menus
-                    .get(&12)
-                    .is_some_and(|m| m.crafting.table.is_some())
-            };
-            assert!(table_open(game));
-            // A pickup of the first hotbar slot (inventory menu slot 36).
-            let click = |game: &mut crate::game::Game<'_>| {
-                game.lan_guest_packet(
-                    12,
-                    Serverbound::ContainerClick(ContainerClick {
-                        container: 0,
-                        state: 0,
-                        slot: 36,
-                        button: 0,
-                        input: 0,
-                        changed: Vec::new(),
-                        carried: None,
-                    }),
-                );
-            };
-            click(game);
-            let guest = &game.lan.as_ref().unwrap().hub.guests[0];
-            assert_eq!(guest.inventory[0], Some(stone.clone()));
-            assert_eq!(guest.carried, None);
-            assert!(table_open(game), "the table stays open");
-            game.guest_close_all(12);
-            click(game);
-            let guest = &game.lan.as_ref().unwrap().hub.guests[0];
-            assert_eq!(guest.inventory[0], None);
-            assert_eq!(guest.carried, Some(stone));
-        });
-    }
-
-    /// handlePlaceRecipe compares the window id with the current menu: a
-    /// placement into the 2x2 grid (window 0) sent while a table is open is
-    /// ignored; once the table is closed, the same placement fills the grid.
-    #[test]
-    #[ignore = "daily"]
-    fn a_place_recipe_behind_an_open_table_moves_nothing() {
-        use horizon_client::chunk::Chunk;
-        use horizon_client::items::ItemStack;
-        use horizon_protocol::packets::{play::Serverbound, recipes::PlaceRecipe};
-        use std::sync::Arc;
-        super::super::native_guest_turn_tests::with_guests(|game| {
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            let table = game
-                .pack
-                .assets
-                .registry
-                .default_state("minecraft:crafting_table")
-                .unwrap();
-            game.world.set(1, 64, 1, table).unwrap();
-            let planks = ItemStack::new("minecraft:oak_planks", 2);
-            let index = &world_stations!(game).recipe_index;
-            let display = index.first_display("minecraft:stick").unwrap();
-            game.lan.as_mut().unwrap().hub.guests.update(0, |guest| {
-                guest.inventory[0] = Some(planks.clone());
-                guest.recipe_book.add_recipes(index, &["minecraft:stick".to_owned()]);
-            });
-            game.lan_open_crafting(12, [1, 64, 1]);
-            let place = |game: &mut crate::game::Game<'_>| {
-                game.lan_guest_packet(
-                    12,
-                    Serverbound::PlaceRecipe(PlaceRecipe {
-                        container: 0,
-                        recipe: display,
-                        use_max: false,
-                    }),
-                );
-            };
-            place(game);
-            let guest = &game.lan.as_ref().unwrap().hub.guests[0];
-            assert_eq!(guest.inventory[0], Some(planks.clone()));
-            assert!(
-                guest.craft_grid.iter().all(Option::is_none),
-                "the 2x2 grid stays empty behind the table"
-            );
-            game.guest_close_all(12);
-            place(game);
-            let guest = &game.lan.as_ref().unwrap().hub.guests[0];
-            assert_eq!(
-                guest.craft_grid.iter().flatten().map(|s| s.count).sum::<u32>(),
-                2,
-                "both planks are in the grid once no window is open"
-            );
-        });
-    }
-
-    /// A viewer transfer (`horizon:recipe_transfer`) asks `stillValid` first,
-    /// as the menu packets do: the table's block is gone, so the table closes
-    /// and the transfer moves nothing out of the inventory. The client is told
-    /// to close the table first, as `ServerPlayer.tick`'s close tells a vanilla
-    /// client; the reply that follows names that closed window and says nothing
-    /// fits (`NotIntoMenu`), so the viewer, whose window is the inventory by
-    /// then, drops it.
-    #[test]
-    #[ignore = "daily"]
-    fn a_recipe_transfer_into_a_broken_table_moves_nothing() {
-        use horizon_client::chunk::Chunk;
-        use horizon_client::items::ItemStack;
-        use horizon_client::lan::{Out, PlayerSender, recipes};
-        use horizon_protocol::packets::play::Clientbound;
-        use std::sync::{Arc, mpsc};
-        super::super::native_guest_turn_tests::with_guests(|game| {
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            let registry = &game.pack.assets.registry;
-            let (table, air) = (
-                registry.default_state("minecraft:crafting_table").unwrap(),
-                registry.default_state("minecraft:air").unwrap(),
-            );
-            game.world.set(1, 64, 1, table).unwrap();
-            let planks = ItemStack::new("minecraft:oak_planks", 2);
-            game.lan.as_mut().unwrap().hub.guests.update(0, |guest| {
-                guest.brand = "horizon".into();
-                guest.inventory[0] = Some(planks.clone());
-            });
-            game.lan_open_crafting(12, [1, 64, 1]);
-            assert!(game.guest_menu_still_valid(12), "the table is in reach");
-            let window = game.lan.as_ref().unwrap().menus[&12]
-                .crafting
-                .table
-                .as_ref()
-                .unwrap()
-                .0;
-            game.world.set(1, 64, 1, air).unwrap();
-            let (tx, rx) = mpsc::channel();
-            game.lan.as_mut().unwrap().hub.guests.update(0, |guest| {
-                guest.sender = PlayerSender::new(tx, Arc::default());
-            });
-            game.guest_recipe_transfer(12, &{
-                let mut w = horizon_protocol::buf::Writer::new();
-                w.varint(window);
-                w.string("minecraft:stick");
-                w.data
-            });
-            let host = game.lan.as_ref().unwrap();
-            assert!(
-                host.menus
-                    .get(&12)
-                    .is_none_or(|m| m.crafting.table.is_none()),
-                "the table closed"
-            );
-            assert_eq!(host.hub.guests[0].inventory[0], Some(planks));
-            let sent: Vec<Clientbound> = rx
-                .try_iter()
-                .flat_map(|out| match out {
-                    Out::Packet(body) => vec![body],
-                    Out::Packets(more) => more,
-                    Out::Disconnect(_) => panic!("unexpected disconnect"),
-                })
-                .map(|body| {
-                    let mut r = horizon_protocol::buf::Reader::new(&body);
-                    let id = r.varint().unwrap();
-                    Clientbound::decode(id, r.rest()).unwrap()
-                })
-                .collect();
-            let close = sent.iter().position(
-                |p| matches!(p, Clientbound::ContainerClose(c) if c.container == window),
-            );
-            let reply = sent.iter().position(
-                |p| matches!(p, Clientbound::CustomPayload(c) if c.channel == recipes::TRANSFER_CHANNEL),
-            );
-            let (Some(close), Some(reply)) = (close, reply) else {
-                panic!("expected the table's close and the reply, got {sent:?}");
-            };
-            assert!(close < reply, "the close comes first: {sent:?}");
-            let Clientbound::CustomPayload(reply) = &sent[reply] else {
-                unreachable!()
-            };
-            assert_eq!(
-                recipes::decode_transfer_reply(&reply.data).unwrap(),
-                Some((window, 3)),
-                "the closed window, not into this menu"
-            );
-        });
-    }
-
-    /// A viewer transfer into a table that is still valid fills its grid, as
-    /// it did before the `stillValid` check: the planks leave the inventory
-    /// for the table's slots.
-    #[test]
-    #[ignore = "daily"]
-    fn a_recipe_transfer_into_a_valid_table_moves_the_ingredients() {
-        use horizon_client::chunk::Chunk;
-        use horizon_client::items::ItemStack;
-        use std::sync::Arc;
-        super::super::native_guest_turn_tests::with_guests(|game| {
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            let table = game
-                .pack
-                .assets
-                .registry
-                .default_state("minecraft:crafting_table")
-                .unwrap();
-            game.world.set(1, 64, 1, table).unwrap();
-            game.lan.as_mut().unwrap().hub.guests.update(0, |guest| {
-                guest.brand = "horizon".into();
-                guest.inventory[0] = Some(ItemStack::new("minecraft:oak_planks", 2));
-            });
-            game.lan_open_crafting(12, [1, 64, 1]);
-            assert!(game.guest_menu_still_valid(12), "the table is in reach");
-            let window = game.lan.as_ref().unwrap().menus[&12]
-                .crafting
-                .table
-                .as_ref()
-                .unwrap()
-                .0;
-            game.guest_recipe_transfer(12, &{
-                let mut w = horizon_protocol::buf::Writer::new();
-                w.varint(window);
-                w.string("minecraft:stick");
-                w.data
-            });
-            let host = game.lan.as_ref().unwrap();
-            assert_eq!(host.hub.guests[0].inventory[0], None, "the planks left");
-            let (_, _, menu, _) = host.menus[&12].crafting.table.as_ref().unwrap();
-            let in_grid: u32 = (1..10)
-                .filter_map(|slot| menu.slot(slot))
-                .filter(|stack| &*stack.item == "minecraft:oak_planks")
-                .map(|stack| stack.count)
-                .sum();
-            assert_eq!(in_grid, 2, "both planks are in the table's grid");
-        });
-    }
-
-    /// handlePlaceRecipe compares the window id before `stillValid`: a
-    /// transfer into the 2x2 grid (window 0) sent while a table is open is
-    /// refused, even when the table is broken and validation closes it.
-    #[test]
-    #[ignore = "daily"]
-    fn a_grid_transfer_behind_a_broken_table_moves_nothing() {
-        use horizon_client::chunk::Chunk;
-        use horizon_client::items::ItemStack;
-        use std::sync::Arc;
-        super::super::native_guest_turn_tests::with_guests(|game| {
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            let registry = &game.pack.assets.registry;
-            let (table, air) = (
-                registry.default_state("minecraft:crafting_table").unwrap(),
-                registry.default_state("minecraft:air").unwrap(),
-            );
-            game.world.set(1, 64, 1, table).unwrap();
-            let planks = ItemStack::new("minecraft:oak_planks", 2);
-            game.lan.as_mut().unwrap().hub.guests.update(0, |guest| {
-                guest.brand = "horizon".into();
-                guest.inventory[0] = Some(planks.clone());
-            });
-            game.lan_open_crafting(12, [1, 64, 1]);
-            game.world.set(1, 64, 1, air).unwrap();
-            game.guest_recipe_transfer(12, &{
-                let mut w = horizon_protocol::buf::Writer::new();
-                w.varint(0);
-                w.string("minecraft:stick");
-                w.data
-            });
-            assert_eq!(
-                game.lan.as_ref().unwrap().hub.guests[0].inventory[0],
-                Some(planks)
-            );
-        });
-    }
-
-    /// Vanilla compares the window id with the current menu before
-    /// `stillValid`: a window-0 click sent behind a table that validation
-    /// closes (its block is gone) still changes nothing, even though window 0
-    /// is the current menu by the time the click would run.
-    #[test]
-    #[ignore = "daily"]
-    fn an_inventory_click_behind_a_broken_table_changes_nothing() {
-        use horizon_client::chunk::Chunk;
-        use horizon_client::items::ItemStack;
-        use horizon_protocol::packets::play::{ContainerClick, Serverbound};
-        use std::sync::Arc;
-        super::super::native_guest_turn_tests::with_guests(|game| {
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            let registry = &game.pack.assets.registry;
-            let (table, air) = (
-                registry.default_state("minecraft:crafting_table").unwrap(),
-                registry.default_state("minecraft:air").unwrap(),
-            );
-            game.world.set(1, 64, 1, table).unwrap();
-            let stone = ItemStack::new("minecraft:stone", 8);
-            game.lan.as_mut().unwrap().hub.guests.update(0, |guest| {
-                guest.inventory[0] = Some(stone.clone());
-            });
-            game.lan_open_crafting(12, [1, 64, 1]);
-            assert!(game.guest_menu_still_valid(12), "the table is in reach");
-            game.world.set(1, 64, 1, air).unwrap();
-            // A pickup of the first hotbar slot (inventory menu slot 36).
-            game.lan_guest_packet(
-                12,
-                Serverbound::ContainerClick(ContainerClick {
-                    container: 0,
-                    state: 0,
-                    slot: 36,
-                    button: 0,
-                    input: 0,
-                    changed: Vec::new(),
-                    carried: None,
-                }),
-            );
-            let host = game.lan.as_ref().unwrap();
-            assert!(
-                host.menus
-                    .get(&12)
-                    .is_none_or(|m| m.crafting.table.is_none()),
-                "validation closed the broken table"
-            );
-            let guest = &host.hub.guests[0];
-            assert_eq!(guest.inventory[0], Some(stone));
-            assert_eq!(guest.carried, None);
-            assert!(guest.craft_grid.iter().all(Option::is_none));
-        });
-    }
-
-    #[test]
-    #[ignore = "daily"]
+    #[ignore = "requires prepared game resources"]
     fn block_menu_handle_and_use_each_count_the_guest_once() {
         use horizon_client::chunk::Chunk;
         use mod_api::BlockUpdateFlags;
@@ -1484,7 +997,8 @@ mod tests {
             assert_eq!(game.lid_openers.get(&pos), Some(&1));
             game.guest_close_all(12);
             assert!(!game.lid_openers.contains_key(&pos));
-            // A block use starts once, when the hand-off installs the menu.
+            // A block use starts before leaving the guest turn; its hand-off
+            // must not start the same opener a second time.
             assert!(
                 game.as_guest(12, |game| game
                     .open_block_effect_menu([pos.0, pos.1, pos.2]))
@@ -1494,6 +1008,29 @@ mod tests {
             assert_eq!(game.lid_openers.get(&pos), Some(&1));
             game.guest_close_all(12);
             assert!(!game.lid_openers.contains_key(&pos));
+            struct StopMenu;
+            #[mod_api::__subscriptions]
+            impl mod_api::Hooks for StopMenu {
+                fn container_opened(
+                    &self,
+                    _: &mut dyn mod_api::ServerHost,
+                    _: &mut mod_api::ContainerOpenedEvent<'_>,
+                ) -> mod_api::Flow {
+                    mod_api::Flow::Cancel
+                }
+            }
+            mod_platform::testing::with_mods(
+                vec![mod_api::ModEntry::new("stop_menu", Box::new(StopMenu))].into(),
+                || {
+                    assert!(
+                        game.as_guest(12, |game| game
+                            .open_block_effect_menu([pos.0, pos.1, pos.2]))
+                            .is_some()
+                    );
+                    assert!(game.lan.as_ref().unwrap().hub.guests[0].menu.is_none());
+                    assert!(!game.lid_openers.contains_key(&pos));
+                },
+            );
             {
                 let value = 3;
                 game.lan
@@ -1543,7 +1080,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "requires prepared game resources"]
     fn block_menu_click_keeps_spent_action_on_cancellation() {
         use horizon_client::{chunk::Chunk, lan::guest::GuestKind};
         use mod_api::BlockUpdateFlags;
@@ -1579,7 +1116,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "requires prepared game resources"]
     fn block_parts_pick_and_use_on_the_server_and_for_a_guest() {
         use super::super::{lan::LanSettings, native_entity_refs::tests::with_game};
         use horizon_client::{
@@ -1597,33 +1134,22 @@ mod tests {
             atomic::{AtomicI32, AtomicUsize},
         };
 
-        struct Picker(Arc<Mutex<Vec<(bool, u128, Option<mod_api::GameMode>)>>>);
+        struct Picker(Arc<Mutex<Vec<bool>>>);
         #[mod_api::horizon_part]
         impl BlockPart for Picker {
             fn clone_item_stack(
                 &self,
-                host: &dyn Host,
+                _: &dyn Host,
                 event: &mut CloneItemStackEvent<'_>,
             ) -> Option<ItemStack> {
-                let player = host.acting_player()?;
-                let uuid = player.uuid();
-                let mode = player.game_mode(host);
-                self.0
-                    .lock()
+                self.0.lock().unwrap().push(event.include_data);
+                event.include_data.then(|| {
+                    mod_api::ItemStack::new(
+                        mod_api::__private::item_key("minecraft:diamond").unwrap(),
+                        1,
+                    )
                     .unwrap()
-                    .push((event.include_data, uuid, mode));
-                if !event.include_data {
-                    return None;
-                }
-                let item = match uuid {
-                    12 => "minecraft:diamond",
-                    13 => "minecraft:emerald",
-                    _ => return None,
-                };
-                Some(
-                    mod_api::ItemStack::new(mod_api::__private::item_key(item).unwrap(), 1)
-                        .unwrap(),
-                )
+                })
             }
         }
         #[derive(Clone)]
@@ -1690,7 +1216,7 @@ mod tests {
             }
         }
         struct Mod {
-            picks: Arc<Mutex<Vec<(bool, u128, Option<mod_api::GameMode>)>>>,
+            picks: Arc<Mutex<Vec<bool>>>,
             user: User,
         }
         #[mod_api::__subscriptions]
@@ -1779,7 +1305,6 @@ mod tests {
                     max_players: 2,
                     integrated: true,
                     levels: game.level_shapes,
-                    level_seeds: game.levels.runtime.seeds(),
                 };
                 game.lan_host(settings, net, config).unwrap();
                 let (tx, _rx) = std::sync::mpsc::channel();
@@ -2221,61 +1746,7 @@ mod tests {
                     &*guest.inventory[guest.selected].as_ref().unwrap().item,
                     "minecraft:wheat_seeds"
                 );
-                assert_eq!(
-                    *seen.lock().unwrap(),
-                    [
-                        (true, 12, Some(mod_api::GameMode::Creative)),
-                        (false, 12, Some(mod_api::GameMode::Creative)),
-                    ]
-                );
-
-                // A second guest runs as its own acting player and per-player stack,
-                // while declining falls back to the block's vanilla clone stack.
-                let (tx13, _rx13) = std::sync::mpsc::channel();
-                let mut guest13 = Guest::new(
-                    Joined {
-                        conn: 13,
-                        uuid: 13,
-                        name: "guest13".into(),
-                        properties: Vec::new(),
-                        info: ClientInformation::new(8),
-                        brand: String::new(),
-                        sender: PlayerSender::new(tx13, Arc::new(AtomicUsize::new(0))),
-                        latency: Arc::new(AtomicI32::new(0)),
-                        address: "127.0.0.1:2".parse().unwrap(),
-                        expected: false,
-                    },
-                    13,
-                    [0.5, 64.0, 2.0],
-                    10,
-                );
-                guest13.placed = true;
-                guest13.game_mode = 1;
-                game.lan.as_mut().unwrap().hub.guests.push(guest13);
-                game.lan_guest_packet(
-                    13,
-                    play::Serverbound::PickItemFromBlock(play::PickItemFromBlock {
-                        pos: [0, 64, 0],
-                        include_data: true,
-                    }),
-                );
-                let guest13 = &game.lan.as_ref().unwrap().hub.guests[1];
-                assert_eq!(
-                    &*guest13.inventory[guest13.selected].as_ref().unwrap().item,
-                    "minecraft:emerald"
-                );
-                game.lan_guest_packet(
-                    13,
-                    play::Serverbound::PickItemFromBlock(play::PickItemFromBlock {
-                        pos: [0, 64, 0],
-                        include_data: false,
-                    }),
-                );
-                let guest13 = &game.lan.as_ref().unwrap().hub.guests[1];
-                assert_eq!(
-                    &*guest13.inventory[guest13.selected].as_ref().unwrap().item,
-                    "minecraft:stone"
-                );
+                assert_eq!(*seen.lock().unwrap(), [true, false]);
 
                 // addBlockDataToItem runs on the part's item: a chest picked with
                 // its data gives the part's diamond carrying the chest's contents.
@@ -2302,16 +1773,7 @@ mod tests {
                     panic!("the chest's data is on the diamond");
                 };
                 assert!(components.contains_key(&"minecraft:container".into()));
-                assert_eq!(
-                    *seen.lock().unwrap(),
-                    [
-                        (true, 12, Some(mod_api::GameMode::Creative)),
-                        (false, 12, Some(mod_api::GameMode::Creative)),
-                        (true, 13, Some(mod_api::GameMode::Creative)),
-                        (false, 13, Some(mod_api::GameMode::Creative)),
-                        (true, 12, Some(mod_api::GameMode::Creative)),
-                    ]
-                );
+                assert_eq!(*seen.lock().unwrap(), [true, false, true]);
 
                 let hive = game
                     .pack
@@ -2332,39 +1794,13 @@ mod tests {
                         .iter()
                         .any(|item| &*item.stack.item == "minecraft:beehive")
                 );
-                assert_eq!(
-                    *seen.lock().unwrap(),
-                    [
-                        (true, 12, Some(mod_api::GameMode::Creative)),
-                        (false, 12, Some(mod_api::GameMode::Creative)),
-                        (true, 13, Some(mod_api::GameMode::Creative)),
-                        (false, 13, Some(mod_api::GameMode::Creative)),
-                        (true, 12, Some(mod_api::GameMode::Creative)),
-                    ]
-                );
-
-                // When no requesting player can be resolved, the part is not called
-                // and vanilla's clone item is kept.
-                game.native_lifecycle = Default::default();
-                game.lan_guest_packet(
-                    12,
-                    play::Serverbound::PickItemFromBlock(play::PickItemFromBlock {
-                        pos: [0, 64, 0],
-                        include_data: true,
-                    }),
-                );
-                let guest = &game.lan.as_ref().unwrap().hub.guests[0];
-                assert_eq!(
-                    &*guest.inventory[guest.selected].as_ref().unwrap().item,
-                    "minecraft:stone"
-                );
-                assert_eq!(seen.lock().unwrap().len(), 5);
+                assert_eq!(*seen.lock().unwrap(), [true, false, true]);
             })
         });
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "requires prepared game resources"]
     fn block_part_use_item_on_consumes_once() {
         use super::super::native_entity_refs::tests::with_game;
         use horizon_client::chunk::Chunk;
@@ -2432,7 +1868,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "requires prepared game resources"]
     fn replacing_empty_note_block_use_does_not_award_vanilla_stats() {
         use super::super::native_entity_refs::tests::with_game;
         use horizon_client::chunk::Chunk;
@@ -2502,7 +1938,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "requires prepared game resources"]
     fn fake_body_does_not_count_toward_sleep() {
         super::super::native_entity_refs::tests::with_game(|game| {
             game.player = Some(
@@ -2534,8 +1970,8 @@ mod tests {
         assert_eq!(copied_respawn_point(true, Some([0.5, 64.0, 0.5])), None);
     }
 
-    /// arismoko/horizon#4124: a STOP is measured from the START that named its block (`destroyPos`) —
-    /// an abort ends the dig the guest's button held but leaves that clock — and
+    /// #4124: a STOP is measured from the START that named its block (`destroyPos`) — an abort, or
+    /// a STOP from out of reach, ends the dig the guest's button held but leaves that clock — and
     /// breaks the block at 70 % of the dig, or the server finishes it alone from the same START.
     /// A guest that reaches a block only at a jump's apex keeps its dig this way, and no other
     /// block or new body inherits the clock.
@@ -2576,7 +2012,7 @@ mod tests {
         assert_eq!(stop_dig(&play, pos, false, 1015, 0.05), StopDig::Other);
     }
 
-    /// arismoko/horizon#3684: a player shrunk to `minecraft:scale` 0.1 who stands 0.05 from a
+    /// #3684: a player shrunk to `minecraft:scale` 0.1 who stands 0.05 from a
     /// wall has eyes 0.048 wide, which don't reach into it: they don't
     /// suffocate there, as a full-sized player 0.3 from the wall doesn't.
     #[test]
@@ -2712,7 +2148,7 @@ mod hotbar_tests {
     /// player by UUID and entity id; the same slot again fires neither, and a cancelled pre
     /// keeps the old slot with no post.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "requires prepared game resources"]
     fn a_hotbar_switch_fires_pre_then_post_and_pre_can_keep_the_slot() {
         let heard = Heard::default();
         let mods = vec![ModEntry::new("hotbar", Box::new(Hotbar(heard.clone())))].into();
@@ -2783,7 +2219,7 @@ mod respawn_position_tests {
     /// player's handle, and its new point, facing and copy choice are what
     /// the player gets.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "requires prepared game resources"]
     fn a_mod_moves_a_respawn_and_drops_the_point() {
         let heard = Heard::default();
         let mods = vec![ModEntry::new("east", Box::new(East(heard.clone())))].into();
@@ -2833,7 +2269,7 @@ mod respawn_position_tests {
     /// point facing the respawn direction, not the way it died, and keeps
     /// the point.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "requires prepared game resources"]
     fn a_listening_mod_leaves_the_respawn_as_it_was() {
         let heard = Arc::default();
         let mods = vec![ModEntry::new(
@@ -2874,39 +2310,7 @@ mod pickup_xp_tests {
     use super::super::native_entity_refs::tests::with_game;
     use super::super::native_item_places::tests::{guest, open_to_lan};
     use horizon_client::entities::ExperienceOrb;
-    use horizon_core::{geometry::Vec3, random::RandomSource};
-
-    #[test]
-    #[ignore = "daily"]
-    fn a_guest_picks_an_orb_with_their_own_random() {
-        with_game(|game| {
-            open_to_lan(game);
-            let mut g = guest(1);
-            g.loaded = true;
-            g.position = [16.0, 70.0, 0.5];
-            game.lan.as_mut().unwrap().hub.guests.push(g);
-            game.as_guest(1, |game| game.player.as_mut().unwrap().random.set_seed(0))
-                .unwrap();
-
-            // Section 0 comes before section 1 even though its orb joined second.
-            let right = Vec3::new(16.5, 70.0, 0.5);
-            let left = Vec3::new(15.5, 70.0, 0.5);
-            game.orbs.push(ExperienceOrb::new(41, right, Vec3::ZERO, 7));
-            game.orbs.push(ExperienceOrb::new(40, left, Vec3::ZERO, 1));
-            game.guest_orbs(0);
-            game.guest_orbs(0);
-
-            let guest = &game.lan.as_ref().unwrap().hub.guests[0];
-            assert_eq!(guest.xp_total, 7);
-            assert_eq!(game.orbs.len(), 1);
-            assert_eq!(game.orbs[0].id, 40);
-            // Seed 0 after nextInt(2) and the cooldown tick's nextInt(1).
-            assert_eq!(
-                guest.motion.as_ref().unwrap().random.clone().next_int(),
-                1_033_096_058
-            );
-        });
-    }
+    use horizon_core::geometry::Vec3;
 
     /// Listens to `pickup_xp`, canceling it when told to.
     struct Listen(bool);
@@ -2940,7 +2344,6 @@ mod pickup_xp_tests {
                 attachment_lifetime: Default::default(),
                 rotation: [0.0, 0.0],
                 join: Default::default(),
-                section_order: 0,
                 id: 40,
                 position: p,
                 previous: p,
@@ -2948,17 +2351,13 @@ mod pickup_xp_tests {
                 value: 7,
                 age: 0,
                 on_ground: true,
-                support: Default::default(),
                 count: 1,
-                fire_ticks: 0,
                 ticks: 0,
                 air: 300,
                 health: 5,
                 no_gravity: true,
                 following: None,
-                first_tick: false,
                 fall_distance: 0.0,
-                size_answer: None,
             });
             game.guest_orbs(0);
             let left = game.orbs.iter().any(|o| o.id == 40);
@@ -2970,7 +2369,7 @@ mod pickup_xp_tests {
     /// `PlayerXpEvent.PickupXp` through the shared `listened` probe: a pickup goes the
     /// same with no listener and with one that changes nothing, and a cancel keeps the orb.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources"]
     fn pickup_xp_is_the_same_with_and_without_a_listener() {
         let none = take_orb();
         assert_eq!(none, (false, 7));
@@ -2991,7 +2390,7 @@ mod respawn_world_point_tests {
 
     /// PlayerList.respawn sends world respawn data, independently of the personal landing.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn guest_respawn_keeps_world_information_distinct_from_personal_landing() {
         let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
         let settings = Settings::default();
@@ -3060,7 +2459,6 @@ mod respawn_world_point_tests {
                 max_players: 2,
                 integrated: false,
                 levels: Default::default(),
-                level_seeds: Default::default(),
             },
         )
         .unwrap();
@@ -3147,7 +2545,7 @@ mod swing_echo_tests {
     /// placed (SUCCESS) is the client's own swing, a bed's use
     /// (SUCCESS_SERVER) is not (#9887).
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn only_a_server_only_use_swings_back_to_the_player() {
         let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
         let settings = Settings::default();
@@ -3227,7 +2625,6 @@ mod swing_echo_tests {
                 max_players: 2,
                 integrated: false,
                 levels: Default::default(),
-                level_seeds: Default::default(),
             },
         )
         .unwrap();
@@ -3391,7 +2788,7 @@ mod guest_close_listener_tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES and scratch homes/cwd"]
     fn ordinary_guest_final_close_posts_to_actual_listener() {
         let root = std::path::PathBuf::from(
             std::env::var_os("HORIZON_TEST_RESOURCES").expect("prepared resources required"),
@@ -3463,7 +2860,6 @@ mod guest_close_listener_tests {
                 max_players: 4,
                 integrated: false,
                 levels: Default::default(),
-                level_seeds: Default::default(),
             },
         )
         .unwrap();
@@ -3733,7 +3129,6 @@ mod item_on_block_cooldown_tests {
                 max_players: 2,
                 integrated: false,
                 levels: Default::default(),
-                level_seeds: Default::default(),
             },
         )
         .unwrap();
@@ -3882,17 +3277,17 @@ mod item_on_block_cooldown_tests {
         }
     }
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn failed_stick_use_keeps_group_available_for_placement() {
         placement_control(None);
     }
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn actual_guest_placement_starts_its_cooldown() {
         placement_control(Some(true));
     }
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn actual_guest_second_placement_is_rejected() {
         placement_control(Some(false));
     }
@@ -3911,48 +3306,20 @@ mod boat_holder_movement_tests;
 mod bundle_slot_tests;
 
 #[cfg(test)]
-#[path = "tests/container_opener_tests.rs"]
-mod container_opener_tests;
-
-#[cfg(test)]
 #[path = "tests/crack_feedback_tests.rs"]
 mod crack_feedback_tests;
-
-#[cfg(test)]
-#[path = "tests/death_menu_drops_tests.rs"]
-mod death_menu_drops_tests;
-
-#[cfg(test)]
-#[path = "tests/discarded_mob_tests.rs"]
-mod discarded_mob_tests;
-
-#[cfg(test)]
-#[path = "tests/interaction_target_box_tests.rs"]
-mod interaction_target_box_tests;
 
 #[cfg(test)]
 #[path = "tests/menu_still_valid_tests.rs"]
 mod menu_still_valid_tests;
 
 #[cfg(test)]
-#[path = "tests/blockless_menu_button_tests.rs"]
-mod blockless_menu_button_tests;
-
-#[cfg(test)]
 #[path = "tests/projectile_lifecycle_tests.rs"]
 mod projectile_lifecycle_tests;
 
 #[cfg(test)]
-#[path = "tests/respawn_cooldown_tests.rs"]
-mod respawn_cooldown_tests;
-
-#[cfg(test)]
 #[path = "tests/spin_target_tests.rs"]
 mod spin_target_tests;
-
-#[cfg(test)]
-#[path = "tests/execution_role_tests.rs"]
-mod execution_role_tests;
 
 #[cfg(test)]
 #[path = "tests/spawn_protection_tests.rs"]

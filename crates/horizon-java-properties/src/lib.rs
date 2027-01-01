@@ -32,18 +32,8 @@ impl Properties {
         self.map.remove(key)
     }
 
-    /// Java's properties loader over already decoded characters.
+    /// Properties.load(Reader) over already decoded characters.
     pub fn load(text: &[char]) -> Result<Self, Malformed> {
-        Self::load_locating(text).map_err(|(e, _)| e)
-    }
-
-    /// [`Properties::load_file`], naming on failure the line (from 1) of the entry that broke it: its last
-    /// line when it is continued, lines ending at `\n`, `\r` or `\r\n` as the loader ends them.
-    pub fn load_file_locating(bytes: &[u8]) -> Result<Self, (Malformed, usize)> {
-        Self::load_locating(&decode_file(bytes))
-    }
-
-    fn load_locating(text: &[char]) -> Result<Self, (Malformed, usize)> {
         let mut out = Self::default();
         let mut reader = LineReader {
             chars: text,
@@ -82,9 +72,8 @@ impl Properties {
                 }
                 value_start += 1;
             }
-            let at = |e| (e, line_at(&text[..reader.pos]));
-            let key = load_convert(&line[..key_len]).map_err(at)?;
-            let value = load_convert(&line[value_start..]).map_err(at)?;
+            let key = load_convert(&line[..key_len])?;
+            let value = load_convert(&line[value_start..])?;
             out.map.insert(key, value);
         }
         Ok(out)
@@ -93,15 +82,18 @@ impl Properties {
     /// Settings.loadFromFile: UTF-8 with errors reported, falling back to
     /// ISO-8859-1 for the whole file. A missing file is an empty set.
     pub fn load_file(bytes: &[u8]) -> Result<Self, Malformed> {
-        Self::load(&decode_file(bytes))
+        match std::str::from_utf8(bytes) {
+            Ok(s) => Self::load(&s.chars().collect::<Vec<_>>()),
+            Err(_) => Self::load(&bytes.iter().map(|&b| char::from(b)).collect::<Vec<_>>()),
+        }
     }
 
-    /// Java's properties loader for an input stream: ISO-8859-1.
+    /// Properties.load(InputStream): ISO-8859-1.
     pub fn load_latin1(bytes: &[u8]) -> Result<Self, Malformed> {
         Self::load(&bytes.iter().map(|&b| char::from(b)).collect::<Vec<_>>())
     }
 
-    /// Java's properties store with comments: comment, date, then the entries
+    /// Properties.store(Writer, comments): comment, date, then the entries
     /// sorted by key, with `escUnicode` off (the Writer variant) or on (the
     /// OutputStream variant, whose bytes are ISO-8859-1).
     pub fn store(&self, comment: Option<&str>, date: &str, esc_unicode: bool) -> String {
@@ -125,29 +117,7 @@ impl Properties {
     }
 }
 
-/// Settings.loadFromFile's decoding: UTF-8, or ISO-8859-1 for the whole file when it isn't UTF-8.
-fn decode_file(bytes: &[u8]) -> Vec<char> {
-    match std::str::from_utf8(bytes) {
-        Ok(s) => s.chars().collect(),
-        Err(_) => bytes.iter().map(|&b| char::from(b)).collect(),
-    }
-}
-
-/// The line `read` ends on: the line reader stops just past a line's last character, or on its `\r` of a
-/// `\r\n`.
-fn line_at(read: &[char]) -> usize {
-    let ends = read
-        .iter()
-        .enumerate()
-        .filter(|&(i, &c)| c == '\n' || (c == '\r' && read.get(i + 1) != Some(&'\n')))
-        .count();
-    match read.last() {
-        Some('\n' | '\r') => ends,
-        _ => ends + 1,
-    }
-}
-
-/// The platform line separator.
+/// System.lineSeparator().
 pub fn line_separator() -> &'static str {
     if cfg!(windows) { "\r\n" } else { "\n" }
 }
@@ -157,7 +127,7 @@ struct LineReader<'a> {
     pos: usize,
 }
 impl LineReader<'_> {
-    /// Java's logical-line reader: one logical line, leading whitespace skipped,
+    /// LineReader.readLine: one logical line, leading whitespace skipped,
     /// comments and blank lines dropped, backslash-newline continuations joined.
     fn read_line(&mut self) -> Option<Vec<char>> {
         let mut line: Vec<char> = Vec::new();
@@ -320,7 +290,7 @@ fn save_convert(s: &str, escape_space: bool, esc_unicode: bool) -> String {
     out
 }
 
-/// Java's comments writer.
+/// Properties.writeComments.
 fn write_comments(out: &mut String, comments: &str, nl: &str) {
     out.push('#');
     let units: Vec<u16> = comments.encode_utf16().collect();
@@ -391,7 +361,7 @@ pub fn now_millis() -> i64 {
         .map_or(0, |d| d.as_millis() as i64)
 }
 
-/// The JDK date string in UTC: "EEE MMM dd HH:mm:ss zzz yyyy".
+/// java.util.Date.toString in UTC: "EEE MMM dd HH:mm:ss zzz yyyy".
 pub fn date_string(millis: i64) -> String {
     const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
     const MONTHS: [&str; 12] = [
@@ -435,24 +405,6 @@ mod tests {
         assert_eq!(p.get("cr"), Some("1"));
         assert_eq!(p.get("next"), Some("2"));
     }
-    /// `LineReader.readLine` (run on JDK 25.0.3) treats `#` and `!` as a comment when the logical line
-    /// is still empty, so after a continuation that left it empty the line is a comment, while on a
-    /// line that has content the `#` is a value character.
-    #[test]
-    fn a_hash_on_an_empty_continued_line_is_a_comment() {
-        let p = load("\\\n#x=1\n");
-        assert_eq!(p.get("#x"), None);
-        let p = load("  \\\r\n  !y=2\nz=3\n");
-        assert_eq!((p.get("!y"), p.get("z")), (None, Some("3")));
-        let p = load("\\\n\n#c=1\nk=v\n");
-        assert_eq!((p.get("#c"), p.get("k")), (None, Some("v")));
-        let p = load("k=\\\n#v\n");
-        assert_eq!(p.get("k"), Some("#v"));
-        // The comment is skipped whole: its bad escape is never read.
-        let p = load("\\\n#note=\\uZZZZ\nk=v\n");
-        assert_eq!(p.get("k"), Some("v"));
-    }
-
     #[test]
     fn stores_sorted_and_escaped() {
         let mut p = Properties::default();
@@ -460,7 +412,7 @@ mod tests {
         p.put("motd", " A=B#".into());
         p.put("b key", "é".into());
         let s = p.store(Some("Minecraft server properties"), "DATE", false);
-        // Each line ends in the platform line separator, as Java's buffered writer newLine writes it.
+        // Each line ends in System.lineSeparator(), as BufferedWriter.newLine writes it.
         assert_eq!(
             s,
             "#Minecraft server properties\n#DATE\nb\\ key=é\nlevel-type=minecraft\\:normal\nmotd=\\ A\\=B\\#\n"

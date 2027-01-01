@@ -283,7 +283,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources"]
     fn handles_create_update_list_and_go_stale_like_bossbar_commands() {
         with_game(|game| {
             let config = HubConfig {
@@ -299,7 +299,6 @@ mod tests {
                 max_players: 10,
                 integrated: true,
                 levels: game.level_shapes,
-                level_seeds: game.levels.runtime.seeds(),
             };
             let mut net = NetConfig::lan(0, "test".into(), 10);
             net.listen = false;
@@ -354,7 +353,7 @@ mod tests {
 
             // Nobody sees it until a player is added.
             let seen =
-                |game: &Game<'_>, uuid: u128| game.boss_sent_state(uuid, bar_uuid(game, bar));
+                |game: &Game<'_>, uuid: u128| game.bosses.sent_state(uuid, bar_uuid(game, bar));
             assert_eq!(seen(game, 123), None);
             assert!(bar.add_player(game, a));
             assert!(bar.add_player(game, a));
@@ -477,7 +476,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources"]
     fn generated_text_crossings_refuse_too_deep_before_boss_bar_writes() {
         with_game(|game| {
             let bar = mod_api::prelude::BossBarsServerHost::create_boss_bar(
@@ -554,7 +553,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources"]
     fn saved_bars_are_found_before_any_tick() {
         with_game(|game| {
             let dir = std::env::temp_dir().join(format!("boss-early-{}", std::process::id()));

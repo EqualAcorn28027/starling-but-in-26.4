@@ -21,7 +21,6 @@
 .DS_Store
 # What the client writes to its working directory when run from the repo root.
 /options.txt
-/command_history.txt
 /debug-profile.json
 /horizon.txt
 /horizon-graphics.txt
@@ -29,6 +28,9 @@
 /horizon-extras.txt
 /horizon-player.txt
 /servers.dat
+/touch-layout.json
+/resourcepacks/
+/horizon-mods/
 /screenshots/
 /.horizon-cache/
 # The same cache real-Game tests write, from the crate's own directory.
@@ -37,13 +39,7 @@
 /crash-reports/
 /debug/
 
+# Mod storage the game writes beside a mod it runs (--dev-mod of a source folder).
+.horizon-mod-data/
 # Release-only compiled original exporter bundle.
 /exporters/
-# A local build's Microsoft client ID (launcher/build.rs): never committed.
-/launcher/.msa-client-id
-
-# Visual Studio editor state.
-.vs/
-
-# Crowdin's export, read by tools/crowdin_import.py: the lang files are the copy that ships.
-/l10n/

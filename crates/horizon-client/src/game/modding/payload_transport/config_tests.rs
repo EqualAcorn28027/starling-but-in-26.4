@@ -163,7 +163,7 @@ impl Hooks for Probe {
 
 // A controlled peer holds known packs while the real server executor replies.
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs HORIZON_TEST_RESOURCES; starts a real integrated server and TCP peer"]
 fn tcp_configuration_reply_precedes_finish() {
     super::tests::require_resources();
     if super::super::native_entity_refs::tests::run_fresh_cases(

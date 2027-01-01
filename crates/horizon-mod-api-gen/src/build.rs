@@ -1,5 +1,6 @@
 //! Cargo-facing generation: the mod API's and the game's generated files.
-use super::{Catalog, Target, free_function_source, host, sources};
+use super::{Catalog, Target, free_function_source, host, native_hook_files, sources};
+use quote::ToTokens;
 use std::{fs, path::Path};
 mod vocab_boundary;
 
@@ -13,18 +14,6 @@ fn write_vocab_output(
     vocab_boundary::validate_with_modules(name, code, inventory, sources)
         .map_err(|e| format!("{name}: {e}"))?;
     write_if_changed(out_dir.join(name), code).map_err(|e| e.to_string())
-}
-
-/// Register one generated-wire source with Cargo, unless it is a directory
-/// or a Markdown file. A directory entry fingerprints its whole tree
-/// recursively, subsuming the per-file lists `track_inner` already emits
-/// (the `.md` skip included); the one discovery directory generation needs,
-/// the wire trait roles, is registered there instead, and the codec scan
-/// reports its `.rs` files individually. No generation reads Markdown.
-fn track_wire_source(path: &Path) {
-    if !path.is_dir() && path.extension().is_none_or(|ext| ext != "md") {
-        crate::rerun_if_changed(&path.display());
-    }
 }
 
 /// Preserve output timestamps when generation produces identical bytes.
@@ -43,31 +32,7 @@ pub fn write_if_changed(path: impl AsRef<Path>, bytes: impl AsRef<[u8]>) -> std:
 /// Generate only this crate's files, tracking every source read by the generator.
 /// `root` is supplied at run time by the consuming crate's build script.
 pub fn generate(root: &Path, out_dir: &Path, target: Target) -> Result<(), String> {
-    generate_output(root, out_dir, target, false)
-}
-
-/// Generate the API guest and its snapshot-only hook record provenance.
-pub fn generate_api_snapshot(root: &Path, out_dir: &Path) -> Result<(), String> {
-    generate_output(root, out_dir, Target::Api, true)
-}
-
-fn generate_output(
-    root: &Path,
-    out_dir: &Path,
-    target: Target,
-    snapshot_records: bool,
-) -> Result<(), String> {
-    // Only the client generation reads the whole game tree (named-hook scan,
-    // host forwarders, LAN/native-hook module discovery); Api and Vocab read
-    // the native-hook files `sources` parses, widened by `track` itself when
-    // a named hook lives outside that directory. The wire trait roles are
-    // Api/Vocab inputs; the parts template registers itself in
-    // `parts::source`, which Api and Client reach indirectly.
-    match target {
-        Target::Client => track_inner(root, true, false, false)?,
-        Target::Api => track_inner(root, false, true, false)?,
-        Target::Vocab => track_inner(root, false, true, true)?,
-    }
+    track(root, !matches!(&target, Target::Vocab))?;
     let inventory = if matches!(target, Target::Vocab) {
         let path = root.join("tools/layering/mod_vocab_state.json");
         crate::rerun_if_changed(&path.display());
@@ -86,20 +51,16 @@ fn generate_output(
     let generated = sources(root, super::FillMode::Require)?;
     let outputs = match target {
         Target::Client => vec![
+            ("native_hook_modules.rs", native_hook_modules(root)?),
             (
-                "native_hook_modules.rs",
-                horizon_game_discovery::native_hook_modules(root)?,
+                "lan_action_modules.rs",
+                super::game_modules::lan_action_modules(
+                    &root.join("crates/horizon-client/src/game/network/lan_actions"),
+                )?,
             ),
-            ("lan_action_modules.rs", {
-                let directory = root.join("crates/horizon-client/src/game/network/lan_actions");
-                horizon_game_discovery::lan_action_modules(
-                    &directory,
-                    Catalog::modules(&directory).map_err(|e| e.to_string())?,
-                )?
-            }),
             ("game_host_modules.rs", game_host_modules(root)?),
             ("mod_api_fire_generated.rs", generated.fire),
-            // The mob tick's goal read view (arismoko/horizon#1077), included beside the
+            // The mob tick's goal read view (#1077), included beside the
             // engine's `GoalCx` in `mobs/part_goals.rs`.
             ("mod_api_goal_view_generated.rs", generated.goal_view),
         ],
@@ -129,39 +90,18 @@ fn generate_output(
                 ("mod_api_generated.rs", hooks.as_str()),
                 ("mod_api_generated_host.rs", generated.host.as_str()),
             ];
+            let (providers, sources) = super::capability_providers::generate(root, &included)?;
             // The resolver recurses through the API's types: give it a deep stack.
-            // Build one Index inside the scoped thread and reuse it across capability
-            // providers and wire generation (Index holds syn ASTs and is !Send).
-            let mut native_records = super::wire::NativeHookRecords::new();
-            let records = snapshot_records.then_some(&mut native_records);
-            let (providers, generated_wire) = std::thread::scope(|scope| {
+            let generated_wire = std::thread::scope(|scope| {
                 std::thread::Builder::new()
                     .stack_size(64 << 20)
-                    .spawn_scoped(scope, || {
-                        let mut index = super::index::Index::new(root, &included);
-                        let providers =
-                            super::capability_providers::generate_from_index(&mut index)?;
-                        let generated_wire = super::wire::generate_with_index(
-                            root,
-                            index,
-                            providers.as_str(),
-                            records,
-                        )?;
-                        Ok::<_, String>((providers, generated_wire))
-                    })
+                    .spawn_scoped(scope, || super::wire::generate(root, &included))
                     .map_err(|e| e.to_string())?
                     .join()
                     .map_err(|_| "generating the wire impls panicked".to_string())?
             })?;
-            if snapshot_records {
-                write_if_changed(
-                    out_dir.join("native-hook-records.json"),
-                    serde_json::to_vec(&native_records).map_err(|e| e.to_string())?,
-                )
-                .map_err(|e| e.to_string())?;
-            }
-            for path in &generated_wire.sources {
-                track_wire_source(path);
+            for path in sources.iter().chain(&generated_wire.sources) {
+                crate::rerun_if_changed(&path.display());
             }
             let outputs = vec![
                 (host::AREAS_OUTPUT, generated.areas),
@@ -249,136 +189,31 @@ mod generated_visibility_tests {
     }
 }
 
-#[cfg(test)]
-mod track_tests {
-    use super::*;
-
-    #[test]
-    fn wire_sources_skip_directories_and_markdown() {
-        let root =
-            std::env::temp_dir().join(format!("fnr-wire-source-track-{}", std::process::id()));
-        let nested = root.join("traits");
-        fs::create_dir_all(&nested).unwrap();
-        let markdown = nested.join("README.md");
-        let role = nested.join("NewTrait.import");
-        let source = nested.join("codec.rs");
-        for path in [&markdown, &role, &source] {
-            fs::write(path, "").unwrap();
+pub(crate) fn native_hook_modules(root: &Path) -> Result<String, String> {
+    let mut modules = String::new();
+    for path in native_hook_files(root)? {
+        let module = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .ok_or_else(|| format!("{}: invalid native hook module name", path.display()))?;
+        if matches!(module, "mod" | "shared") {
+            continue;
         }
-        crate::CAPTURED_RERUNS.set(Some(Vec::new()));
-        for path in [&nested, &markdown, &role, &source] {
-            track_wire_source(path);
-        }
-        let captured = crate::CAPTURED_RERUNS.take().unwrap();
-        let watched: Vec<String> = captured
-            .iter()
-            .map(|path| path.replace('\\', "/"))
-            .collect();
-        assert!(
-            watched.iter().any(|path| path.ends_with("codec.rs")),
-            "{watched:?}"
-        );
-        assert!(
-            watched.iter().any(|path| path.ends_with("NewTrait.import")),
-            "{watched:?}"
-        );
-        assert!(
-            !watched.iter().any(|path| path.ends_with("README.md")),
-            "{watched:?}"
-        );
-        assert!(
-            !watched.iter().any(|path| path.ends_with("/traits")),
-            "{watched:?}"
-        );
-        fs::remove_dir_all(root).unwrap();
+        syn::parse_str::<syn::Ident>(module).map_err(|e| e.to_string())?;
+        let path = fs::canonicalize(&path).map_err(|e| e.to_string())?;
+        modules.push_str(&format!("#[path = {path:?}] mod {module};\n"));
     }
-
-    /// The per-target lists `generate_output` registers before generating:
-    /// Api/Vocab watch the trait roles (files and the discovery directory)
-    /// and Vocab alone the parts template, while no list watches a `src`
-    /// tree root or a Markdown file.
-    #[test]
-    #[ignore = "daily"]
-    fn per_target_track_lists_watch_roles_and_template_without_docs_or_tree_roots() {
-        let lists = std::thread::Builder::new()
-            .stack_size(64 << 20)
-            .spawn(|| {
-                let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-                let mut lists = Vec::new();
-                for (all_game, wire_roles, parts_template) in [
-                    (true, false, false),
-                    (false, true, false),
-                    (false, true, true),
-                ] {
-                    crate::CAPTURED_RERUNS.set(Some(Vec::new()));
-                    let result = track_inner(&root, all_game, wire_roles, parts_template);
-                    let captured = crate::CAPTURED_RERUNS.take().unwrap();
-                    result.unwrap();
-                    lists.push(
-                        captured
-                            .into_iter()
-                            .map(|path| path.replace('\\', "/"))
-                            .collect::<Vec<_>>(),
-                    );
-                }
-                lists
-            })
-            .unwrap()
-            .join()
-            .unwrap();
-        let (client, api, vocab) = (&lists[0], &lists[1], &lists[2]);
-        let has = |list: &[String], suffix: &str| list.iter().any(|path| path.ends_with(suffix));
-        for list in [client, api, vocab] {
-            assert!(
-                !list.iter().any(|path| path.ends_with(".md")),
-                "a Markdown file is watched: {list:?}"
-            );
-            assert!(
-                !has(list, "/crates/horizon-mod-vocab/src"),
-                "the vocabulary tree root is watched: {list:?}"
-            );
-            assert!(
-                !has(list, "/crates/horizon-mod-api/src"),
-                "the mod-api tree root is watched: {list:?}"
-            );
-        }
-        for list in [api, vocab] {
-            assert!(
-                has(list, "/crates/horizon-mod-vocab/src/wire/traits"),
-                "the trait-roles discovery directory is not watched: {list:?}"
-            );
-            for extension in [".import", ".export"] {
-                assert!(
-                    list.iter()
-                        .any(|path| path.contains("wire/traits/") && path.ends_with(extension)),
-                    "a {extension} trait role is not watched: {list:?}"
-                );
-            }
-        }
-        assert!(
-            !client.iter().any(|path| path.contains("wire/traits")),
-            "the client watches the wire trait roles: {client:?}"
-        );
-        assert!(
-            has(vocab, "/crates/horizon-mod-vocab/src/parts/unions.rs.in"),
-            "Vocab does not watch the parts template: {vocab:?}"
-        );
-        for list in [client, api] {
-            assert!(
-                !has(list, "/crates/horizon-mod-vocab/src/parts/unions.rs.in"),
-                "an unowned parts template is watched: {list:?}"
-            );
-        }
-        assert!(
-            has(client, "/crates/horizon-client/src/game"),
-            "the client does not watch the game tree: {client:?}"
-        );
-    }
+    Ok(modules)
 }
 
 /// The game's side of the host traits: one module for each area file of `game/host/`.
 pub(crate) fn game_host_modules(root: &Path) -> Result<String, String> {
-    let mut modules = horizon_game_discovery::host_modules(root)?;
+    let dir = root.join("crates/horizon-client/src/game/host");
+    let mut modules = String::new();
+    for stem in ["draw", "services"] {
+        let path = fs::canonicalize(dir.join(format!("{stem}.rs"))).map_err(|e| e.to_string())?;
+        modules.push_str(&format!("#[path = {path:?}] pub(crate) mod {stem};\n"));
+    }
     modules.push_str(&format!(
         "mod generated {{\n{}\n}}\n",
         host::game_forwarders(root)?
@@ -442,37 +277,143 @@ fn render_records_need_no_game_sources() {
     generate_render(&root, &root).unwrap();
     let generated = fs::read_to_string(root.join("native_render_generated.rs")).unwrap();
     let file = syn::parse_file(&generated).unwrap();
-    for name in [
-        "CelestialSkyEvent",
-        "HandDrawnEvent",
-        "RenderNeedsEvent",
-        "WorldCloudsEvent",
-        "WorldDrawnEvent",
-        "WorldViewDrawnEvent",
-        "WorldViewsEvent",
-    ] {
-        assert!(
-            file.items
-                .iter()
-                .any(|item| matches!(item, syn::Item::Struct(record) if record.ident == name)),
-            "missing standalone render record {name}"
-        );
-    }
+    assert_eq!(
+        file.items
+            .iter()
+            .filter(|item| matches!(item, syn::Item::Struct(_)))
+            .count(),
+        5
+    );
     fs::remove_dir_all(root).unwrap();
 }
 
-pub(super) fn track(root: &Path, all_game: bool) -> Result<(), String> {
-    // The wire-host and test-fixture callers read the union of the per-target
-    // lists, so they watch the wire roles and the parts template too.
-    track_inner(root, all_game, true, true)
+#[test]
+#[ignore = "daily"]
+fn listed_render_slots_have_eligible_points() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    super::points::game_points(&root).unwrap();
 }
 
-fn track_inner(
+/// The `mod_api` types with a `Wire` layout ([`super::wire`]), for point records.
+/// A source tree without the mod API (a generator fixture's) has none.
+pub(crate) fn wire_types(root: &Path) -> Result<std::collections::BTreeSet<String>, String> {
+    if !root.join("crates/horizon-mod-vocab/src/hooks").is_dir() {
+        return Ok(Default::default());
+    }
+    let generated = sources(root, super::FillMode::Require)?;
+    wire_types_from_sources(root, &generated)
+}
+
+/// Resolve Wire layouts from already validated, immutable API sources.
+/// The caller has established that the mod API directory exists.
+pub(super) fn wire_types_from_sources(
     root: &Path,
-    all_game: bool,
-    wire_roles: bool,
-    parts_template: bool,
-) -> Result<(), String> {
+    generated: &super::Sources,
+) -> Result<std::collections::BTreeSet<String>, String> {
+    let included = [
+        (host::AREAS_OUTPUT, generated.areas.as_str()),
+        ("mod_api_generated.rs", generated.hooks.as_str()),
+        ("mod_api_generated_host.rs", generated.host.as_str()),
+    ];
+    // The resolver recurses through the API's types: give it a deep stack.
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn_scoped(scope, || super::wire::owned_types(root, &included))
+            .map_err(|e| e.to_string())?
+            .join()
+            .map_err(|_| "reading the wire types panicked".to_string())?
+    })
+}
+
+/// `horizon-mod-points`' generated file: each point's record, `PointId` and typed function constructors,
+/// from the game's source, tracking the game module's files.
+pub fn generate_points(root: &Path, out_dir: &Path) -> Result<(), String> {
+    crate::interface_cache::with_cache(out_dir, || {
+        crate::source::with_walk_cache(|| generate_points_inner(root, out_dir))
+    })
+}
+
+/// Generate the engine-owned point vocabulary and typed dispatch.
+pub fn generate_engine_points(root: &Path, out_dir: &Path) -> Result<(), String> {
+    crate::interface_cache::with_cache(out_dir, || {
+        crate::source::with_walk_cache(|| {
+            for path in super::points::tracked(root).map_err(|e| format!("[step tracked]: {e}"))? {
+                crate::rerun_if_changed(&path.display());
+            }
+            crate::rerun_if_staged(root);
+            let points = super::points::game_points(root)
+                .map_err(|e| format!("[step game_points]: {e}"))?;
+            println!("cargo:rerun-if-env-changed=HORIZON_POINT_NAMES");
+            let selected = std::env::var("HORIZON_POINT_NAMES")
+                .ok()
+                .map(|json| {
+                    serde_json::from_str::<std::collections::BTreeSet<String>>(&json)
+                        .map_err(|error| format!("HORIZON_POINT_NAMES: {error}"))
+                })
+                .transpose()?;
+            let code = super::points::engine_records(&points, selected.as_ref());
+                        // TEMP DEBUG: dump the generated code so a syntax error is locatable.
+            let _ = std::fs::write("/tmp/engine_points_dump.rs", &code);
+            let generated = syn::parse_file(&code).map_err(|e| format!("engine points: {e}"))?;
+            let mut code = String::new();
+            for item in generated.items {
+                code.push_str(&item.to_token_stream().to_string());
+                code.push('\n');
+            }
+            write_if_changed(out_dir.join("engine_points.rs"), code).map_err(|e| e.to_string())
+        })
+    })
+}
+
+pub(super) fn generate_points_inner(root: &Path, out_dir: &Path) -> Result<(), String> {
+    // Phase durations for CI's build report (points-timing.txt beside the output); never read back.
+    let started = std::time::Instant::now();
+    let mut timing = String::new();
+    let mut phase = |name: &str| {
+        timing.push_str(&format!("{name} {:.2}s\n", started.elapsed().as_secs_f64()));
+    };
+    let src = root.join("crates/horizon-client/src");
+    crate::rerun_if_changed(&src.join("game.rs").display());
+    crate::rerun_if_changed(&src.join("game").display());
+    for path in super::points::tracked(root)? {
+        crate::rerun_if_changed(&path.display());
+    }
+    phase("tracked");
+    println!("cargo:rerun-if-env-changed=HORIZON_POINT_NAMES");
+    let selected = std::env::var("HORIZON_POINT_NAMES")
+        .ok()
+        .map(|json| {
+            serde_json::from_str::<std::collections::BTreeSet<String>>(&json)
+                .map_err(|error| format!("HORIZON_POINT_NAMES: {error}"))
+        })
+        .transpose()?;
+    // Only a staged copy compiles the points' sites into the game; the wasm host's listener
+    // fixture brings its own.
+    crate::rerun_if_staged(root);
+    let staged =
+        root.join(".horizon-source-staged").is_file() || cfg!(feature = "listener-fixture");
+    let points = super::points::game_points(root)?;
+    phase("game_points");
+    let code = super::points::records_selected(&points, selected.as_ref())
+        + &format!(
+            "/// Whether this build compiled the points' sites into the game: only the prebuilt game, built from a staged copy of the source, has them. A build without them refuses every listener at load.\npub const STAGED: bool = {staged};\n"
+        );
+    phase("records");
+    let generated = syn::parse_file(&code).map_err(|e| format!("generated Rust: points: {e}"))?;
+    // A single multi-megabyte line makes Clippy's source lookups prohibitively slow.
+    let mut code = String::new();
+    for item in generated.items {
+        code.push_str(&item.to_token_stream().to_string());
+        code.push('\n');
+    }
+    phase("format");
+    write_if_changed(out_dir.join("points_generated.rs"), code).map_err(|e| e.to_string())?;
+    phase("written");
+    fs::write(out_dir.join("points-timing.txt"), timing).map_err(|e| e.to_string())
+}
+
+pub(super) fn track(root: &Path, all_game: bool) -> Result<(), String> {
     fn directory(path: &Path, extension: &str, recursive: bool) -> Result<(), String> {
         // Track the directory as well: adding a helper source or fragment changes the inputs.
         crate::rerun_if_changed(&path.display());
@@ -486,51 +427,7 @@ fn track_inner(
         }
         Ok(())
     }
-    // The vocabulary sources generation reads, file by file: the index and
-    // schema walks parse every `.rs` under `src/`, the parts template is not
-    // Rust, and the wire trait roles are `.import`/`.export` files. Watching
-    // the directory itself would rerun generation for any file there, docs
-    // included, because Cargo fingerprints directories recursively. A new
-    // module arrives with an edit to a tracked parent file, and the scanned
-    // subdirectories watched below still watch their own listings. The
-    // trait-roles directory is the exception: a new role file arrives with
-    // no parent edit, so its listing is watched below.
-    fn vocabulary(root: &Path, wire_roles: bool, parts_template: bool) -> Result<(), String> {
-        fn walk(directory: &Path, wire_roles: bool) -> Result<(), String> {
-            for entry in fs::read_dir(directory).map_err(|e| e.to_string())? {
-                let path = entry.map_err(|e| e.to_string())?.path();
-                if path.is_dir() {
-                    walk(&path, wire_roles)?;
-                } else if path.extension().is_some_and(|ext| {
-                    ext == "rs" || wire_roles && (ext == "import" || ext == "export")
-                }) {
-                    crate::rerun_if_changed(&path.display());
-                }
-            }
-            Ok(())
-        }
-        walk(&root.join("crates/horizon-mod-vocab/src"), wire_roles)?;
-        if wire_roles {
-            // The discovery watch for new trait role files, which arrive
-            // with no edit to a tracked parent file. The directory holds
-            // only role files — its README lives beside it as
-            // `wire/traits.md` — so the recursive fingerprint subsumes no
-            // input generation does not read.
-            let traits = root.join("crates/horizon-mod-vocab/src/wire/traits");
-            if traits.is_dir() {
-                crate::rerun_if_changed(&traits.display());
-            }
-        }
-        if parts_template {
-            crate::rerun_if_changed(
-                &root
-                    .join("crates/horizon-mod-vocab/src/parts/unions.rs.in")
-                    .display(),
-            );
-        }
-        Ok(())
-    }
-    vocabulary(root, wire_roles, parts_template)?;
+    crate::rerun_if_changed(&root.join("crates/horizon-mod-vocab/src").display());
     for retired in super::catalog::RETIRED {
         // Only while present: Cargo reruns a build script on every build for a path that doesn't
         // exist. One that appears fails the next generation, and every fresh build, such as CI's.
@@ -541,28 +438,12 @@ fn track_inner(
     }
     directory(&root.join(super::catalog::DECLARATIONS), "rs", false)?;
     directory(&root.join(super::exports::DIRECTORY), "rs", false)?;
-    // The parts template and the installation-token listing are Vocab
-    // inputs; other targets reach the parts sources through the vocabulary
-    // walk above. The directory entry also watches the template's contents.
-    if parts_template {
-        directory(
-            &root.join("crates/horizon-mod-vocab/src/parts"),
-            "rs",
-            false,
-        )?;
-    }
-    let catalog = Catalog::load(root)?;
-    // Resolving a named hook outside `native_hooks/` scans every game file,
-    // so the watched tree widens exactly then (and always for the client,
-    // whose discovery reads the tree), never for the other targets.
-    let named_scan = catalog.hooks.iter().any(|hook| {
-        !super::dispatch::is_render(hook)
-            && hook.target.starts_with("horizon_client::game::")
-            && !hook
-                .target
-                .starts_with("horizon_client::game::native_hooks::")
-    });
-    if all_game || named_scan {
+    directory(
+        &root.join("crates/horizon-mod-vocab/src/parts"),
+        "rs",
+        false,
+    )?;
+    if all_game {
         directory(&root.join("crates/horizon-client/src/game"), "rs", true)?;
         crate::rerun_if_changed(&root.join("crates/horizon-client/src/game.rs").display());
     } else {
@@ -572,13 +453,7 @@ fn track_inner(
             false,
         )?;
     }
-    for hook in catalog.hooks {
-        // `sources` filters render hooks out of every `generate` target, and
-        // the render generation watches `render.rs` itself; watching it here
-        // reran api+vocab generation for a file they never read.
-        if super::dispatch::is_render(&hook) {
-            continue;
-        }
+    for hook in Catalog::load(root)?.hooks {
         if let Some((krate, path)) = free_function_source(&hook.target) {
             let (module, _) = path.rsplit_once("::").ok_or("target missing module")?;
             let path = root

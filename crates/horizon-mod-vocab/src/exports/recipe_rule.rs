@@ -1,4 +1,4 @@
 pub use item::recipe_rule::{
-    FireworkShape, FireworkShapeIngredient, PotionIngredient, RecipeJsonError, RecipeRule,
-    RecipeTemplate, RecipeTrimPattern,
+    FireworkShape, FireworkShapeIngredient, RecipeJsonError, RecipeRule, RecipeTemplate,
+    RecipeTrimPattern,
 };

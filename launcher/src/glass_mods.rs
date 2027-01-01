@@ -5,9 +5,13 @@
 //! icon, name, line, summary, what it may do, downloads, and Install in or Remove from the
 //! instance).
 //!
-//! The page is by kind (mods, modpacks, resource packs, shader packs, data packs); each kind
-//! searches its own source. Resource packs, shader packs and data packs can switch between
-//! Horizon and Modrinth. A Java instance's supported files come from Modrinth. Kept in the mockup's
+//! The mockup's tabs are its sources (Horizon, Modrinth, CurseForge soon); the launcher's page
+//! is by kind (mods, modpacks, resource packs, shader packs, data packs), each with its sources,
+//! so the tabs are the kinds and the sources are a switch under the search: Horizon's registry
+//! or Modrinth, CurseForge beside them as coming soon, on the kinds both serve (`switches`):
+//! shader packs are Horizon's registry's only, and a Java
+//! instance's files always Modrinth's. Modrinth's Java mods are offered to a Horizon instance
+//! too, each marked Works, Partly or Doesn't run in Horizon. Not in the mockup, kept in its
 //! patterns: Show everything, the filters, which instance or world installs go to (under the
 //! search); the
 //! project's page, its rating and why it runs or not (in the project's card); adding a native mod
@@ -25,21 +29,10 @@ impl Launcher {
     /// The search's placeholder: the registry's count when it is listed whole.
     pub(super) fn mods_placeholder(&self) -> SharedString {
         let m = &self.mods;
-        let registry = m.source() == SourceId::Horizon;
-        if registry
-            && m.kind == PackKind::Mod
-            && m.searched
-            && m.error.is_none()
-            && m.text.text().is_empty()
-        {
-            if let Some(total) = m.total {
-                return trf(
-                    "Search {count} Horizon mods",
-                    &[("count", &total.to_string())],
-                )
-                .into();
-            }
-            if m.next_offset.is_some() {
+        let registry = m.source == SourceId::Horizon && m.java.is_none();
+        if registry && m.kind == PackKind::Mod && m.searched && m.text.text().is_empty() {
+            // Results come in pages: only a last page gives the real count.
+            if m.more {
                 return tr("Search Horizon mods").into();
             }
             trf(
@@ -47,6 +40,10 @@ impl Launcher {
                 &[("count", &m.results.len().to_string())],
             )
             .into()
+        } else if m.source == SourceId::Modrinth
+            && matches!(m.kind, PackKind::ResourcePack | PackKind::Modpack)
+        {
+            tr("Search resource packs and modpacks").into()
         } else {
             tr("Search, then Enter").into()
         }
@@ -67,27 +64,21 @@ impl Launcher {
         .pt_0()
         .mb_0();
         let open = self.mods.kind;
-        let active = KINDS.iter().position(|(k, _, _)| *k == open).unwrap_or(0);
-        let items: Vec<_> = KINDS
-            .into_iter()
-            .map(|(kind, label, _)| {
-                small_tab(format!("mods-tab-{label}").into(), kind == open, &t)
-                    .child(tr(label).to_string())
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.mods_set_kind(kind);
-                        cx.notify();
-                    }))
-            })
-            .collect();
-        let tabs = ui::pill_strip(
-            "mods-kinds",
-            active,
-            32.,
-            0.,
-            div().flex().flex_none().items_center().gap(px(4.)),
-            items,
-        )
-        .flex_none();
+        let mut tabs = div().flex().flex_none().items_center().gap(px(4.));
+        for (kind, label, _) in KINDS {
+            tabs = tabs.child(
+                small_tab(
+                    SharedString::from(format!("mods-tab-{label}")),
+                    kind == open,
+                    &t,
+                )
+                .child(tr(label).to_string())
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.mods_set_kind(kind);
+                    cx.notify();
+                })),
+            );
+        }
         let wide = self.window_width >= crate::glass_home::SIDE_BY_SIDE;
         let header = if wide {
             div()
@@ -127,61 +118,60 @@ impl Launcher {
             );
         }
 
-        let source_controls = self.mods_source_switch(cx).map(|switch| {
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(16.))
-                .child(switch)
-                .when(self.mods.can_show_everything(), |d| {
-                    d.child(self.mods_compatibility_toggle(cx))
-                })
-        });
-        let search = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(8.))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .flex_1()
-                    .min_w(px(220.))
-                    .child(self.mods_field(cx)),
-            )
-            .when(self.mods.can_filter_build(), |d| {
-                d.child(self.mods_compatibility_toggle(cx))
-            })
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .gap(px(8.))
-                    .child(self.glass_mods_sort(cx))
-                    .child(self.mods_filters_trigger(cx)),
-            );
-        let toolbar = div()
+        let java = self.mods.java_for(self.mods.kind).is_some();
+        let registry = self.mods.source == SourceId::Horizon && !java;
+        let everything = self.mods.everything;
+        let extras = div()
             .flex()
             .flex_col()
             .gap(px(12.))
-            .px(px(4.))
-            .pt(px(4.))
-            .pb(px(12.))
-            .child(search)
-            .children(source_controls)
-            .children(self.mods_filters_body(cx))
-            .children(self.mods_target_line(cx))
-            .children(self.mods_left_out_note());
+            .px(px(8.))
+            .pb(px(8.))
+            .when(!registry && !java, |d| {
+                d.child(
+                    div()
+                        .id("mods-everything")
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .cursor_pointer()
+                        .child(ui::toggle(
+                            "mods-everything-switch",
+                            everything,
+                            ui::look().accent,
+                            ui::look().on_accent,
+                            &t,
+                        ))
+                        .child(ui::text(13., FontWeight::NORMAL, 0.7).child(tr("Show everything")))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.mods.everything = !this.mods.everything;
+                            this.mods_search(0);
+                            cx.notify();
+                        })),
+                )
+            })
+            .when(switches(self.mods.kind) && !java, |d| {
+                d.child(self.glass_source_switch(cx))
+            })
+            .child(self.mods_filters(cx))
+            .children(self.mods_target_line(cx));
+        // The search, and the sort on its right.
+        let search = div()
+            .m(px(4.))
+            .mb(px(8.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(div().flex_1().min_w_0().child(self.mods_field(cx)))
+            .child(self.glass_mods_sort(cx));
         let list = crate::glass::plate(radius::PANEL)
             .flex()
             .flex_col()
             .flex_1()
             .min_w_0()
             .p(px(8.))
-            .child(toolbar)
+            .child(search)
+            .child(extras)
             .child(self.glass_mods_list(cx));
         // The card stays in view as the list scrolls (`lg:sticky lg:top-0`, `sticky.rs`).
         let detail = self.glass_mod_detail(&instance, cx).map(|d| {
@@ -221,6 +211,46 @@ impl Launcher {
         )
     }
 
+    /// The source switch (`switches`): Horizon's registry or Modrinth as small tabs, CurseForge
+    /// after them as coming soon, shown, inert, never searched, as in the mockup.
+    fn glass_source_switch(&mut self, cx: &mut Context<Self>) -> Div {
+        let t = self.theme;
+        let current = self.mods.source;
+        let mut row = div().flex().items_center().gap(px(4.));
+        for (source, label) in SOURCES {
+            row = row.child(
+                small_tab(
+                    SharedString::from(format!("mods-source-{label}")),
+                    source == current,
+                    &t,
+                )
+                .child(tr(label).to_string())
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    if this.mods.source != source {
+                        this.mods.source = source;
+                        this.mods.browse.filters = Default::default();
+                        this.mods.browse.open = None;
+                        this.mods.picked = None;
+                        this.mods_search(0);
+                    }
+                    cx.notify();
+                })),
+            );
+        }
+        row.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .h(px(32.))
+                .px(px(12.))
+                .text_size(px(13.))
+                .text_color(white(0.35))
+                .child("CurseForge")
+                .child(tr("soon").to_string()),
+        )
+    }
+
     /// The "Sort by" dropdown beside the search: as tall and as round as the search, white at
     /// 7 % like it; the choices on a glass popover under it, the chosen one ticked.
     fn glass_mods_sort(&mut self, cx: &mut Context<Self>) -> Div {
@@ -238,25 +268,41 @@ impl Launcher {
             .find(|(value, _)| Some(*value) == shown)
             .map_or("", |(_, label)| *label);
         let open = self.mods.browse.sort_menu;
-        let button = self
-            .glass_mods_control("mods-sort", open)
-            .child(trf("Sort by: {order}", &[("order", tr(name))]))
-            .child(
-                ui::icon("arrow-down-01", 16., white(ink::NOTE)).with_transformation(
-                    gpui::Transformation::rotate(gpui::radians(if open {
-                        std::f32::consts::PI
-                    } else {
-                        0.
-                    })),
-                ),
-            )
-            .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
-                if this.closed_by_this_press(event) {
-                    return;
-                }
-                this.mods.browse.sort_menu = !this.mods.browse.sort_menu;
-                cx.notify();
-            }));
+        let button = keyboard(
+            div()
+                .id("mods-sort")
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(8.))
+                .h(px(44.))
+                .px(px(14.))
+                .rounded(px(12.))
+                .bg(white(if open { 0.11 } else { 0.07 }))
+                .hover(|s| s.bg(white(0.11)))
+                .cursor_pointer()
+                .font_family(horizon_theme::glass::FONT)
+                .text_size(px(14.))
+                .text_color(white(ink::FULL))
+                .child(trf("Sort by: {order}", &[("order", tr(name))]))
+                .child(
+                    ui::icon("arrow-down-01", 16., white(ink::NOTE)).with_transformation(
+                        gpui::Transformation::rotate(gpui::radians(if open {
+                            std::f32::consts::PI
+                        } else {
+                            0.
+                        })),
+                    ),
+                )
+                .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                    if this.closed_by_this_press(event) {
+                        return;
+                    }
+                    this.mods.browse.sort_menu = !this.mods.browse.sort_menu;
+                    cx.notify();
+                })),
+            &t,
+        );
         let mut wrap = div().relative().flex_none().child(button);
         if open {
             let mut menu = ui::popover(220.)
@@ -285,31 +331,11 @@ impl Launcher {
                 );
             }
             wrap = wrap.child(
-                gpui::deferred(div().absolute().top(px(52.)).left_0().child(menu)).with_priority(1),
+                gpui::deferred(div().absolute().top(px(52.)).right_0().child(menu))
+                    .with_priority(1),
             );
         }
         wrap
-    }
-
-    /// A quiet line under Horizon's mod list when the registry holds mods this Horizon can't
-    /// use yet (made for the earlier mod system), with how many.
-    fn mods_left_out_note(&self) -> Option<Div> {
-        let m = &self.mods;
-        if m.source() != SourceId::Horizon || m.kind != PackKind::Mod {
-            return None;
-        }
-        let count = browser::horizon::projects_left_out().filter(|n| *n > 0)?;
-        Some(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .child(ui::icon("information-circle", 14., white(ink::QUIET)))
-                .child(ui::text(13., FontWeight::NORMAL, ink::QUIET).child(trf(
-                    "{count} more mods made for Horizon's earlier mod system are hidden until their authors update them.",
-                    &[("count", &count.to_string())],
-                ))),
-        )
     }
 
     /// The search's results as the mockup's rows (`ROW`): a click picks one for the card beside.
@@ -317,66 +343,14 @@ impl Launcher {
         let t = self.theme;
         let m = &self.mods;
         if let Some(e) = &m.error {
-            // A failed search stays as an amber card: what happened in plain words, Try again,
-            // and the error's own words on request.
-            let details = m.error_details;
-            let horizon = m.source() == SourceId::Horizon;
-            let what = if horizon {
-                tr("Couldn't load Horizon's mod list.")
-            } else {
-                tr("The search didn't go through.")
-            };
-            let mut actions = div()
-                .flex()
-                .flex_wrap()
-                .gap(px(8.))
-                .child(self.mods_retry_button(cx));
-            actions = actions.child(
-                button(
-                    "mods-error-details",
-                    if details { "Hide details" } else { "Details" },
-                    Kind::Ghost,
-                    &t,
-                )
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.mods.error_details = !this.mods.error_details;
-                    cx.notify();
-                })),
-            );
-            return div()
-                .flex()
-                .items_start()
-                .gap(px(10.))
-                .m(px(8.))
-                .px(px(14.))
-                .py(px(12.))
-                .rounded(px(radius::ROW))
-                .border_1()
-                .border_color(ui::warn())
-                .child(ui::dot(ui::Tone::Warn).mt(px(6.)))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_w_0()
-                        .gap(px(8.))
-                        .child(ui::text(14., FontWeight::MEDIUM, ink::FULL).child(what))
-                        .children(details.then(|| {
-                            ui::text(12.5, FontWeight::NORMAL, ink::QUIET).child(e.clone())
-                        }))
-                        .child(actions),
-                );
+            return ui::text(14., FontWeight::NORMAL, 0.6)
+                .px(px(16.))
+                .py(px(24.))
+                .child(e.clone());
         }
-        let shown = m.shown();
-        if shown.is_empty() {
-            let line = if m.kind == PackKind::Shader && m.java.is_some() {
-                tr("Shader packs for Java instances aren't supported yet.").to_string()
-            } else if m.searching || !m.searched {
+        if m.results.is_empty() {
+            let line = if m.searching || !m.searched {
                 tr("Searching…").to_string()
-            } else if !m.results.is_empty() {
-                tr("Nothing found that runs in Horizon. Show everything lists the rest.")
-                    .to_string()
             } else if let Some(target) = m.java_for(m.kind) {
                 trf(
                     "Nothing found for {target}.",
@@ -387,29 +361,28 @@ impl Launcher {
                     "Nothing matches “{query}”.",
                     &[("query", m.text.text().trim())],
                 )
-            } else if m.source() == SourceId::Horizon {
+            } else if m.source == SourceId::Horizon {
                 tr("Nothing in Horizon's registry matches yet.").to_string()
-            } else if m.everything || !m.can_show_everything() {
+            } else if m.everything {
                 tr("Nothing found.").to_string()
             } else {
                 tr("Nothing found that runs in Horizon. Show everything lists the rest.")
                     .to_string()
             };
-            let line = ui::text(14., FontWeight::NORMAL, 0.6)
+            return ui::text(14., FontWeight::NORMAL, 0.6)
                 .px(px(16.))
                 .py(px(24.))
                 .child(line);
-            return self.glass_mods_pagination(div().flex().flex_col().child(line), cx);
         }
-        let picked = self.mods.picked_project().map(|p| p.id);
+        let picked = self.mods_picked().map(|p| p.id.clone());
         // Registry pages add up behind More: only the rows near the view are built (`cull`).
         let (rows, scroll) = (
             self.mods.results_list.clone(),
             self.content_scroll.handle.clone(),
         );
-        let total = shown.len();
+        let total = self.mods.results.len();
         let row = |i: usize| {
-            let p = self.mods.results[shown[i]].clone();
+            let p = self.mods.results[i].clone();
             let icon = self.mods_icon(&p, 40.);
             let m = &self.mods;
             let installed = m.entry(&p).is_some();
@@ -417,21 +390,8 @@ impl Launcher {
             let checking = m.checking(&p);
             let can_install =
                 !installed && !checking && m.busy.is_none() && m.support(&p).installable();
-            let action: AnyElement = if installed {
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(6.))
-                    .px(px(8.))
-                    .child(ui::dot(ui::Tone::Live))
-                    .child(
-                        ui::text(13., FontWeight::MEDIUM, ink::FULL)
-                            .text_color(ui::live())
-                            .child(tr("Installed")),
-                    )
-                    .into_any_element()
-            } else if busy || checking || m.support(&p).installable() {
+            let action: AnyElement = if installed || busy || checking || m.support(&p).installable()
+            {
                 let label = if installed {
                     tr("Installed")
                 } else if checking {
@@ -455,7 +415,7 @@ impl Launcher {
                 .when(can_install, |d| {
                     d.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         cx.stop_propagation();
-                        this.mods_install(InstallRequest::Browse(Box::new(known.clone())));
+                        this.mods_install(known.source, known.id.clone(), Some(known.clone()));
                         cx.notify();
                     }))
                 })
@@ -482,19 +442,6 @@ impl Launcher {
                     .text_color(tone)
                     .child(tr(support.label()))
             };
-            let mut summary_line = match &p.built_for {
-                Some(target) => format!("{target} · {}", p.summary),
-                None => p.summary.clone(),
-            };
-            if p.source == SourceId::Horizon {
-                let n = browser::horizon::companion_count(&p.id);
-                if n > 0 {
-                    summary_line.push_str(&format!(
-                        " · {}",
-                        trf("{count} companion packages", &[("count", &n.to_string())])
-                    ));
-                }
-            }
             let id = p.id.clone();
             ui::row(
                 SharedString::from(format!("mods-row-{}", p.id)),
@@ -539,7 +486,7 @@ impl Launcher {
                     .child(
                         ui::text(13., FontWeight::NORMAL, 0.6)
                             .truncate()
-                            .child(summary_line),
+                            .child(p.summary.clone()),
                     ),
             )
             .child(right.flex_none())
@@ -550,136 +497,57 @@ impl Launcher {
                 cx.notify();
             }))
         };
-        let list = div()
-            .flex()
-            .flex_col()
-            .child(rows.column(&scroll, total, 0., |_| false, row));
-        self.glass_mods_pagination(list, cx)
-    }
-
-    /// Pagination controls under `list` when results span multiple pages.
-    fn glass_mods_pagination(&self, mut list: Div, cx: &mut Context<Self>) -> Div {
-        let t = self.theme;
-        let Some(p) = self.mods.pagination() else {
-            return list;
-        };
-        let searching = self.mods.searching;
-        let current = p.page;
-
-        let prev = ui::quiet("mods-page-prev", tr("Previous"), 32., &t)
-            .when(!p.can_prev, |d| d.opacity(0.4).cursor_default())
-            .when(p.can_prev, |d| {
-                d.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.mods_go_page(current.saturating_sub(1));
-                    cx.notify();
-                }))
-            });
-
-        let mut controls = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(4.))
-            .child(prev);
-
-        for item in p.items {
-            match item {
-                PageItem::Ellipsis => {
-                    controls = controls.child(
-                        ui::text(13., FontWeight::NORMAL, 0.45)
-                            .px(px(6.))
-                            .child("…"),
-                    );
-                }
-                PageItem::Page(target) => {
-                    let label = (target + 1).to_string();
-                    let id = SharedString::from(format!("mods-page-{target}"));
-                    if target == current {
-                        controls = controls.child(
-                            div()
-                                .id(id)
-                                .flex()
-                                .flex_none()
-                                .items_center()
-                                .justify_center()
-                                .min_w(px(32.))
-                                .h(px(32.))
-                                .px(px(8.))
-                                .rounded(px(radius::CONTROL))
-                                .bg(ui::paper())
-                                .text_color(ui::on_paper())
-                                .font_family(horizon_theme::glass::FONT)
-                                .text_size(px(13.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(label),
-                        );
-                    } else {
-                        controls = controls.child(
-                            ui::quiet(id, label, 32., &t)
-                                .min_w(px(32.))
-                                .px(px(8.))
-                                .when(searching, |d| d.opacity(0.4).cursor_default())
-                                .when(!searching, |d| {
-                                    d.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                        this.mods_go_page(target);
-                                        cx.notify();
-                                    }))
-                                }),
-                        );
-                    }
-                }
-            }
-        }
-
-        let next = ui::quiet("mods-page-next", tr("Next"), 32., &t)
-            .when(!p.can_next, |d| d.opacity(0.4).cursor_default())
-            .when(p.can_next, |d| {
-                d.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.mods_go_page(current + 1);
-                    cx.notify();
-                }))
-            });
-        controls = controls.child(next);
-
-        let indicator = ui::text(12.5, FontWeight::NORMAL, 0.55)
-            .font_family(theme::MONO)
-            .child(p.indicator);
-
-        list = list.child(
+        let mut list =
             div()
                 .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(px(12.))
-                .px(px(12.))
-                .py(px(10.))
-                .border_t_1()
-                .border_color(white(0.06))
-                .child(controls)
-                .child(indicator),
-        );
+                .flex_col()
+                .child(rows.column(&scroll, total, 0., |_| false, row));
+        if self.mods.more {
+            let searching = self.mods.searching;
+            let offset = self.mods.results.len();
+            list = list.child(
+                div().flex().p(px(8.)).child(
+                    ui::quiet("mods-more", tr("More"), 36., &t)
+                        .when(searching, |d| d.opacity(0.5))
+                        .when(!searching, |d| {
+                            d.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.mods_search(offset);
+                                cx.notify();
+                            }))
+                        }),
+                ),
+            );
+        }
         list
+    }
+
+    /// The picked result, else the first; when a search finds nothing, the card shown last stays
+    /// (the mockup's detail keeps its mod).
+    fn mods_picked(&mut self) -> Option<Project> {
+        let m = &mut self.mods;
+        let found = m
+            .picked
+            .as_ref()
+            .and_then(|id| m.results.iter().find(|p| &p.id == id))
+            .or(m.results.first())
+            .cloned();
+        match found {
+            Some(p) => {
+                m.shown = Some(p.clone());
+                Some(p)
+            }
+            None if m.searched && !m.searching && m.error.is_none() => m
+                .shown
+                .clone()
+                .filter(|p| p.kind == m.kind && p.source == m.source),
+            None => None,
+        }
     }
 
     /// The picked project's card (`ModDetail`).
     fn glass_mod_detail(&mut self, instance: &str, cx: &mut Context<Self>) -> Option<Div> {
         let t = self.theme;
-        let p = self.mods.picked_project()?;
-        if p.source != SourceId::Horizon {
-            self.mods_ensure_details(&p);
-        }
-        let details_failed =
-            p.source != SourceId::Horizon && self.mods.browse.details_failed(p.source, &p.id);
-        let deps = if p.source == SourceId::Horizon {
-            browser::horizon::project_dependencies(&p.id)
-        } else {
-            self.mods
-                .browse
-                .cached_details(p.source, &p.id)
-                .map(|d| d.dependencies.clone())
-                .unwrap_or_default()
-        };
+        let p = self.mods_picked()?;
         let icon = self.mods_icon(&p, 64.);
         let m = &self.mods;
         let support = m.support(&p);
@@ -706,56 +574,6 @@ impl Launcher {
             .get(&p.id)
             .filter(|_| p.source == SourceId::Horizon)
             .map(|lines| lines.join(" · "));
-        let registry = about.is_some();
-
-        let remove_warning = entry.as_ref().and_then(|e| {
-            let confirming = m.confirm_remove.as_deref() == Some(e.project.as_str());
-            if !confirming {
-                return None;
-            }
-            let statuses = m.dep_statuses();
-            let idx = m
-                .installed
-                .iter()
-                .position(|x| x.source == e.source && x.project == e.project)?;
-            let req_by = &statuses.get(idx)?.required_by;
-            (!req_by.is_empty()).then(|| {
-                trf(
-                    "Required by {mods}. Removing it may break them.",
-                    &[("mods", &req_by.join(", "))],
-                )
-            })
-        });
-        let deps_section = if !deps.is_empty() {
-            Some(self.glass_detail_dependencies(p.source, &deps, entry.is_some()))
-        } else if details_failed {
-            let retry_project = p.clone();
-            Some(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        ui::text(12., FontWeight::NORMAL, 0.55)
-                            .child(tr("Couldn't load dependencies.")),
-                    )
-                    .child(
-                        ui::link(
-                            SharedString::from(format!("mods-detail-retry-deps-{}", p.id)),
-                            tr("Retry"),
-                            &t,
-                        )
-                        .on_click(cx.listener(
-                            move |this, _: &ClickEvent, _, cx| {
-                                this.mods_retry_details(&retry_project);
-                                cx.notify();
-                            },
-                        )),
-                    ),
-            )
-        } else {
-            None
-        };
 
         // The action: Remove (then Remove for good), Install or Import, or why not.
         let button: AnyElement = if let Some(e) = &entry {
@@ -810,7 +628,7 @@ impl Launcher {
             .when(busy.is_some(), |d| d.opacity(0.5))
             .when(busy.is_none(), |d| {
                 d.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.mods_install(InstallRequest::Browse(Box::new(known.clone())));
+                    this.mods_install(known.source, known.id.clone(), Some(known.clone()));
                     cx.notify();
                 }))
             })
@@ -821,53 +639,6 @@ impl Launcher {
                 .opacity(0.5)
                 .into_any_element()
         };
-        let part_of = (p.source == SourceId::Horizon)
-            .then(|| browser::horizon::primary_title(&p.id))
-            .flatten();
-        let mut components: Vec<Div> = Vec::new();
-        if p.source == SourceId::Horizon {
-            for c in browser::horizon::companion_projects(&p.id) {
-                let mut right = div().flex_none();
-                if m.entry(&c).is_some() {
-                    right = right.child(
-                        ui::text(13., FontWeight::MEDIUM, ink::FULL)
-                            .text_color(ui::live())
-                            .child(tr("Installed")),
-                    );
-                } else if m.support(&c).installable() {
-                    let known = c.clone();
-                    let install = ui::quiet(
-                        SharedString::from(format!("mods-detail-companion-{}", c.id)),
-                        tr("Install"),
-                        32.,
-                        &t,
-                    )
-                    .when(busy.is_some(), |d| d.opacity(0.5))
-                    .when(busy.is_none(), |d| {
-                        d.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.mods_install(InstallRequest::Companion(Box::new(known.clone())));
-                            cx.notify();
-                        }))
-                    })
-                    .into_any_element();
-                    right = right.child(install);
-                }
-                components.push(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .mt(px(8.))
-                        .child(
-                            ui::text(13., FontWeight::NORMAL, 0.75)
-                                .flex_1()
-                                .min_w_0()
-                                .child(c.title.clone()),
-                        )
-                        .child(right),
-                );
-            }
-        }
         let open = p.clone();
         Some(
             crate::glass::plate(radius::PANEL)
@@ -896,12 +667,6 @@ impl Launcher {
                         .mt(px(4.))
                         .child(by.join(" · ")),
                 )
-                .children(part_of.map(|title| {
-                    ui::text(13., FontWeight::NORMAL, 0.55)
-                        .mt(px(4.))
-                        .child(trf("Part of {title}", &[("title", &title)]))
-                }))
-                .children(components)
                 .children(
                     (p.source == SourceId::Horizon)
                         .then(|| stars(&p.id, &t))
@@ -944,20 +709,12 @@ impl Launcher {
                             &[("count", &super::thousands(p.downloads))],
                         )),
                 )
-                .children(deps_section.map(|d| d.mt(px(16.))))
-                .children(remove_warning.map(|warn| {
-                    ui::text(13., FontWeight::MEDIUM, 1.)
-                        .mt(px(16.))
-                        .text_color(ui::warn())
-                        .child(warn)
-                }))
                 .child(div().mt(px(24.)).child(button))
                 .child(
                     div().flex().justify_center().mt(px(12.)).child(
                         ui::link(
                             SharedString::from(format!("mods-detail-page-{}", p.id)),
-                            tr("Open mod page"),
-                            &t,
+                            tr("Its page"),
                         )
                         .on_click(cx.listener(
                             move |this, _: &ClickEvent, _, cx| {
@@ -966,94 +723,37 @@ impl Launcher {
                             },
                         )),
                     ),
-                )
-                // A registry mod: the rules it was listed under.
-                .when(registry, |d| {
-                    d.child(
-                        div().flex().justify_center().mt(px(4.)).child(
-                            ui::link("mods-detail-policy", tr("Horizon's mod policy"), &t)
-                                .on_click(|_, _, cx| cx.open_url(browser::horizon::POLICY)),
-                        ),
-                    )
-                }),
+                ),
         )
-    }
-
-    fn glass_detail_dependencies(
-        &self,
-        source: SourceId,
-        deps: &[browser::Dependency],
-        project_installed: bool,
-    ) -> Div {
-        use browser::DependencyKind;
-        let groups = [
-            (DependencyKind::Required, ui::warn()),
-            (DependencyKind::Optional, white(0.6)),
-            (DependencyKind::Incompatible, ui::danger()),
-        ];
-        let has_uninstalled_required = !project_installed
-            && deps.iter().any(|d| {
-                d.kind == DependencyKind::Required && !self.dependency_is_installed(source, &d.id)
-            });
-        let pill = |label: &str, color: Hsla| {
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .h(px(20.))
-                .px(px(7.))
-                .rounded_full()
-                .bg(white(0.08))
-                .child(
-                    ui::text(11., FontWeight::MEDIUM, 1.)
-                        .text_color(color)
-                        .child(label.to_owned()),
-                )
-        };
-        let mut section = div()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .child(ui::text(12., FontWeight::MEDIUM, 0.55).child(tr("Dependencies")));
-        if has_uninstalled_required {
-            section = section.child(
-                ui::text(12., FontWeight::NORMAL, 0.55)
-                    .child(tr("Required dependencies are installed automatically.")),
-            );
-        }
-        for (kind, color) in groups {
-            for dep in deps.iter().filter(|d| d.kind == kind) {
-                let is_installed = self.dependency_is_installed(source, &dep.id);
-                let label = dep.name.as_deref().unwrap_or(&dep.id).to_owned();
-                let mut row = div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(ui::text(13., FontWeight::NORMAL, 0.85).child(label))
-                    .child(pill(kind.label(), color));
-                if is_installed {
-                    let (status_label, status_color) = if kind == DependencyKind::Incompatible {
-                        (tr("Installed (conflict)"), ui::danger())
-                    } else {
-                        (tr("Installed"), ui::live())
-                    };
-                    row = row.child(pill(status_label, status_color));
-                }
-                section = section.child(row);
-            }
-        }
-        section
     }
 }
 
 /// The mockup's `Tabs` at size `sm`: 32 px, 13 px, white at 12 % on the open one.
-/// A tab of the Mods page's small strips: a [`ui::pill_tab`] 32 tall at 13 px.
 fn small_tab(id: SharedString, open: bool, t: &theme::Theme) -> Stateful<Div> {
-    ui::pill_tab(id, open, 32., t)
-        .flex_none()
-        .gap(px(6.))
-        .text_size(px(13.))
+    keyboard(
+        div()
+            .id(id)
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(6.))
+            .h(px(32.))
+            .px(px(12.))
+            .rounded(px(10.))
+            .cursor_pointer()
+            .font_family(horizon_theme::glass::FONT)
+            .text_size(px(13.))
+            .when(open, |d| {
+                d.bg(white(0.12))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(white(ink::FULL))
+            })
+            .when(!open, |d| {
+                d.text_color(white(0.7))
+                    .hover(|s| s.text_color(white(ink::FULL)))
+            }),
+        t,
+    )
 }
 
 /// One project's kind, for a Modrinth result's second word (`Resource pack`).

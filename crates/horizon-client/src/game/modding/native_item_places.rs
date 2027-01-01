@@ -10,12 +10,6 @@ use mod_api::__private::game::*;
 use mod_api::{EquipmentSlot, ItemPlace, LivingRef, Transaction};
 
 impl Game<'_> {
-    /// Native writes to a player's menu or inventory need the ledger's mod-write marker so the
-    /// player's custody change is attributed to the mod operation.
-    fn mark_provenance_item_place_write(&mut self, uuid: u128) {
-        self.after_commit(After::ProvenanceModWrite(uuid));
-    }
-
     /// The player a place belongs to, if a player's: a cursor's only while its menu is open.
     fn place_player(&self, place: &ItemPlace) -> Option<u128> {
         match place {
@@ -88,9 +82,6 @@ impl Game<'_> {
     /// All player place mutations use the command/host slot writer (and its journal).
     fn write_player_place(&mut self, place: &ItemPlace, stack: Option<ItemStack>) {
         use super::commands::items::Slot;
-        if let Some(player) = self.place_player(place) {
-            self.after_commit(After::ProvenanceModWrite(player));
-        }
         let slot = match place {
             ItemPlace::PlayerSlot {
                 slot: slot @ 0..=35,
@@ -141,7 +132,7 @@ impl Game<'_> {
         b.chest.then_some(b.items.len())
     }
     /// How many equipment slots living entity `entity`'s [`ENTITY_ITEMS`](mod_api::ENTITY_ITEMS)
-    /// answers (arismoko/horizon#932, NeoForge's `LivingEntityEquipmentWrapper`): a mob's or an armor stand's
+    /// answers (#932, NeoForge's `LivingEntityEquipmentWrapper`): a mob's or an armor stand's
     /// seven (main hand, off hand, feet, legs, chest, head and body, by `EquipmentSlot`'s
     /// ordinal; the saddle is not automation's to move), none for any other entity, and on a
     /// client.
@@ -161,35 +152,11 @@ impl Game<'_> {
         let tag = horizon_client::command::args::normalize(tag);
         self.res.mob_data().entity_has(&tag, entity_type)
     }
-    /// `DefaultAttributes.getSupplier(type).getValue(attribute)`: the entity type's default
-    /// value of `attribute`, clamped to the attribute's range, before any saved values or
-    /// modifiers. `None` for an unknown type, a type without a supplier, an attribute the
-    /// type lacks, an unknown attribute, or an invalid identifier.
-    pub(super) fn entity_type_default_attribute(
-        &self,
-        entity_type: &str,
-        attribute: &str,
-    ) -> Option<f64> {
-        self.motion.attributes.type_default(entity_type, attribute)
-    }
-    /// `EntityType.getDimensions()`: the type's registered width, height, and eye height from
-    /// `entity-types.json`, before any live-entity modifiers.
-    pub(super) fn entity_type_dimensions(
-        &self,
-        entity_type: &str,
-    ) -> Option<mod_api::EntityTypeDimensions> {
-        let id = horizon_client::command::args::normalized(entity_type);
-        let [width, height, eye_height] =
-            super::entity_type_rows::entity_type_rows(&self.options.resources).dimensions(&id)?;
-        Some(mod_api::EntityTypeDimensions::new(
-            width, height, eye_height,
-        ))
-    }
     /// The stack at a player's or an item entity's place; none for an empty one, a player who
     /// isn't here or is dead, an item entity not in the level in place, any other place
     /// (`ItemPlace::stack` reads those), and on a client.
     pub(super) fn game_stack(&mut self, place: &ItemPlace) -> Option<ItemStack> {
-        if let ItemPlace::Scratch(id) | ItemPlace::ScratchSlots(id) = place {
+        if let ItemPlace::Scratch(id) = place {
             return self.scratch_held(*id);
         }
         if self.block_entity_tick_items.is_some() {
@@ -223,9 +190,9 @@ impl Game<'_> {
         if !self.places_simulated() || stack.count == 0 {
             return 0;
         }
-        // A write to a backed mod menu's storage (arismoko/horizon#3385) is noticed; none is backed in vanilla.
+        // A write to a backed mod menu's storage (#3385) is noticed; none is backed in vanilla.
         self.notice_menu_place_write(place);
-        if let ItemPlace::Scratch(id) | ItemPlace::ScratchSlots(id) = place {
+        if let ItemPlace::Scratch(id) = place {
             return self.scratch_insert(*id, &stack);
         }
         let max = self.containers().max_stack(&stack);
@@ -255,11 +222,7 @@ impl Game<'_> {
             if let Some(held) = self.native_menu_storage(*menu, *slot) {
                 fill(held, &mut rest);
             }
-            let moved = stack.count - rest.count;
-            if moved > 0 {
-                self.mark_provenance_item_place_write(menu.fields().player.uuid());
-            }
-            return moved;
+            return stack.count - rest.count;
         }
         if let ItemPlace::ItemEntity { id } = place {
             let Some(e) = self.dropped.iter().find(|e| e.id == *id) else {
@@ -271,8 +234,7 @@ impl Game<'_> {
             if let Some(held) = held.filter(|_| rest.count < stack.count) {
                 self.journal_set_item_entity(*id, held);
             }
-            let spawned = rest.count > 0;
-            if spawned {
+            if rest.count > 0 {
                 self.after_commit(After::Spawn(at, rest));
             }
             return stack.count;
@@ -285,7 +247,7 @@ impl Game<'_> {
                 return 0;
             }
             self.journal_entity(*entity);
-            let moved = self
+            return self
                 .edit_entity_slots(*entity, |slots, _| {
                     fill(&mut slots[*slot], &mut rest);
                     for (i, held) in slots.iter_mut().enumerate() {
@@ -296,7 +258,6 @@ impl Game<'_> {
                     stack.count - rest.count
                 })
                 .unwrap_or(0);
-            return moved;
         }
         if let ItemPlace::Equipment { entity, slot } = place {
             // One slot only: what doesn't fit stays out (the handler's
@@ -367,7 +328,7 @@ impl Game<'_> {
             return 0;
         }
         self.notice_menu_place_write(place);
-        if let ItemPlace::Scratch(id) | ItemPlace::ScratchSlots(id) = place {
+        if let ItemPlace::Scratch(id) = place {
             return self.scratch_extract(*id, &stack);
         }
         // How many of `stack` `held` gives.
@@ -391,7 +352,6 @@ impl Game<'_> {
             if let Some(held) = self.native_menu_storage(*menu, *slot) {
                 *held = held.as_ref().map(|h| left(h, took)).filter(|h| h.count > 0);
             }
-            self.mark_provenance_item_place_write(menu.fields().player.uuid());
             return took;
         }
         if let ItemPlace::ItemEntity { id } = place {
@@ -415,14 +375,13 @@ impl Game<'_> {
                 return 0;
             }
             self.journal_entity(*entity);
-            let moved = self
+            return self
                 .edit_entity_slots(*entity, |slots, _| {
                     let kept = slots[*slot].as_ref().map(|held| left(held, took));
                     slots[*slot] = kept.filter(|kept| kept.count > 0);
                     took
                 })
                 .unwrap_or(0);
-            return moved;
         }
         if let ItemPlace::Equipment { entity, slot } = place {
             let Some(held) = self.equipment_stack(*entity, *slot) else {
@@ -463,11 +422,11 @@ impl Game<'_> {
         });
         took
     }
-    /// Writes mob `entity`'s equipment `slot` (arismoko/horizon#932): the same write
+    /// Writes mob `entity`'s equipment `slot` (#932): the same write
     /// `native_living_set_equipment` makes — stack, attribute map, equip sound and game event
     /// — with the effects waiting for the root commit of the open transaction, so an abort of
     /// it is quiet. The equipment goes back then too (`journal_equipment`).
-    /// The equipment `slot` of living entity `entity` (arismoko/horizon#932): a mob's
+    /// The equipment `slot` of living entity `entity` (#932): a mob's
     /// (`equipment_stacks`, the worn stacks overlaid) or an armor stand's
     /// own, `None` where the slot is empty. None where neither kind is
     /// there — and on a client, whose copy writes nothing.
@@ -481,68 +440,8 @@ impl Game<'_> {
         let stand = self.armor_stands.iter().find(|a| a.id == entity)?;
         Some(stand.equipment.get(slot as usize).cloned())
     }
-    /// The equipment write `set_equipment` makes (arismoko/horizon#932), deferred: whether it
+    /// The equipment write `set_equipment` makes (#932), deferred: whether it
     /// landed. False where the entity is gone or a client's copy refuses.
-    /// Update the live stack at a worn or held place in place to `resource`'s components (keeping
-    /// its item and count), journaled in `tx`, without re-equipping it or replaying equip sounds,
-    /// game events or attribute updates.
-    pub(super) fn game_edit(
-        &mut self,
-        place: &ItemPlace,
-        resource: &ItemStack,
-        tx: &Transaction,
-    ) -> bool {
-        if !self.transaction_holds(tx) || !self.places_simulated() {
-            return false;
-        }
-        self.notice_menu_place_write(place);
-        if let ItemPlace::Equipment { entity, slot } = place {
-            let Some(epoch) = self.native_lifecycle.epoch() else {
-                return false;
-            };
-            let living = LivingRef::new(mod_api::EntityRef::new(epoch, *entity));
-            self.journal_equipment(*entity);
-            let edited = self.edit_living_equipment_in_place(living, *slot, resource);
-            return edited;
-        }
-        if matches!(
-            place,
-            ItemPlace::PlayerHand { .. } | ItemPlace::PlayerSlot { .. }
-        ) {
-            let Some(player) = self.place_player(place) else {
-                return false;
-            };
-            let mut edited = false;
-            self.native_as_player(player, |g| {
-                let Some((item, count)) = g
-                    .player_place(place)
-                    .as_deref()
-                    .and_then(Option::as_ref)
-                    .map(|old| (old.item.clone(), old.count))
-                else {
-                    return;
-                };
-                if item != resource.item || count == 0 {
-                    return;
-                }
-                let updated = ItemStack {
-                    count,
-                    ..resource.clone()
-                };
-                g.journal_player(player);
-                if let Some(slot) = g.player_place(place) {
-                    *slot = Some(updated);
-                    edited = true;
-                }
-            });
-            if edited {
-                self.mark_provenance_item_place_write(player);
-            }
-            return edited;
-        }
-        false
-    }
-
     fn write_entity_equipment(
         &mut self,
         entity: u32,
@@ -611,7 +510,6 @@ pub(super) mod tests {
             max_players: 2,
             integrated: false,
             levels: Default::default(),
-            level_seeds: Default::default(),
         };
         game.lan_host(settings, net, config).unwrap();
     }
@@ -641,31 +539,8 @@ pub(super) mod tests {
         guest
     }
 
-    /// The single-player owner is a guest of the server thread: outside their own turn (a
-    /// payload handler, a server tick) their places are their guest record's, though their
-    /// UUID is the acting fallback, not the host game's own inventory (#18472).
     #[test]
-    #[ignore = "daily"]
-    fn the_owners_places_outside_their_turn_are_their_guest_records() {
-        with_game(|game| {
-            open_to_lan(game);
-            let owner = game.native_acting_id();
-            let mut player = guest(1);
-            player.uuid = owner;
-            player.inventory[3] = Some(ItemStack::new("minecraft:paper", 16));
-            game.lan.as_mut().unwrap().hub.guests.push(player);
-            game.inventory[3] = Some(ItemStack::new("minecraft:dirt", 1));
-            let slot = ItemPlace::PlayerSlot {
-                player: owner,
-                slot: 3,
-            };
-            let read = slot.stack(game).map(|stack| stack.item().id(&*game));
-            assert_eq!(read.as_deref(), Some("minecraft:paper"));
-        });
-    }
-
-    #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn whole_stack_component_edit_preserves_slot_and_refuses_item_or_count_changes() {
         use mod_api::Tag;
         with_game(|game| {
@@ -736,7 +611,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn whole_stack_component_edit_rolls_back_with_its_transaction() {
         use mod_api::Tag;
         with_game(|game| {
@@ -791,85 +666,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
-    fn editing_worn_equipment_updates_in_place_without_reequipping() {
-        use mod_api::{EquipmentSlot, HostTransaction, ItemPlace, Tag};
-        with_game(|game| {
-            let kind = game
-                .res
-                .mob_types()
-                .get("minecraft:zombie")
-                .unwrap()
-                .clone();
-            let mut mob = horizon_client::mobs::Mob::new(
-                9010,
-                kind,
-                horizon_core::geometry::Vec3::new(0.5, 64.0, 0.5),
-                0.0,
-            );
-            mob.first_tick = false;
-            assert!(mob.set_equipment_stack(
-                EquipmentSlot::Chest as usize,
-                Some(ItemStack::new("minecraft:diamond_chestplate", 1)),
-            ));
-            game.mobs.push(mob);
-            let place = ItemPlace::Equipment {
-                entity: 9010,
-                slot: EquipmentSlot::Chest,
-            };
-            let mut named = ItemStack::new("minecraft:diamond_chestplate", 1);
-            named.data_mut().custom_name = Some(Tag::String("patched".into()));
-            let source = named.try_into_api().unwrap();
-
-            // Editing components in place must not queue After::Equip or replay equip sounds.
-            game.audio.capture = Some(Vec::new());
-            let committed: Result<(), ()> = game.transaction(|host, tx| {
-                assert!(place.edit(host, tx, |stack| {
-                    stack.copy_component_from(&source, "minecraft:custom_name");
-                }));
-                Ok(())
-            });
-            assert_eq!(committed, Ok(()));
-            let worn = horizon_client::mobs::finalize::item_stack(
-                game.mobs.iter().find(|m| m.id == 9010).unwrap(),
-                EquipmentSlot::Chest as usize,
-            )
-            .unwrap();
-            assert_eq!(
-                worn.data().and_then(|d| d.custom_name.as_ref()),
-                Some(&Tag::String("patched".into()))
-            );
-            assert!(
-                game.audio.capture.as_ref().unwrap().is_empty(),
-                "editing worn equipment in place must not play an equip sound: {:?}",
-                game.audio.capture
-            );
-
-            // Aborting the transaction rolls back the in-place equipment edit.
-            let mut other = ItemStack::new("minecraft:diamond_chestplate", 1);
-            other.data_mut().custom_name = Some(Tag::String("rolled-back".into()));
-            let other_api = other.try_into_api().unwrap();
-            let aborted: Result<(), ()> = game.transaction(|host, tx| {
-                assert!(place.edit(host, tx, |stack| {
-                    stack.copy_component_from(&other_api, "minecraft:custom_name");
-                }));
-                Err(())
-            });
-            assert_eq!(aborted, Err(()));
-            let worn = horizon_client::mobs::finalize::item_stack(
-                game.mobs.iter().find(|m| m.id == 9010).unwrap(),
-                EquipmentSlot::Chest as usize,
-            )
-            .unwrap();
-            assert_eq!(
-                worn.data().and_then(|d| d.custom_name.as_ref()),
-                Some(&Tag::String("patched".into()))
-            );
-        });
-    }
-
-    #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources"]
     fn a_bucket_fills_and_empties_whole_through_its_place_and_splits_off_its_stack() {
         use horizon_client::chunk::Chunk;
         use mod_api::{BlockUpdateFlags, FLUIDS, ITEM_FLUIDS, move_resources};
@@ -952,7 +749,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources"]
     fn a_guests_place_is_written_as_theirs_and_an_abort_puts_it_back() {
         with_game(|game| {
             open_to_lan(game);
@@ -1000,7 +797,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources"]
     fn an_armour_slot_holds_one() {
         with_game(|game| {
             open_to_lan(game);
@@ -1023,7 +820,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn stand_equipment_effects_wait_for_root_commit() {
         with_game(|game| {
             let mut stand = horizon_client::entities::ArmorStand::new(
@@ -1112,12 +909,12 @@ pub(super) mod tests {
         30
     }
 
-    /// A living entity's [`ENTITY_ITEMS`] is its equipment (arismoko/horizon#932): seven slots by
+    /// A living entity's [`ENTITY_ITEMS`] is its equipment (#932): seven slots by
     /// `EquipmentSlot`'s ordinal, the armour ones taking only what their `equippable`
     /// names for that kind, the writes transactional — an abort puts the equipment back
     /// and stays quiet, a commit is `set_equipment`'s write.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources"]
     fn living_equipment_moves_through_the_entity_items_handler() {
         with_game(|game| {
             let id = zombie(game);
@@ -1187,9 +984,9 @@ pub(super) mod tests {
     }
 
     /// A committed equipment write through the handler is `set_equipment`'s: the same
-    /// stacks, and the same attribute map (arismoko/horizon#941's live map reads the worn armour).
+    /// stacks, and the same attribute map (#941's live map reads the worn armour).
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources"]
     fn a_committed_equipment_write_matches_set_equipments() {
         use mod_api::EquipmentSlot;
         with_game(|game| {
@@ -1234,7 +1031,7 @@ pub(super) mod tests {
                 b.equipment_stacks().get(4).cloned(),
                 "the same worn stack"
             );
-            // The attribute map answers the same armour for both (arismoko/horizon#941).
+            // The attribute map answers the same armour for both (#941).
             let read = |game: &super::Game<'_>, id: u32| {
                 let living = game.living(game.entity(id).unwrap()).unwrap();
                 let host: &dyn mod_api::Host = game;
@@ -1249,7 +1046,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources"]
     fn a_creative_players_selected_stack_takes_what_fits_and_keeps_it() {
         with_game(|game| {
             open_to_lan(game);
@@ -1280,7 +1077,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources"]
     fn a_kept_handler_reaches_nothing_once_its_cart_is_removed() {
         use super::super::{
             commands::Target,
@@ -1308,7 +1105,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources"]
     fn bound_armour_comes_off_only_in_creative() {
         with_game(|game| {
             open_to_lan(game);
@@ -1348,7 +1145,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources"]
     fn an_equippable_whose_entity_tag_holds_the_player_fits_its_slot() {
         use mod_api::{ComponentId, Tag};
         with_game(|game| {
@@ -1386,7 +1183,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources"]
     fn a_kept_handler_reaches_nothing_once_its_world_closes() {
         use super::super::minecarts::{CartKind, Minecart};
         with_game(|game| {
@@ -1440,7 +1237,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources"]
     fn a_chest_menus_slots_write_the_chest_and_the_inventory_and_an_abort_puts_them_back() {
         use horizon_client::{chunk::Chunk, lan::menu::Slots};
         use mod_api::BlockUpdateFlags;
@@ -1463,7 +1260,6 @@ pub(super) mod tests {
             game.lan.as_mut().unwrap().hub.open_container(
                 1,
                 "minecraft:generic_9x3",
-                None,
                 title,
                 (0, 64, 0),
                 Slots::Block((0, 64, 0)),
@@ -1524,7 +1320,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources"]
     fn a_chests_menu_over_the_furnace_set_in_its_place_reaches_none_of_its_slots() {
         use horizon_client::{chunk::Chunk, lan::menu::Slots};
         use mod_api::BlockUpdateFlags;
@@ -1553,7 +1349,6 @@ pub(super) mod tests {
             game.lan.as_mut().unwrap().hub.open_container(
                 1,
                 "minecraft:generic_9x3",
-                None,
                 title,
                 (0, 64, 0),
                 Slots::Block((0, 64, 0)),
@@ -1591,7 +1386,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources"]
     fn an_armour_slot_and_the_craft_result_take_only_what_the_inventory_menu_lets_them() {
         with_game(|game| {
             open_to_lan(game);
@@ -1620,7 +1415,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources"]
     fn a_crafting_grid_write_makes_its_result_at_the_commit() {
         with_game(|game| {
             open_to_lan(game);
@@ -1662,7 +1457,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources"]
     fn a_mods_chest_menu_is_written_by_slot_and_a_replaced_menu_writes_nothing() {
         with_game(|game| {
             open_to_lan(game);
@@ -1699,7 +1494,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources"]
     fn a_furnace_menus_fuel_slot_takes_one_bucket_as_its_slot_does() {
         use horizon_client::{chunk::Chunk, lan::menu::Slots};
         use mod_api::BlockUpdateFlags;
@@ -1719,7 +1514,6 @@ pub(super) mod tests {
             game.lan.as_mut().unwrap().hub.open_container(
                 1,
                 "minecraft:furnace",
-                None,
                 horizon_core::nbt::Tag::String("furnace".into()),
                 (0, 64, 0),
                 Slots::Block((0, 64, 0)),
@@ -1751,7 +1545,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources"]
     fn a_stale_menus_cursor_reaches_nothing_of_the_next_ones() {
         with_game(|game| {
             open_to_lan(game);
@@ -1775,7 +1569,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources"]
     fn a_grid_written_in_and_around_an_aborted_child_makes_its_result_from_what_stays() {
         with_game(|game| {
             open_to_lan(game);
@@ -1820,7 +1614,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources"]
     fn a_players_items_go_where_inventory_add_puts_them_and_an_abort_puts_them_back() {
         with_game(|game| {
             open_to_lan(game);
@@ -1921,7 +1715,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources"]
     fn a_trade_between_two_players_moves_both_offers() {
         with_game(|game| {
             traders(game, None);
@@ -1937,7 +1731,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources"]
     fn a_trade_into_a_full_inventory_moves_nothing() {
         with_game(|game| {
             // The buyer's other slots and off hand hold stone, so only slot 0 is free once the
@@ -1951,7 +1745,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources"]
     fn a_stale_offer_moves_nothing() {
         with_game(|game| {
             traders(game, None);
@@ -1977,7 +1771,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources"]
     fn scoped_boat_slots_use_the_open_menu_and_refuse_a_removed_owner() {
         use super::super::boats::Boat;
         use horizon_core::geometry::Vec3;
@@ -2019,7 +1813,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources"]
     fn a_chest_minecarts_items_are_its_slots() {
         use super::super::minecarts::{CartKind, Minecart};
         with_game(|game| {
@@ -2064,7 +1858,7 @@ pub(super) mod tests {
         });
     }
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources"]
     fn cart_slot_edits_prefer_the_menu_and_refuse_a_removed_owner() {
         use super::super::minecarts::{CART_KEY_Y, CartKind, Minecart};
         use horizon_core::geometry::Vec3;
@@ -2245,7 +2039,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn a_hopper_pushes_into_a_mod_entity_below_it_through_the_side_it_faces() {
         let bin = Bin::default();
         with_bin_pigs(&bin, |game| {
@@ -2268,7 +2062,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn a_hopper_pushes_into_a_block_with_no_block_entity_whose_provider_voids_the_items() {
         use mod_api::{self, Hooks, ModEntry, Mods, Registrar};
         /// A trash can's one slot: it takes anything and keeps nothing.
@@ -2312,10 +2106,8 @@ pub(super) mod tests {
         impl Hooks for TrashCan {
             fn register(&self, r: &mut dyn Registrar, _: &mod_api::RegistrationContext) {
                 let lodestone = r.block_key("minecraft:lodestone");
-                r.block_capability(&mod_api::ITEMS, &lodestone, |_, _, _, _, entity, offer| {
-                    if entity.is_none() {
-                        offer.offer(|_, _| Box::new(Voids));
-                    }
+                r.block_capability(&mod_api::ITEMS, &lodestone, |_, _, _, entity| {
+                    entity.is_none().then(|| Box::new(Voids) as _)
                 });
             }
         }
@@ -2358,7 +2150,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn a_hopper_pulls_from_a_mod_entity_above_it_through_its_bottom() {
         let bin = Bin::default();
         *bin.held.lock().unwrap() = Some(("minecraft:stick".into(), 5));
@@ -2381,7 +2173,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn a_hopper_still_fills_a_chest_minecart_and_a_player_is_not_reached() {
         use super::super::minecarts::{CartKind, Minecart};
         let bin = Bin::default();
@@ -2415,7 +2207,7 @@ pub(super) mod tests {
         });
     }
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn a_dropper_puts_into_a_mod_entity_in_front_of_it() {
         use horizon_client::chunk::Chunk;
         let bin = Bin::default();
@@ -2458,7 +2250,7 @@ pub(super) mod tests {
         });
     }
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn a_crafter_puts_into_a_mod_entity_and_dispenses_only_what_it_refuses() {
         use horizon_client::chunk::Chunk;
         use horizon_core::{position::BlockPos, random::RandomSource as _};
@@ -2527,7 +2319,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn a_mod_without_an_automation_provider_leaves_hoppers_on_the_vanilla_path() {
         use horizon_core::random::RandomSource as _;
         use mod_api::{
@@ -2562,13 +2354,13 @@ pub(super) mod tests {
         });
     }
 
-    /// arismoko/horizon#932, review: an armor stand's equipment through the same handler —
+    /// #932, review: an armor stand's equipment through the same handler —
     /// a hopper dressing a stand — journaled like a mob's, an abort putting
-    /// arismoko/horizon#932, review: an armor stand's equipment through the same handler —
+    /// #932, review: an armor stand's equipment through the same handler —
     /// a hopper dressing a stand — journaled like a mob's, an abort putting
     /// it back and a commit matching `set_equipment`.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources"]
     fn an_armor_stands_equipment_moves_through_the_handler() {
         use horizon_client::entities::ArmorStand;
         use horizon_core::geometry::Vec3;
@@ -2692,7 +2484,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources"]
     fn a_scratch_stack_lives_in_its_transaction_and_keeps_its_item() {
         use mod_api::{FLUIDS, ITEM_FLUIDS, move_resources};
         with_game(|game| {
@@ -2729,7 +2521,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources"]
     fn a_scratch_stack_merges_into_its_parent_and_ends_with_the_outermost() {
         with_game(|game| {
             open_to_lan(game);
@@ -2767,7 +2559,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources"]
     fn a_strict_slot_refuses_what_the_plain_slot_spreads() {
         use horizon_client::chunk::Chunk;
         use mod_api::BlockUpdateFlags;
@@ -2821,7 +2613,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources"]
     fn one_by_one_shows_one_bucket_of_sixteen_and_fills_one() {
         use mod_api::{FLUIDS, ITEM_FLUIDS, move_resources};
         with_game(|game| {
@@ -2844,29 +2636,6 @@ pub(super) mod tests {
             assert_eq!(held[0], Some(ItemStack::new("minecraft:bucket", 15)));
             let water = Some(ItemStack::new("minecraft:water_bucket", 1));
             assert!(held.contains(&water));
-        });
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn entity_type_dimensions_read_the_registered_size_without_spawning() {
-        use mod_api::{EntityTypeDimensions, prelude::ItemsHost};
-        with_game(|game| {
-            assert!(game.mobs.is_empty());
-            let zombie = EntityTypeDimensions::new(0.6, 1.95, 1.74);
-            assert_eq!(
-                game.entity_type_dimensions("minecraft:zombie"),
-                Some(zombie)
-            );
-            assert_eq!(game.entity_type_dimensions("zombie"), Some(zombie));
-            let host: &dyn ItemsHost = game;
-            assert_eq!(
-                host.entity_type_dimensions("minecraft:cow"),
-                Some(EntityTypeDimensions::new(0.9, 1.4, 1.3))
-            );
-            assert_eq!(host.entity_type_dimensions("minecraft:no_such_mob"), None);
-            assert_eq!(host.entity_type_dimensions("nope:ghost"), None);
-            assert!(game.mobs.is_empty());
         });
     }
 }

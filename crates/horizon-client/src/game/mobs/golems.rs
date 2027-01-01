@@ -5,57 +5,19 @@
 use super::Game;
 use horizon_client::Result;
 use horizon_client::block_pattern::{
-    COPPER_GOLEM_BASE, COPPER_GOLEM_FULL, IRON_GOLEM_BASE, IRON_GOLEM_FULL, PatternMatch,
-    SNOW_GOLEM_BASE, SNOW_GOLEM_FULL,
+    IRON_GOLEM_BASE, IRON_GOLEM_FULL, SNOW_GOLEM_BASE, SNOW_GOLEM_FULL,
 };
-
-#[cfg(test)]
-#[path = "tests/copper_golem_tests.rs"]
-mod copper_golem_tests;
-
-#[cfg(test)]
-#[path = "tests/golem_head_tag_tests.rs"]
-mod golem_head_tag_tests;
-
-/// Block extension tag (`data/horizon/tags/block/golem_heads.json`) whose
-/// members also count as carved golem heads alongside vanilla pumpkins.
-pub(in crate::game) const GOLEM_HEADS_TAG: &str = "horizon:golem_heads";
-
-/// The UUIDs of the players `SUMMONED_ENTITY` reaches for a mob built with
-/// the box `built` (`getEntitiesOfClass(ServerPlayer.class,
-/// built.inflate(reach))`): each of the level's `players` that is not a
-/// spectator and whose box meets that box. `AABB.intersects` is strict: a box
-/// that only touches a face is out.
-fn summon_witnesses(
-    built: horizon_core::geometry::Aabb,
-    reach: f64,
-    players: impl IntoIterator<Item = super::natural_spawning::LevelPlayer>,
-) -> Vec<u128> {
-    let reached = built.inflate(horizon_core::geometry::Vec3::new(reach, reach, reach));
-    players
-        .into_iter()
-        .filter(|p| !p.spectator && p.bounds.intersects(reached))
-        .map(|p| p.uuid)
-        .collect()
-}
 
 impl Game<'_> {
     fn golem_block(&self, p: [i32; 3]) -> &str {
         let state = self.world.block(p[0], p[1], p[2]);
         &self.res.facts().get(state).name
     }
-    /// Whether the block at `p` can serve as a golem's carved head
-    /// (`CarvedPumpkinBlock.PUMPKINS_PREDICATE`, extended by `#horizon:golem_heads`).
     fn is_golem_head(&self, p: [i32; 3]) -> bool {
-        let name = self.golem_block(p);
         matches!(
-            name,
+            self.golem_block(p),
             "minecraft:carved_pumpkin" | "minecraft:jack_o_lantern"
-        ) || self
-            .items()
-            .block_tags
-            .get(GOLEM_HEADS_TAG)
-            .is_some_and(|t| t.contains(name))
+        )
     }
     /// The blocks of the golem completed at `head` and its spawn base
     /// (`BlockPattern.find`), snow golems first: the snow column
@@ -90,33 +52,20 @@ impl Game<'_> {
         let m = iron_pattern.find(head, iron)?;
         Some(("minecraft:iron_golem", m.front_cells(), m.block(1, 2, 0)))
     }
-    /// `CarvedPumpkinBlock.canSpawnGolem`: a snow or iron golem base, or the
-    /// copper golem base (`#minecraft:copper` in its '#' cell).
+    /// `CarvedPumpkinBlock.canSpawnGolem`: a snow or iron golem base, or a
+    /// copper block (`#minecraft:copper`) below.
     pub(super) fn can_spawn_golem(&self, head: [i32; 3]) -> bool {
-        self.find_golem(head, true).is_some() || self.find_copper_golem(head, true).is_some()
+        self.find_golem(head, true).is_some() || self.copper_golem_base(head)
     }
-    /// `BlockInWorld.hasState(block -> block.is(BlockTags.COPPER))`.
-    fn is_copper_block(&self, p: [i32; 3]) -> bool {
-        let name = self.golem_block(p);
+    /// The copper golem pattern ("^", "#"): a block of `#minecraft:copper` under the head.
+    fn copper_golem_base(&self, head: [i32; 3]) -> bool {
+        let below = [head[0], head[1] - 1, head[2]];
+        let name = self.golem_block(below);
         self.res
             .items()
             .block_tags
             .get("minecraft:copper")
             .is_some_and(|t| t.contains(name))
-    }
-    /// The copper golem pattern ("^", "#"): a block of `#minecraft:copper` in
-    /// any of the six directions from the head, as `BlockPattern.find` tries
-    /// every forwards and up pair.
-    fn find_copper_golem(&self, head: [i32; 3], base: bool) -> Option<PatternMatch> {
-        let pattern = if base {
-            COPPER_GOLEM_BASE
-        } else {
-            COPPER_GOLEM_FULL
-        };
-        pattern.find(head, |c, p| match c {
-            '^' => self.is_golem_head(p),
-            _ => self.is_copper_block(p),
-        })
     }
     /// `CarvedPumpkinBlock.trySpawnGolem`, after a pumpkin was placed.
     pub(super) fn check_golem_spawn(&mut self, head: [i32; 3]) -> Result<()> {
@@ -144,12 +93,9 @@ impl Game<'_> {
         self.update_pattern_blocks(&blocks)
     }
     /// SUMMONED_ENTITY for each player whose box is within `reach` blocks of
-    /// the built mob's box: 5 for golems
+    /// the built mob's box (the local player here): 5 for golems
     /// (`CarvedPumpkinBlock.spawnGolemInWorld`), 50 for the wither
-    /// (`WitherSkullBlock.checkSpawn`). A dispenser builds outside any
-    /// player's turn, a player's build reaches the others near too, and a
-    /// server has no player of its own: each of the level's players it
-    /// reaches hears it in their own turn.
+    /// (`WitherSkullBlock.checkSpawn`).
     pub(super) fn trigger_summoned(&mut self, id: Option<u32>, reach: f64) {
         let Some(built) = id
             .and_then(|id| self.mobs.iter().find(|m| m.id == id))
@@ -157,33 +103,26 @@ impl Game<'_> {
         else {
             return;
         };
-        let near = summon_witnesses(built.bounds(), reach, self.level_players_iter());
-        if near.is_empty() {
-            return;
+        let me = self.player_entity_for("minecraft:summoned_entity");
+        let half = f64::from(built.width()) / 2.0;
+        let height = f64::from(built.height());
+        let [x, y, z] = me.position;
+        let p = built.position;
+        // The player's box is 0.6 wide and 1.8 tall.
+        let near = x + 0.3 >= p.x - half - reach
+            && x - 0.3 <= p.x + half + reach
+            && y + 1.8 >= p.y - reach
+            && y <= p.y + height + reach
+            && z + 0.3 >= p.z - half - reach
+            && z - 0.3 <= p.z + half + reach;
+        if near {
+            let view = self.mob_entity(&built);
+            self.trigger_entity("minecraft:summoned_entity", "entity", &view);
         }
-        let view = self.mob_entity(&built);
-        self.for_each_player(|g| {
-            let me = horizon_client::lan::playerdata::ints_uuid(g.acting_uuid());
-            if near.contains(&me) {
-                g.trigger_entity("minecraft:summoned_entity", "entity", &view);
-            }
-        });
     }
     /// Whether placing a golem head at `head` completes a golem.
     pub(super) fn completes_golem(&self, head: [i32; 3]) -> bool {
-        self.find_golem(head, true).is_some() || self.copper_golem_beside(head)
-    }
-    /// The copper golem a head placed at `head` would complete: a block of
-    /// `#minecraft:copper` in one of the six directions. `BlockPattern.find`
-    /// starts its cube at the placed block, so a match with the head as the
-    /// pumpkin's cell is the first corner it tries; the copper golem base
-    /// pattern is wider than that (it accepts a copper block next to any cell
-    /// of the cube) and only `canSpawnGolem` asks that.
-    fn copper_golem_beside(&self, head: [i32; 3]) -> bool {
-        horizon_core::geometry::Direction::ALL.iter().any(|d| {
-            let n = d.normal();
-            self.is_copper_block([head[0] + n[0], head[1] + n[1], head[2] + n[2]])
-        })
+        self.find_golem(head, true).is_some() || self.copper_golem_base(head)
     }
     /// `Level.setBlock` of the golem head `state` at `head`, then
     /// `CarvedPumpkinBlock.onPlace`. When the head completes a golem, onPlace
@@ -260,18 +199,12 @@ impl Game<'_> {
     /// the pumpkin's way (`replaceCopperBlockWithChest`, flags 2) and the
     /// golem takes the block's weathering (`CopperGolem.spawn`).
     fn try_spawn_copper_golem(&mut self, head: [i32; 3]) -> Result<()> {
-        let Some(m) = self.find_copper_golem(head, false) else {
+        if !self.copper_golem_base(head) {
             return Ok(());
-        };
-        // `replaceCopperBlockWithChest` and `getWeatherStateFromPattern` read
-        // `getBlock(0, 1, 0)`, the copper cell; the golem spawns at
-        // `getBlock(0, 0, 0)`, the pumpkin of the match.
-        let copper_at = m.block(0, 1, 0);
-        let pumpkin_at = m.block(0, 0, 0);
-        let copper = self.world.block(copper_at[0], copper_at[1], copper_at[2]);
-        let pumpkin = self
-            .world
-            .block(pumpkin_at[0], pumpkin_at[1], pumpkin_at[2]);
+        }
+        let below = [head[0], head[1] - 1, head[2]];
+        let copper = self.world.block(below[0], below[1], below[2]);
+        let pumpkin = self.world.block(head[0], head[1], head[2]);
         let registry = self.pack.assets.registry;
         let facing = registry
             .state(pumpkin)
@@ -279,19 +212,19 @@ impl Game<'_> {
             .unwrap_or_else(|| "north".into());
         // getWeatherStateFromPattern: waxed blocks weather like their unwaxed form.
         let base = self
-            .golem_block(copper_at)
+            .golem_block(below)
             .trim_start_matches("minecraft:")
             .trim_start_matches("waxed_");
         let weather = ["exposed", "weathered", "oxidized"]
             .iter()
             .position(|w| base.starts_with(w))
             .map_or(0, |i| i as u8 + 1);
-        let cells = m.front_cells();
+        let cells = [head, below];
         self.clear_pattern_blocks(&cells)?;
         let at = [
-            f64::from(pumpkin_at[0]) + 0.5,
-            f64::from(pumpkin_at[1]) + 0.05,
-            f64::from(pumpkin_at[2]) + 0.5,
+            f64::from(head[0]) + 0.5,
+            f64::from(head[1]) + 0.05,
+            f64::from(head[2]) + 0.5,
         ];
         let id = self.create_triggered("minecraft:copper_golem", at, 0.0);
         self.trigger_summoned(id, 5.0);
@@ -302,7 +235,7 @@ impl Game<'_> {
             "east" => horizon_core::geometry::Direction::East,
             _ => horizon_core::geometry::Direction::North,
         };
-        let pos = horizon_core::position::BlockPos::new(copper_at[0], copper_at[1], copper_at[2]);
+        let pos = horizon_core::position::BlockPos::new(below[0], below[1], below[2]);
         let chest = self.with_level(|b, level, ticks| {
             b.copper_chest_from_block(level, ticks, copper, direction, pos)
         });
@@ -313,7 +246,7 @@ impl Game<'_> {
             ) {
                 self.world
                     .block_entities
-                    .insert((copper_at[0], copper_at[1], copper_at[2]), entity);
+                    .insert((below[0], below[1], below[2]), entity);
             }
         }
         if let Some(m) = id.and_then(|id| self.mobs.iter_mut().find(|m| m.id == id)) {
@@ -344,44 +277,6 @@ mod tests {
         let at = |p: [i32; 3]| world.get(&p).copied().unwrap_or('~');
         let m = pattern.find(head, |c, p| at(p) == c)?;
         Some(m.front_cells())
-    }
-
-    /// `CarvedPumpkinBlock.spawnGolemInWorld` and `WitherSkullBlock.checkSpawn`
-    /// trigger SUMMONED_ENTITY for every player whose box meets the built
-    /// mob's box grown by 5 (50 for the wither). A server has no player of its
-    /// own, so a player it serves standing by a golem a dispenser built must
-    /// be reached, or nobody there earns "Hired Help". A spectator is not
-    /// (`NO_SPECTATORS`), nor a box that only touches the grown box's face.
-    #[test]
-    fn a_built_golem_reaches_the_players_a_server_serves() {
-        use super::super::natural_spawning::LevelPlayer;
-        use super::summon_witnesses;
-        use horizon_core::geometry::{Aabb, Vec3};
-        // A player's 0.6 wide box from `x` up.
-        let served = |uuid: u128, x: f64, spectator: bool| LevelPlayer {
-            uuid,
-            position: Vec3::new(x + 0.3, 64.0, 0.5),
-            bounds: Aabb::new(Vec3::new(x, 64.0, 0.2), Vec3::new(x + 0.6, 65.8, 0.8)),
-            alive: true,
-            creative: false,
-            spectator,
-        };
-        // The built mob's box runs from -0.5 to 1.5 along x: grown by 5, from
-        // -5.5 to 6.5.
-        let built = Aabb::new(Vec3::new(-0.5, 64.0, -0.5), Vec3::new(1.5, 66.5, 1.5));
-        assert_eq!(
-            summon_witnesses(built, 5.0, [served(7, 5.0, false)]),
-            vec![7]
-        );
-        let players = [
-            served(1, 5.0, true),
-            served(2, 6.5, false),
-            served(3, -5.75, false),
-            served(4, 40.0, false),
-        ];
-        assert_eq!(summon_witnesses(built, 5.0, players.clone()), vec![3]);
-        // The wither's 50 blocks reach the ones further off too.
-        assert_eq!(summon_witnesses(built, 50.0, players), vec![2, 3, 4]);
     }
 
     #[test]

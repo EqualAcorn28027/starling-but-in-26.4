@@ -67,31 +67,8 @@ impl Game<'_> {
         if !level_event_data_ok(id, data, self.res.facts().states.len()) {
             return false;
         }
-        self.emit_level_effect(
-            super::native_level_effects::PendingLevelEffect::LevelEvent { id, pos, data },
-        );
+        self.level_event_at(id, pos, data);
         true
-    }
-    /// Plays the block break particles and sound of `state` at `pos` on the level in place
-    /// (`Level.levelEvent(null, 2001, pos, Block.getId(state))`). Writes nothing.
-    pub(super) fn level_block_break_effect(
-        &mut self,
-        level: LevelRef,
-        pos: [i32; 3],
-        state: horizon_world::registry::BlockStateId,
-    ) -> Result<(), mod_api::LevelWriteError> {
-        self.native_level_world_result(level)?;
-        if self.dim.key() != level.dimension() {
-            return Err(mod_api::LevelWriteError::Unavailable);
-        }
-        let data = i32::try_from(state.0)
-            .ok()
-            .filter(|&d| level_event_data_ok(2001, d, self.res.facts().states.len()))
-            .ok_or(mod_api::LevelWriteError::InvalidState(
-                mod_api::BlockStateError::UnknownState,
-            ))?;
-        self.level_event_at(2001, pos, data);
-        Ok(())
     }
     /// Plays level event `id` for every player on the server
     /// (`ServerLevel.globalLevelEvent`), or for the players near `pos` when the
@@ -109,9 +86,7 @@ impl Game<'_> {
         if !level_event_data_ok(id, data, self.res.facts().states.len()) {
             return false;
         }
-        self.emit_level_effect(
-            super::native_level_effects::PendingLevelEffect::GlobalLevelEvent { id, pos, data },
-        );
+        self.global_level_event(id, pos, data);
         true
     }
     /// Sends game event `event` (`minecraft:block_change`...) from `at`, as
@@ -256,7 +231,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn a_queued_block_event_runs_the_blocks_trigger_once() {
         use horizon_core::position::BlockPos;
         use mod_api::{LevelRef, WorldEpoch};
@@ -323,7 +298,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources and an isolated process for native mods"]
     fn a_level_event_in_a_write_hook_joins_the_events_in_order() {
         let mods: mod_api::Mods =
             vec![mod_api::ModEntry::new("level-events", Box::new(EventsMod))].into();
@@ -399,7 +374,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn a_global_level_event_reaches_every_player_or_falls_back_to_a_plain_one() {
         use horizon_client::gamerules::Value;
         use mod_api::{LevelRef, WorldEpoch};
@@ -448,7 +423,7 @@ mod tests {
     /// `levelEvent(null, ...)`: a player within 64 blocks gets the plain packet
     /// at the event's position, and one further away gets nothing.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn with_the_rule_off_a_global_level_event_reaches_a_player_in_range_as_a_plain_one() {
         use super::super::lan::LanSettings;
         use horizon_client::gamerules::Value;
@@ -483,7 +458,6 @@ mod tests {
                 max_players: 2,
                 integrated: true,
                 levels: game.level_shapes,
-                level_seeds: game.levels.runtime.seeds(),
             };
             let settings = LanSettings {
                 port: 0,
@@ -511,7 +485,7 @@ mod tests {
                     10,
                 );
                 guest.placed = true;
-                guest.dimension = game.dim.id().into();
+                guest.dimension = game.dim.id().to_owned();
                 game.lan.as_mut().unwrap().hub.guests.push(guest);
                 rx
             };

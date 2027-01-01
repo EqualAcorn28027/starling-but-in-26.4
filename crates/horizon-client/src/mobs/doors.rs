@@ -207,9 +207,7 @@ impl Goal for BreakDoor {
                 data: 0,
             });
             if !m.ai.swinging {
-                // `swingForAttack(getUsedItemHand())`: the off hand while its
-                // flag is set, whether or not a use is still running.
-                m.swing_for_attack(m.extra.using_off_hand);
+                m.swing();
             }
         }
         self.break_time += 1;
@@ -380,7 +378,7 @@ mod tests {
     /// with the rule on, a zombie walking into a wooden door may break it,
     /// and a mod that denies it griefing keeps the door.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn a_hard_zombie_breaks_a_wooden_door_unless_a_mod_denies_it() {
         let build = |world: &mut crate::world::World,
                      registry: &horizon_world::registry::BlockRegistry| {

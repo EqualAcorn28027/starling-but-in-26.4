@@ -112,14 +112,6 @@ impl Game<'_> {
         let state = self.world.block(pos[0], pos[1], pos[2]);
         if powered {
             let chain = self.shelf_chain(pos, facing);
-            // Quarantine keeps a held stack where it is: on a shelf of the chain, or in the
-            // hotbar slots the chain swaps with.
-            let hotbar = &self.inventory[9 - chain.len().min(3) * 3..9];
-            if chain.iter().any(|p| self.quarantine_holds_in_block(*p))
-                || (hotbar.iter().flatten()).any(|stack| self.quarantine_holds(stack))
-            {
-                return Some(false);
-            }
             let mut swapped = false;
             let count = chain.len();
             for (i, p) in chain.into_iter().enumerate() {
@@ -159,12 +151,6 @@ impl Game<'_> {
             let held = self.inventory[self.selected].clone();
             let key = (pos[0], pos[1], pos[2]);
             if !accepts(self.world.container_stack_limit(key), held.as_ref()) {
-                return Some(false);
-            }
-            // Quarantine keeps a held stack on the shelf.
-            if let Some(BlockEntity::Shelf(shelf)) = self.world.block_entities.get(&key)
-                && (shelf.items[slot].as_ref()).is_some_and(|stack| self.quarantine_holds(stack))
-            {
                 return Some(false);
             }
             let Some(BlockEntity::Shelf(shelf)) = self.world.block_entities.get_mut(&key) else {
@@ -223,11 +209,7 @@ impl Game<'_> {
 
     /// `ShelfRenderer`: three items face out, aligned to the bottom or centre.
     pub(super) fn shelf_geometry(&self, camera: glam::DVec3, out: &mut Vec<Vertex>) {
-        for (key, entity) in self
-            .world
-            .block_entities
-            .listed(horizon_client::block_entities::Listed::Shelf)
-        {
+        for (key, entity) in &self.world.block_entities {
             let BlockEntity::Shelf(shelf) = entity else {
                 continue;
             };
@@ -254,26 +236,12 @@ impl Game<'_> {
             let packed = BlockPos::new(key.0, key.1, key.2).pack() as u64;
             let seed = (packed ^ (packed >> 32)) as i32;
             let light = vertex_light(self.world.light(key.0, key.1, key.2));
-            // `ShelfRenderer.extractRenderState` hands the items the shelf as their
-            // `ItemOwner`, the only block entity renderer that does:
-            // `ShelfBlockEntity.position()` is the block's centre and
-            // `getVisualRotationYInDegrees()` the facing's opposite yaw, so a compass
-            // on a shelf points from the shelf's block.
-            let owner = super::item_draw::owner_at(
-                [
-                    f64::from(key.0) + 0.5,
-                    f64::from(key.1) + 0.5,
-                    f64::from(key.2) + 0.5,
-                ],
-                shelf_owner_yaw(facing),
-                "",
-            );
             for (slot, stack) in shelf.items.iter().enumerate() {
                 let Some(stack) = stack else { continue };
                 let item = self.resolve_item(
                     stack,
                     DisplayContext::OnShelf,
-                    Some(&owner),
+                    None,
                     seed.wrapping_add(slot as i32),
                 );
                 if item.is_empty() {
@@ -314,19 +282,3 @@ mod stack_limit_tests {
         assert!(super::accepts(Some(10), Some(&stack)));
     }
 }
-
-/// `ShelfBlockEntity.getVisualRotationYInDegrees`: `facing.getOpposite().toYRot()`,
-/// where `Direction.toYRot` is `(data2d & 3) * 90` and `data2d` is north 2, south 0,
-/// west 1, east 3. A shelf's facing is always horizontal; anything else reads north.
-fn shelf_owner_yaw(facing: &str) -> f32 {
-    match facing {
-        "south" => 180.0,
-        "west" => 270.0,
-        "east" => 90.0,
-        _ => 0.0,
-    }
-}
-
-#[cfg(test)]
-#[path = "tests/shelf_compass_tests.rs"]
-mod shelf_compass_tests;

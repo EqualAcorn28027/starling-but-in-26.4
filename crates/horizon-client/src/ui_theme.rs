@@ -2,8 +2,10 @@
 //! control sizes and fonts from `menu_style`, given at startup (in the official
 //! game `crates/horizon-theme`, `docs/design-system.md`). Every menu is vanilla's (`ui`); what is left
 //! here draws Horizon's own overlays that vanilla has no screen for: the
-//! on-screen keyboard a controller types with (`osk`), plus the
-//! `horizon.txt` preferences.
+//! on-screen keyboard a controller types with (`osk`), the Stats overlay, and
+//! Starling's touch controls, imports and loading failure (the game binary's
+//! `touch.rs`, `imports.rs`, `files_offer.rs`), plus the `horizon.txt`
+//! preferences.
 //!
 //! Build a [`Ui`] over the frame's `HudBatch` with [`Ui::new`], lay out in dp
 //! (the launcher's logical pixels) and give every interactive widget a stable
@@ -41,8 +43,9 @@ pub(crate) fn set_preference(dir: &Path, key: &str, value: Option<&str>) {
 
 /// The overlays' palette (`menu_style`) in the HUD's colour encoding, plus the
 /// translucent plates the overlays draw over the game.
-pub(crate) mod color {
+pub mod color {
     use horizon_client_render::menu_style::{self, OverlayColours};
+    use horizon_theme::DARK as P;
     pub use menu_style::hud_colour as hex;
     fn p() -> &'static OverlayColours {
         &menu_style::get().overlay
@@ -79,7 +82,14 @@ pub(crate) mod color {
     pub fn on_accent() -> u32 {
         hex(p().on_accent, 255)
     }
-    pub(crate) fn with_alpha(c: u32, a: f32) -> u32 {
+    // Starling's overlays (touch controls, imports, setup) take these as constants.
+    pub const MUTED: u32 = hex(P.ink_soft, 255);
+    pub const ACCENT: u32 = hex(P.accent, 255);
+    pub const ON_ACCENT: u32 = hex(P.on_accent, 255);
+    pub const DANGER: u32 = hex(P.danger, 255);
+    pub const SUCCESS: u32 = hex(P.success, 255);
+    pub const WHITE: u32 = hex(0xffffff, 255);
+    pub fn with_alpha(c: u32, a: f32) -> u32 {
         let base = (c >> 24) as f32;
         (c & 0x00ff_ffff) | ((base * a.clamp(0.0, 1.0)).round() as u32) << 24
     }
@@ -111,11 +121,11 @@ pub(crate) fn radius_plate() -> f32 {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum Face {
+pub enum Face {
     Regular,
     Medium,
     /// The wordmark and page titles (the design system's 500).
-    SemiBold,
+    Semibold,
     /// Counts, timestamps and the boot screen's console lines.
     Mono,
 }
@@ -186,12 +196,15 @@ struct Cached {
     left: f32,
     top: f32,
 }
+/// The largest corner mask kept, in pixels (see `Cache::corner`).
+const CORNER_MAX: u16 = 128;
 /// Glyphs and corner masks rasterized into the atlas region `horizon/ui-text`.
 struct Cache {
-    /// None: no fonts were given, and text comes from the pack's font (`pack_layout`).
+    /// None: no fonts were given, and text draws nothing.
     fonts: Option<Fonts>,
     entries: HashMap<Key, Cached>,
     shelf: (u32, u32, u32),
+    generation: u64,
     pending: Vec<crate::font::Patch>,
     /// The atlas the entries were uploaded to (a new atlas starts over).
     atlas: usize,
@@ -202,6 +215,7 @@ thread_local! {
 /// Reloaded atlases can occupy the same address with empty run-time slots.
 pub fn reset_atlas() {
     CACHE.with(|cache| *cache.borrow_mut() = None);
+    crate::android_control_theme::clear_cache();
 }
 fn with_cache<R>(atlas: &HudAtlas, f: impl FnOnce(&mut Cache) -> R) -> R {
     CACHE.with(|c| {
@@ -211,6 +225,7 @@ fn with_cache<R>(atlas: &HudAtlas, f: impl FnOnce(&mut Cache) -> R) -> R {
             fonts: Fonts::load(),
             entries: HashMap::new(),
             shelf: (0, 0, 0),
+            generation: 0,
             pending: Vec::new(),
             atlas: id,
         });
@@ -223,13 +238,25 @@ fn with_cache<R>(atlas: &HudAtlas, f: impl FnOnce(&mut Cache) -> R) -> R {
         f(cache)
     })
 }
+/// One allocator owns the existing UI texture region, including the imported editor.
+/// Separate font/icon caches must never upload into the same pixel positions.
+pub(crate) fn reserve_ui_pixels(atlas: &HudAtlas, w: u32, h: u32) -> Option<(u32, u32, Rect)> {
+    with_cache(atlas, |c| c.place(atlas, w, h))
+}
+pub(crate) fn ui_generation(atlas: &HudAtlas) -> u64 {
+    with_cache(atlas, |c| c.generation)
+}
 impl Cache {
     fn region(atlas: &HudAtlas) -> Option<Rect> {
         atlas.sprites.get("horizon/ui-text").copied()
     }
-    /// Reserve `w x h` pixels; on overflow forget everything and start over.
+    /// Reserve `w x h` pixels; on overflow forget everything and start over. What could never
+    /// fit is refused without forgetting: starting over would not make room for it.
     fn place(&mut self, atlas: &HudAtlas, w: u32, h: u32) -> Option<(u32, u32, Rect)> {
         let region = Self::region(atlas)?;
+        if w > region.w || h > region.h {
+            return None;
+        }
         let (mut x, mut y, mut row) = self.shelf;
         if x + w + 1 > region.w {
             x = 0;
@@ -239,6 +266,7 @@ impl Cache {
         if y + h > region.h || w > region.w {
             self.entries.clear();
             self.shelf = (0, 0, 0);
+            self.generation = self.generation.wrapping_add(1);
             return None;
         }
         self.shelf = (x + w + 1, y, row.max(h));
@@ -317,7 +345,11 @@ impl Cache {
         }
         made
     }
+    /// A corner's mask, at most [`CORNER_MAX`] pixels a side: a larger one (a mod's big touch
+    /// button) is that one stretched, so a few large radii cannot fill the region (and empty
+    /// the whole cache) frame after frame, each recomputed at 16 samples a pixel.
     fn corner(&mut self, atlas: &HudAtlas, r: u16, ring: bool) -> Option<Rect> {
+        let r = r.min(CORNER_MAX);
         let key = Key::Corner(r, ring);
         if let Some(c) = self.entries.get(&key) {
             return c.rect;
@@ -372,51 +404,6 @@ pub struct Ui<'a> {
     pub density: f32,
     scale: f32,
 }
-/// Vanilla's line: the baseline sits this many font pixels below its top, and the line is
-/// [`PACK_LINE`] tall.
-const PACK_ASCENT: f32 = 7.0;
-const PACK_LINE: f32 = 9.0;
-/// A design-system size `px` sets a line about this much taller than itself.
-const PACK_LINE_PER_PX: f32 = 1.2;
-/// How many quarter pixels [`Ui::fit`] steps a proportional shrink down at most, for a size
-/// that rounded up.
-const FIT_STEPS: usize = 8;
-/// The whole-pixel scale the pack's font is drawn at for text of `px` physical pixels: the
-/// nearest to the line it would have in the design system's fonts.
-fn pack_scale(px: f32) -> f32 {
-    (px * PACK_LINE_PER_PX / PACK_LINE).round().max(1.0)
-}
-/// `text` laid out in the resource pack's own font, `px` physical pixels in size: what the
-/// overlays draw when `menu_style` gives them no fonts (vanilla's look), so the on-screen
-/// keyboard's keys keep their labels. Returns the advance and emits the glyph quads, as
-/// `Ui::layout`.
-fn pack_layout(
-    atlas: &HudAtlas,
-    density: f32,
-    line: Option<f32>,
-    px: f32,
-    text: &str,
-    mut emit: impl FnMut(f32, f32, f32, f32, Rect),
-) -> f32 {
-    let gui = pack_scale(px);
-    let ascent = PACK_ASCENT * gui;
-    let baseline = line.map(|l| ((l * density - PACK_LINE * gui) / 2.0 + ascent).round());
-    let mut pen = 0.0;
-    for ch in unformatted(text) {
-        let g = atlas.font.glyph(ch);
-        if let (Some(base), Some(rect)) = (baseline, g.rect) {
-            emit(
-                (pen + g.left * gui).round(),
-                base + ((g.top - PACK_ASCENT) * gui).round(),
-                (g.right - g.left) * gui,
-                (g.bottom - g.top) * gui,
-                rect,
-            );
-        }
-        pen += g.advance * gui;
-    }
-    pen
-}
 impl<'a> Ui<'a> {
     /// `cursor` is in GUI pixels, like every screen's input.
     pub fn new(atlas: &'a HudAtlas, batch: &'a mut HudBatch, cursor: (f32, f32)) -> Self {
@@ -461,6 +448,19 @@ impl<'a> Ui<'a> {
             );
         }
     }
+    /// A rectangle in dp, snapped to physical pixels.
+    pub fn fill(&mut self, x: f32, y: f32, w: f32, h: f32, color: u32) {
+        if color >> 24 == 0 {
+            return;
+        }
+        let (x0, y0, x1, y1) = (
+            self.px_x(x),
+            self.px_y(y),
+            self.px_x(x + w),
+            self.px_y(y + h),
+        );
+        self.raw_fill(x0, y0, x1, y1, color);
+    }
     fn corner_quad(&mut self, rect: Rect, x: f32, y: f32, r: f32, flip: (bool, bool), color: u32) {
         let (u0, u1) = if flip.0 {
             (rect.u1, rect.u0)
@@ -493,7 +493,7 @@ impl<'a> Ui<'a> {
         }
     }
     /// A filled rectangle with rounded corners.
-    pub(crate) fn rounded(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, color: u32) {
+    pub fn rounded(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, color: u32) {
         if color >> 24 == 0 {
             return;
         }
@@ -518,7 +518,7 @@ impl<'a> Ui<'a> {
         self.corners(x0, y0, x1, y1, r, false, color);
     }
     /// A 1px rounded border.
-    pub(crate) fn border(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, color: u32) {
+    pub fn border(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, color: u32) {
         if color >> 24 == 0 {
             return;
         }
@@ -564,7 +564,7 @@ impl<'a> Ui<'a> {
         with_cache(atlas, |c| {
             let (ascent, descent, scale, all_pack) = {
                 let Some(fonts) = &c.fonts else {
-                    return pack_layout(atlas, density, line, px, text, &mut emit);
+                    return 0.0;
                 };
                 let scale = fonts.scale(face, px);
                 let f = fonts.face(face).as_scaled(scale);
@@ -640,35 +640,8 @@ impl<'a> Ui<'a> {
             pen
         })
     }
-    /// The largest size, up to `size`, at which `text` fits `room` dp: what a label wider than
-    /// its box is drawn at. The design system's fonts shrink in proportion, measured again
-    /// since a size is drawn at quarter pixels. The pack's font (no fonts given) draws at whole
-    /// scales only, so a proportional shrink can round back to the same width: it takes the
-    /// largest whole scale that fits, and never goes below the font's own pixels (text wider
-    /// than `room` even then keeps that size).
-    pub(crate) fn fit(&self, face: Face, size: f32, text: &str, room: f32) -> f32 {
-        let wide = self.measure(face, size, text);
-        if wide <= room || wide <= 0.0 {
-            return size;
-        }
-        if with_cache(self.atlas, |c| c.fonts.is_none()) {
-            let px = (size * self.density * 4.0).round() / 4.0;
-            let scale = pack_scale(px);
-            let fits = (room / (wide / scale)).floor().clamp(1.0, scale);
-            return fits * PACK_LINE / PACK_LINE_PER_PX / self.density;
-        }
-        let quarter = 0.25 / self.density;
-        let mut fit = size * room / wide;
-        for _ in 0..FIT_STEPS {
-            if self.measure(face, fit, text) <= room || fit <= quarter {
-                break;
-            }
-            fit -= quarter;
-        }
-        fit
-    }
     /// The advance of `text` in dp.
-    pub(crate) fn measure(&self, face: Face, size: f32, text: &str) -> f32 {
+    pub fn measure(&self, face: Face, size: f32, text: &str) -> f32 {
         let px = (size * self.density * 4.0).round() / 4.0;
         Self::layout(
             self.atlas,
@@ -684,7 +657,7 @@ impl<'a> Ui<'a> {
     /// Draw a line of text in a `line`-tall box whose top is `y` (the
     /// launcher's line heights: about 1.45 × size for the interface);
     /// returns its width in dp.
-    pub(crate) fn text_line(
+    pub fn text_line(
         &mut self,
         face: Face,
         size: f32,
@@ -714,18 +687,10 @@ impl<'a> Ui<'a> {
         width / self.density
     }
     /// Text in a `1.45 × size` line box whose top is `y`.
-    pub(crate) fn text(
-        &mut self,
-        face: Face,
-        size: f32,
-        x: f32,
-        y: f32,
-        color: u32,
-        text: &str,
-    ) -> f32 {
+    pub fn text(&mut self, face: Face, size: f32, x: f32, y: f32, color: u32, text: &str) -> f32 {
         self.text_line(face, size, (size * 1.45).round(), x, y, color, text)
     }
-    pub(crate) fn text_centered(
+    pub fn text_centered(
         &mut self,
         face: Face,
         size: f32,
@@ -773,14 +738,20 @@ fn wordmark(atlas: &HudAtlas, batch: &mut HudBatch) {
     let small = (size * 0.25).clamp(micro(), 18.0);
     let block = size * 1.45 + small * 0.6 + small * 1.5;
     let top = (ui.h - block) / 2.0;
-    ui.text_centered(Face::SemiBold, size, ui.w / 2.0, top, BOOT_TEXT, "Horizon");
+    // Starling's name on its own app (Android), Horizon's everywhere else.
+    let (name, tagline) = if cfg!(target_os = "android") {
+        ("Starling", "Minecraft on Android, in Rust")
+    } else {
+        ("Horizon", "Rust based minecraft client")
+    };
+    ui.text_centered(Face::Semibold, size, ui.w / 2.0, top, BOOT_TEXT, name);
     ui.text_centered(
         Face::Mono,
         small,
         ui.w / 2.0,
         top + size * 1.45 + small * 0.6,
         BOOT_LOG,
-        "Rust based minecraft client",
+        tagline,
     );
     ui.finish();
 }
@@ -854,6 +825,69 @@ fn wrapping_lines(ui: &Ui, face: Face, size: f32, text: &str, max_w: f32) -> Vec
 mod tests {
     use super::*;
 
+    #[test]
+    fn control_editor_and_starling_share_ui_pixels_without_overwriting_each_other() {
+        reset_atlas();
+        let atlas = HudAtlas::boot();
+        let mut first = HudBatch::new(
+            [1280, 720],
+            crate::hud::GuiScale {
+                requested: 0,
+                unicode: false,
+            },
+        );
+        let mut ui = Ui::new(&atlas, &mut first, (-1., -1.));
+        ui.text(Face::Regular, 16., 10., 10., color::text(), "Starling");
+        ui.finish();
+        let before = first.patches.clone();
+        let mut second = HudBatch::new(
+            [1280, 720],
+            crate::hud::GuiScale {
+                requested: 0,
+                unicode: false,
+            },
+        );
+        let mut controls =
+            crate::android_control_theme::Ui::mobile(&atlas, &mut second, (-1., -1.));
+        controls.icon(
+            crate::android_control_theme::Icon::Gamepad,
+            10.,
+            10.,
+            32.,
+            color::text(),
+        );
+        controls.text(
+            crate::android_control_theme::Face::Regular,
+            16.,
+            50.,
+            10.,
+            color::text(),
+            "Controls",
+        );
+        controls.finish();
+        assert!(!before.is_empty() && !second.patches.is_empty());
+        for a in &before {
+            for b in &second.patches {
+                assert!(
+                    a.x + a.width <= b.x
+                        || b.x + b.width <= a.x
+                        || a.y + a.height <= b.y
+                        || b.y + b.height <= a.y
+                );
+            }
+        }
+        let mut third = HudBatch::new(
+            [1280, 720],
+            crate::hud::GuiScale {
+                requested: 0,
+                unicode: false,
+            },
+        );
+        let mut ui = Ui::new(&atlas, &mut third, (-1., -1.));
+        ui.text(Face::Regular, 16., 10., 10., color::text(), "Starling");
+        ui.finish();
+        assert!(third.patches.is_empty());
+    }
     #[test]
     fn atlas_reload_regenerates_text_and_corners_at_the_same_address() {
         let atlas = HudAtlas::build(&horizon_assets::resource_source::ResourceSource::directory(
@@ -1006,172 +1040,6 @@ mod tests {
         // A pack's lang gives `menu.options` as "§6Options..." (vanilla draws it gold).
         assert_eq!(drawn(&atlas, "§6Options..."), drawn(&atlas, "Options..."));
         assert_eq!(drawn(&atlas, "§lA§r§"), drawn(&atlas, "A"));
-        reset_atlas();
-    }
-
-    #[test]
-    fn with_no_fonts_given_text_is_the_packs_font_at_the_asked_size() {
-        let root = std::env::temp_dir().join(format!("hz-ui-nofonts-{}", std::process::id()));
-        let font = root.join("assets/minecraft/font");
-        let tex = root.join("assets/minecraft/textures/font");
-        std::fs::create_dir_all(&font).unwrap();
-        std::fs::create_dir_all(&tex).unwrap();
-        std::fs::write(
-            font.join("default.json"),
-            r#"{"providers":[{"type":"bitmap","file":"minecraft:font/a.png","ascent":7,"chars":["a"]}]}"#,
-        )
-        .unwrap();
-        let mut png = Vec::new();
-        let mut enc = png::Encoder::new(&mut png, 8, 8);
-        enc.set_color(png::ColorType::Rgba);
-        enc.set_depth(png::BitDepth::Eight);
-        enc.write_header()
-            .unwrap()
-            .write_image_data(&[255; 256])
-            .unwrap();
-        std::fs::write(tex.join("a.png"), png).unwrap();
-        reset_atlas();
-        let atlas = HudAtlas::build(&horizon_assets::resource_source::ResourceSource::directory(
-            root.clone(),
-        ))
-        .unwrap();
-        let _ = std::fs::remove_dir_all(&root);
-        let a = atlas.font.glyph('a');
-        let uv = a.rect.map(|r| [r.u0, r.v0]).expect("the pack draws a");
-        // A key's label: every letter is drawn, the pack's bitmap, as wide as the pack says, at
-        // the whole-pixel scale nearest the asked size (23 px: a 27.6 px line, 3 font pixels).
-        assert_eq!(pack_scale(23.0), 3.0);
-        assert_eq!(
-            pack_scale(19.0),
-            3.0,
-            "a 22.8 px line is nearer three than two"
-        );
-        assert_eq!(pack_scale(2.0), 1.0, "never below the font's own pixels");
-        // A 27 px line holds the pack's 9-pixel line at scale 3 exactly: the baseline, 7 down,
-        // is 21 px, so a glyph whose top is the font's ascent starts at the line's top.
-        let mut quads = Vec::new();
-        let w = pack_layout(&atlas, 1.0, Some(27.0), 23.0, "aa", |x, y, w, h, r| {
-            quads.push((x, y, w, h, r))
-        });
-        assert_eq!(quads.len(), 2);
-        assert!(quads.iter().all(|q| [q.4.u0, q.4.v0] == uv));
-        assert!(
-            quads
-                .iter()
-                .all(|q| q.1 == 21.0 + ((a.top - 7.0) * 3.0).round()),
-            "{quads:?}"
-        );
-        assert!((w - 2.0 * a.advance * 3.0).abs() < 0.01, "{w}");
-        // Measuring draws nothing but keeps the width.
-        let mut drawn = 0;
-        let mw = pack_layout(&atlas, 1.0, None, 23.0, "aa", |_, _, _, _, _| drawn += 1);
-        assert!(drawn == 0 && mw == w);
-        reset_atlas();
-    }
-
-    /// A pack font of one 8x8 glyph, `a`, in a scratch folder named after `tag`.
-    fn one_glyph_pack(tag: &str) -> HudAtlas {
-        let root = std::env::temp_dir().join(format!("hz-ui-{tag}-{}", std::process::id()));
-        let font = root.join("assets/minecraft/font");
-        let tex = root.join("assets/minecraft/textures/font");
-        std::fs::create_dir_all(&font).unwrap();
-        std::fs::create_dir_all(&tex).unwrap();
-        std::fs::write(
-            font.join("default.json"),
-            r#"{"providers":[{"type":"bitmap","file":"minecraft:font/a.png","ascent":7,"chars":["a"]}]}"#,
-        )
-        .unwrap();
-        let mut png = Vec::new();
-        let mut enc = png::Encoder::new(&mut png, 8, 8);
-        enc.set_color(png::ColorType::Rgba);
-        enc.set_depth(png::BitDepth::Eight);
-        enc.write_header()
-            .unwrap()
-            .write_image_data(&[255; 256])
-            .unwrap();
-        std::fs::write(tex.join("a.png"), png).unwrap();
-        reset_atlas();
-        let atlas = HudAtlas::build(&horizon_assets::resource_source::ResourceSource::directory(
-            root.clone(),
-        ))
-        .unwrap();
-        let _ = std::fs::remove_dir_all(&root);
-        atlas
-    }
-
-    /// Start this thread's text cache for `atlas` with no fonts given, as vanilla's look runs
-    /// (unit tests otherwise take the design system's).
-    fn without_fonts(atlas: &HudAtlas) {
-        CACHE.with(|c| {
-            *c.borrow_mut() = Some(Cache {
-                fonts: None,
-                entries: HashMap::new(),
-                shelf: (0, 0, 0),
-                pending: Vec::new(),
-                atlas: atlas as *const HudAtlas as usize,
-            })
-        });
-    }
-
-    /// With the pack's font, a label wider than its key is drawn at the largest whole scale that
-    /// fits, and its glyphs stay inside the room: a proportional shrink alone rounds back to the
-    /// same scale (13 dp at scale 2, asked 70/80 of it: 11.375 dp, still scale 2).
-    #[test]
-    fn text_fitted_in_the_packs_font_stays_inside_its_room() {
-        let atlas = one_glyph_pack("fit");
-        without_fonts(&atlas);
-        let mut batch = HudBatch::new(
-            [1040, 700],
-            crate::hud::GuiScale {
-                requested: 1,
-                unicode: false,
-            },
-        );
-        let ui = Ui::new(&atlas, &mut batch, (0.0, 0.0));
-        assert_eq!(ui.density, 1.0);
-        let (face, size, label) = (Face::Medium, 13.0, "aaaa");
-        let wide = ui.measure(face, size, label);
-        let room = wide * 70.0 / 80.0;
-        let once = size * room / wide;
-        assert_eq!(
-            ui.measure(face, once, label),
-            wide,
-            "one proportional shrink keeps scale 2"
-        );
-        let fit = ui.fit(face, size, label, room);
-        assert!(ui.measure(face, fit, label) <= room);
-        assert_eq!(
-            ui.measure(face, fit, label),
-            wide / 2.0,
-            "the next whole scale down: 1"
-        );
-        // Drawn there, every glyph lies between the room's edges.
-        let mut batch = HudBatch::new(
-            [1040, 700],
-            crate::hud::GuiScale {
-                requested: 1,
-                unicode: false,
-            },
-        );
-        let mut ui = Ui::new(&atlas, &mut batch, (0.0, 0.0));
-        let (x, density) = (10.0, ui.density);
-        ui.text_line(face, fit, 20.0, x, 10.0, u32::MAX, label);
-        assert!(!batch.vertices.is_empty());
-        // The batch is in GUI pixels: physical pixels over its scale.
-        for v in &batch.vertices {
-            let dp = v.pos[0] * batch.scale / density;
-            assert!(
-                (x..=x + room).contains(&dp),
-                "{dp} dp outside {x}..{}",
-                x + room
-            );
-        }
-        // Text that fits keeps its size; a word too wide even at the font's own pixels (a hint
-        // wider than its panel) stays at scale 1 rather than vanishing.
-        let ui = Ui::new(&atlas, &mut batch, (0.0, 0.0));
-        assert_eq!(ui.fit(face, size, label, wide), size);
-        let one = ui.measure(face, ui.fit(face, size, label, 1.0), label);
-        assert_eq!(one, wide / 2.0);
         reset_atlas();
     }
 

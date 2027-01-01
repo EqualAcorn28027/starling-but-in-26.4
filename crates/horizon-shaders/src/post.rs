@@ -15,30 +15,10 @@ use std::collections::BTreeSet;
 use crate::config::{self, Config};
 use crate::custom::Custom;
 use crate::{
-    ComputeProgram, eval_condition, preprocess, translate_composite, translate_gbuffers,
-    translate_shadow,
+    ComputeProgram, eval_condition, preprocess, translate_composite, translate_compute,
+    translate_gbuffers, translate_shadow,
 };
 use crate::{GbuffersInputs, Macros, Pack, Preprocessed, Program, Properties, Target};
-
-/// `indirect.<pass>`: three unsigned work-group counts in a storage buffer (3.2).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct IndirectDispatch {
-    pub buffer: u32,
-    pub offset: u64,
-}
-
-impl IndirectDispatch {
-    fn parse(value: &str) -> Option<Self> {
-        let mut words = value.split_whitespace();
-        let buffer = words.next()?.parse().ok()?;
-        let offset: u64 = words.next()?.parse().ok()?;
-        if buffer > 8 || !offset.is_multiple_of(4) || words.next().is_some() {
-            return None;
-        }
-        offset.checked_add(12)?;
-        Some(Self { buffer, offset })
-    }
-}
 
 /// Which group of 2.1 a program belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,6 +164,17 @@ const ENTITIES: [&str; 4] = [
     "gbuffers_basic",
 ];
 
+/// `gbuffers_damagedblock` and its fallbacks (2.3, the spec's table: it falls back to
+/// `gbuffers_terrain`, as in Iris). Without the chain a pack with no program of its own, Starling
+/// Visuals among them, drew no breaking cracks at all.
+const DAMAGED_BLOCK: [&str; 5] = [
+    "gbuffers_damagedblock",
+    "gbuffers_terrain",
+    "gbuffers_textured_lit",
+    "gbuffers_textured",
+    "gbuffers_basic",
+];
+
 /// `gbuffers_block` and its fallbacks (2.3).
 const BLOCK: [&str; 5] = [
     "gbuffers_block",
@@ -280,10 +271,6 @@ pub struct PostProgram {
     /// vanilla draws it, the disc and the void without blending (`RenderPipelines.SKY`), the stars
     /// with [`STARS_BLEND`] and the sunset fan with `blend`.
     pub vanilla_sky_blends: bool,
-    /// `gbuffers_block` (or its fallback) without a `blend.*` of its own: banner patterns blend
-    /// with [`TRANSLUCENT_BLEND`] (`RenderPipelines.BANNER_PATTERN`), as Iris keeps a render
-    /// type's own blend where a pack doesn't override it. They write no depth either way.
-    pub vanilla_translucent_parts: bool,
     /// Per-buffer blend overrides, keyed by colortex index (not output location).
     pub buffer_blends: Vec<(u32, Option<Blend>)>,
     /// Bit n: `colortex<n>MipmapEnabled` in its fragment stage, so buffer n's mip chain is
@@ -512,8 +499,6 @@ pub struct Post {
     pub sky: Option<PostProgram>,
     /// What draws the sun and moon, between the sunset and the stars.
     pub sky_textured: Option<PostProgram>,
-    /// Independent requests for the sky disc, stars, sun and moon geometry.
-    pub sky_visibility: crate::SkyVisibility,
     /// What draws entities, after terrain.
     pub entities: Option<PostProgram>,
     /// What draws block entities, after terrain.
@@ -528,6 +513,7 @@ pub struct Post {
     pub particles_translucent: Option<PostProgram>,
     /// What draws beacon and End gateway beams (after deferred, blended).
     pub beacon_beam: Option<PostProgram>,
+    /// What draws the cracks on blocks being broken, after those.
     pub damaged_block: Option<PostProgram>,
     /// What draws the game's clouds.
     pub clouds: Option<PostProgram>,
@@ -577,8 +563,6 @@ pub struct Post {
     /// The shadowcolor buffers the shadow programs have: 2, or all 8 when the pack names the
     /// `HIGHER_SHADOWCOLOR` feature (`iris.features.required` or `.optional`).
     pub shadow_colors: usize,
-    /// Required independent attachment blending (spec 3.2); the renderer checks its adapter.
-    pub per_buffer_blending_required: bool,
     /// `bufferObject.*`, by binding.
     pub buffer_objects: std::collections::BTreeMap<u32, BufferObject>,
     /// `image.*`.
@@ -589,6 +573,56 @@ pub struct Post {
     pub config: Config,
     /// Programs skipped and why, as `program: message` or `file:line: message`.
     pub notes: Vec<String>,
+    /// Every program that was found but did not load (it does not preprocess or translate, or
+    /// translating it panicked), with the reasons. The game draws with the next program of its
+    /// fallback chain, or skips a composite pass; this is what the log and the pack report list.
+    pub skipped: Vec<Skipped>,
+}
+
+/// A program that did not load.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Skipped {
+    /// The program (`gbuffers_water`, `composite3`, `composite3_a` for a compute stage).
+    pub name: String,
+    /// Its errors, as `file:line: message`.
+    pub reasons: Vec<String>,
+}
+
+/// Records that program `name` did not load, with its `reasons`.
+fn skip(post: &mut Post, name: &str, reasons: Vec<String>) {
+    post.notes.extend(reasons.iter().cloned());
+    post.notes.push(format!("{name}: skipped"));
+    post.skipped.push(Skipped {
+        name: name.to_owned(),
+        reasons,
+    });
+}
+
+/// `f` with a panic inside it turned into an error: a pack is not the game's own code, and a
+/// program that makes the translator panic loses that program, not the pack.
+fn contained<T>(
+    file: &str,
+    f: impl FnOnce() -> Result<T, Vec<crate::Error>>,
+) -> Result<T, Vec<crate::Error>> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|payload| {
+        let text = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .unwrap_or("unknown");
+        Err(vec![crate::Error {
+            file: file.to_owned(),
+            line: 0,
+            message: format!("internal error (translator panicked): {text}"),
+        }])
+    })
+}
+
+fn located_errors(errors: &[crate::Error]) -> Vec<String> {
+    errors
+        .iter()
+        .map(|e| format!("{}:{}: {}", e.file, e.line, e.message))
+        .collect()
 }
 
 impl Post {
@@ -764,7 +798,6 @@ pub fn load_post(
         water_undrawn: false,
         sky: None,
         sky_textured: None,
-        sky_visibility: crate::SkyVisibility::parse(properties),
         entities: None,
         block: None,
         block_translucent: None,
@@ -799,11 +832,6 @@ pub fn load_post(
             2
         },
         buffer_objects: Default::default(),
-        per_buffer_blending_required: properties
-            .get("iris.features.required")
-            .unwrap_or_default()
-            .split_whitespace()
-            .any(|name| name.eq_ignore_ascii_case("PER_BUFFER_BLENDING")),
         images: Vec::new(),
         shadow_culling: match properties.get("shadow.culling").map(str::trim) {
             Some("false") => ShadowCulling::Off,
@@ -812,6 +840,7 @@ pub fn load_post(
         },
         config: Config::default(),
         notes: Vec::new(),
+        skipped: Vec::new(),
     };
     let options = crate::with_options(pack, macros);
     for e in &properties.entries {
@@ -826,7 +855,7 @@ pub fn load_post(
             continue;
         }
         if let Some(name) = e.key.strip_prefix("image.") {
-            match CustomImage::parse(name, &e.value) {
+            match CustomImage::parse(name, &options.expand(&e.value)) {
                 Some(i) => post.images.push(i),
                 None => post.notes.push(format!("`{}`: not an image", e.key)),
             }
@@ -880,6 +909,9 @@ pub fn load_post(
             }
         }
     }
+    // Developers' aid: `HORIZON_SHADER_PACK_SKIP=gbuffers_terrain` leaves a program out of the
+    // fallback chains too, so the geometry draws with the next one (to time a program).
+    let skip = std::env::var("HORIZON_SHADER_PACK_SKIP").unwrap_or_default();
     let split_terrain = ["gbuffers_terrain_solid", "gbuffers_terrain_cutout"]
         .iter()
         .any(|n| loader.has(n));
@@ -887,7 +919,8 @@ pub fn load_post(
     let [has_solid, has_cutout] =
         [&TERRAIN_SOLID, &TERRAIN_CUTOUT].map(|chain| chain.iter().any(|n| loader.has(n)));
     let mut gbuffers = |names: &[&str], group, inputs: &GbuffersInputs| {
-        names.iter().find_map(|name| {
+        let skip = skip.split(',').collect::<Vec<_>>();
+        names.iter().filter(|n| !skip.contains(n)).find_map(|name| {
             // `alphaTest.<program>` replaces the geometry's default test (OQ-23).
             let key = properties.get(&format!("alphaTest.{name}"));
             let test = key.and_then(|v| crate::AlphaTest::parse(v.trim()));
@@ -935,18 +968,18 @@ pub fn load_post(
     let (entities, block) = match &inputs.entities {
         Some(i) => (
             entity_blend(gbuffers(&ENTITIES, Group::Gbuffers, i)),
-            entity_blend(gbuffers(&BLOCK, Group::Gbuffers, i)).map(|mut p| {
-                p.vanilla_translucent_parts = blend(properties, &p.name).is_none();
-                p
-            }),
+            entity_blend(gbuffers(&BLOCK, Group::Gbuffers, i)),
         ),
         None => (None, None),
     };
     let damaged_block = inputs
         .entities
         .as_ref()
-        .and_then(|i| gbuffers(&["gbuffers_damagedblock"], Group::Gbuffers, i))
+        .and_then(|i| gbuffers(&DAMAGED_BLOCK, Group::Gbuffers, i))
         .map(|mut p| {
+            // A fallback draws as the cracks it stands for: the slot's name is what gives them
+            // their depth bias and their decal geometry (pack_post) and their `blend.*`.
+            p.name = "gbuffers_damagedblock".to_owned();
             p.blend = blend(properties, &p.name).unwrap_or(Some([
                 Factor::DstColor,
                 Factor::SrcColor,
@@ -1200,33 +1233,16 @@ fn load_shadow(
     ];
     // A program's compute stages count as its other stages do: Iris 1.11.7 drew the shadow map
     // for a probe pack of ours whose only reader of it was `prepare.csh` (#10490).
-    let image_reads = |interface: &crate::Interface| {
-        interface.images.iter().any(|image| {
-            matches!(
-                image.before.as_deref().unwrap_or(&image.name),
-                "shadowcolorimg0" | "shadowcolorimg1"
-            )
-        })
-    };
     let reads = (post.programs.iter())
         .chain(gbuffers.into_iter().flatten())
         .flat_map(|p| {
             let stages = p.program.iter().map(|q| &q.interface);
             stages.chain(p.compute.iter().map(|(_, c)| &c.interface))
         })
-        .any(|i| {
-            i.samplers.iter().any(|s| {
-                SHADOW_SAMPLERS.contains(&s.name.as_str())
-                    || config::shadow_color(&s.name).is_some_and(|n| n < loader.post.shadow_colors)
-            }) || image_reads(i)
-        })
-        || post.lines.iter().any(|program| {
-            program
-                .program
-                .iter()
-                .map(|stage| &stage.interface)
-                .chain(program.compute.iter().map(|(_, stage)| &stage.interface))
-                .any(image_reads)
+        .flat_map(|i| &i.samplers)
+        .any(|s| {
+            SHADOW_SAMPLERS.contains(&s.name.as_str())
+                || config::shadow_color(&s.name).is_some_and(|n| n < loader.post.shadow_colors)
         });
     let forced = match loader.properties.get("shadow.enabled").map(str::trim) {
         Some("true") => Some(true),
@@ -1422,7 +1438,6 @@ impl Loader<'_> {
                 buffers: Vec::new(),
                 blend: None,
                 vanilla_sky_blends: false,
-                vanilla_translucent_parts: false,
                 mipmaps: 0,
                 compute,
                 geometry_triangles: 0,
@@ -1456,30 +1471,25 @@ impl Loader<'_> {
         }
         let vertex = self.preprocess(&vsh);
         let fragment = self.preprocess(&fsh);
-        let notes = &mut self.post.notes;
         let problems: Vec<String> = [&vertex, &fragment]
             .iter()
             .flat_map(|pp| diagnostics(pp))
             .collect();
         if !problems.is_empty() {
-            notes.extend(problems);
-            notes.push(format!("{name}: skipped"));
+            skip(self.post, &name, problems);
             return None;
         }
-        notes.extend([&vertex, &fragment].iter().flat_map(|pp| warnings(pp)));
-        let program = match translate(&vertex, &fragment) {
+        self.post
+            .notes
+            .extend([&vertex, &fragment].iter().flat_map(|pp| warnings(pp)));
+        let program = match contained(&fsh, || translate(&vertex, &fragment)) {
             Ok(p) => p,
             Err(errors) => {
-                notes.extend(
-                    errors
-                        .iter()
-                        .map(|e| format!("{}:{}: {}", e.file, e.line, e.message)),
-                );
-                notes.push(format!("{name}: skipped"));
+                skip(self.post, &name, located_errors(&errors));
                 return None;
             }
         };
-        notes.extend(
+        self.post.notes.extend(
             program
                 .notes
                 .iter()
@@ -1527,7 +1537,6 @@ impl Loader<'_> {
             buffers,
             blend: None,
             vanilla_sky_blends: false,
-            vanilla_translucent_parts: false,
             mipmaps,
             compute,
             geometry_triangles: 0,
@@ -1619,28 +1628,23 @@ impl Loader<'_> {
         inputs: &crate::GeometryInputs,
     ) -> Option<PostProgram> {
         let stages = [vsh, gsh, fsh].map(|p| self.preprocess(p));
-        let notes = &mut self.post.notes;
         let problems: Vec<String> = stages.iter().flat_map(diagnostics).collect();
         if !problems.is_empty() {
-            notes.extend(problems);
-            notes.push(format!("{name}: skipped"));
+            skip(self.post, &name, problems);
             return None;
         }
         let [vertex, geometry, fragment] = &stages;
-        let (program, triangles) =
-            match crate::translate_geometry(vertex, geometry, fragment, inputs) {
-                Ok(p) => p,
-                Err(errors) => {
-                    notes.extend(
-                        errors
-                            .iter()
-                            .map(|e| format!("{}:{}: {}", e.file, e.line, e.message)),
-                    );
-                    notes.push(format!("{name}: skipped"));
-                    return None;
-                }
-            };
-        notes.extend(
+        let translated = contained(fsh, || {
+            crate::translate_geometry(vertex, geometry, fragment, inputs)
+        });
+        let (program, triangles) = match translated {
+            Ok(p) => p,
+            Err(errors) => {
+                skip(self.post, &name, located_errors(&errors));
+                return None;
+            }
+        };
+        self.post.notes.extend(
             program
                 .notes
                 .iter()
@@ -1665,7 +1669,6 @@ impl Loader<'_> {
             buffers,
             blend: None,
             vanilla_sky_blends: false,
-            vanilla_translucent_parts: false,
             mipmaps: 0,
             compute: Vec::new(),
             geometry_triangles: triangles,
@@ -1704,30 +1707,15 @@ impl Loader<'_> {
             {
                 continue;
             }
-            let indirect = match self.properties.get(&format!("indirect.{name}")) {
-                Some(value) => match IndirectDispatch::parse(&self.options.expand(value)) {
-                    Some(request) => Some(request),
-                    None => {
-                        self.post.notes.push(format!(
-                            "{name}: skipped: invalid indirect request; expected SSBO index 0–8 \
-                             and a four-byte-aligned byte offset"
-                        ));
-                        continue;
-                    }
-                },
-                None => None,
-            };
             let pp = self.preprocess(&path);
             let problems = diagnostics(&pp);
-            let notes = &mut self.post.notes;
             if !problems.is_empty() {
-                notes.extend(problems);
-                notes.push(format!("{name}: skipped"));
+                skip(self.post, &name, problems);
                 continue;
             }
-            match crate::translate::translate_compute_dispatch(&pp, indirect) {
+            match contained(&path, || translate_compute(&pp)) {
                 Ok(program) => {
-                    notes.extend(
+                    self.post.notes.extend(
                         program
                             .notes
                             .iter()
@@ -1735,14 +1723,7 @@ impl Loader<'_> {
                     );
                     out.push((name, program));
                 }
-                Err(errors) => {
-                    notes.extend(
-                        errors
-                            .iter()
-                            .map(|e| format!("{}:{}: {}", e.file, e.line, e.message)),
-                    );
-                    notes.push(format!("{name}: skipped"));
-                }
+                Err(errors) => skip(self.post, &name, located_errors(&errors)),
             }
         }
         out
@@ -1897,46 +1878,6 @@ fn flips(properties: &Properties, program: &str) -> Vec<(u32, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn invalid_indirect_requests_skip_the_compute_instead_of_dispatching_directly() {
-        let pack = Pack::from_zip_bytes(
-            "original-indirect-property",
-            crate::pack::tests::zip(&[(
-                "shaders/composite.csh",
-                "#version 430\nlayout(local_size_x=1) in; void main() {}",
-            )]),
-        )
-        .unwrap();
-        for value in [
-            "",
-            "2",
-            "2 0 extra",
-            "-1 0",
-            "9 0",
-            "2 -4",
-            "2 2",
-            "2 18446744073709551612",
-        ] {
-            let properties =
-                Properties::parse(&format!("indirect.composite={value}"), &Macros::standard());
-            let post = load_post(
-                &pack,
-                "",
-                &properties,
-                &Macros::standard(),
-                &GameInputs::default(),
-            );
-            assert!(post.programs.is_empty(), "{value}: silently became direct");
-            assert!(
-                post.notes
-                    .iter()
-                    .any(|n| n.contains("invalid indirect request")),
-                "{value}: {:?}",
-                post.notes
-            );
-        }
-    }
 
     #[test]
     fn unsupported_defaults_are_notes_without_skipping_render_or_compute() {
@@ -2135,13 +2076,8 @@ mod tests {
 
     #[test]
     fn image_dimensions_expand_default_and_chosen_options() {
-        let bytes = crate::pack::tests::zip(&[
-            ("shaders/options.glsl", "#define SIZE 16 // [8 16]\n"),
-            (
-                "shaders/shaders.properties",
-                "image.grid = none RGBA RGBA8 BYTE false false SIZE SIZE",
-            ),
-        ]);
+        let bytes =
+            crate::pack::tests::zip(&[("shaders/options.glsl", "#define SIZE 16 // [8 16]\n")]);
         for (choice, expected) in [(None, [16, 16]), (Some("8"), [8, 8])] {
             let mut pack = Pack::from_zip_bytes("image.zip", bytes.clone()).unwrap();
             if let Some(value) = choice {
@@ -2150,96 +2086,16 @@ mod tests {
                     value.into(),
                 )]));
             }
-            let mut macros = Macros::standard();
-            let (properties, _) = crate::read_properties(&pack, &mut macros);
+            let macros = Macros::standard();
+            let properties = Properties::parse(
+                "image.grid = none RGBA RGBA8 BYTE false false SIZE SIZE",
+                &macros,
+            );
             let post = load_post(&pack, "", &properties, &macros, &GameInputs::default());
             assert!(post.notes.is_empty(), "{:?}", post.notes);
             assert_eq!(post.images.len(), 1);
             assert_eq!(post.images[0].size, ImageSize::Absolute(expected));
         }
-    }
-
-    #[test]
-    fn image_dimensions_keep_the_macros_of_their_own_line() {
-        let pack = Pack::from_zip_bytes(
-            "image.zip",
-            crate::pack::tests::zip(&[("shaders/placeholder.glsl", "")]),
-        )
-        .unwrap();
-        let macros = Macros::standard();
-        let properties = Properties::parse(
-            "#define SIZE 16\n\
-             image.first = none RGBA RGBA8 BYTE false false SIZE SIZE\n\
-             #undef SIZE\n\
-             #define SIZE 32\n\
-             image.second = none RGBA RGBA8 BYTE false false SIZE SIZE",
-            &macros,
-        );
-        let post = load_post(&pack, "", &properties, &macros, &GameInputs::default());
-        assert!(post.notes.is_empty(), "{:?}", post.notes);
-        let sizes: Vec<ImageSize> = post.images.iter().map(|i| i.size).collect();
-        assert_eq!(
-            sizes,
-            [ImageSize::Absolute([16, 16]), ImageSize::Absolute([32, 32])]
-        );
-    }
-
-    #[test]
-    fn an_image_does_not_see_an_option_undefined_before_it() {
-        let pack = Pack::from_zip_bytes(
-            "image.zip",
-            crate::pack::tests::zip(&[
-                ("shaders/options.glsl", "#define SIZE 16 // [16 32]\n"),
-                (
-                    "shaders/shaders.properties",
-                    "#undef SIZE\nimage.grid = none RGBA RGBA8 BYTE false false SIZE SIZE",
-                ),
-                ("shaders/placeholder.glsl", ""),
-            ]),
-        )
-        .unwrap();
-        let mut macros = Macros::standard();
-        let (properties, _) = crate::read_properties(&pack, &mut macros);
-        let post = load_post(&pack, "", &properties, &macros, &GameInputs::default());
-        assert!(post.images.is_empty(), "{:?}", post.images);
-        assert!(
-            post.notes.iter().any(|n| n.contains("not an image")),
-            "{:?}",
-            post.notes
-        );
-    }
-
-    #[test]
-    fn image_dimensions_expand_macros_the_properties_file_defines() {
-        let pack = Pack::from_zip_bytes(
-            "image.zip",
-            crate::pack::tests::zip(&[
-                (
-                    "shaders/options.glsl",
-                    "#define SKYBOX_RESOLUTION 128 // [128 256]\n",
-                ),
-                (
-                    "shaders/shaders.properties",
-                    "#if SKYBOX_RESOLUTION == 128\n\
-                     #define SKYBOX_RESOLUTION_X 384\n\
-                     #define SKYBOX_RESOLUTION_Y 256\n\
-                     #endif\n\
-                     image.skyBox2D = none RGBA RGBA8 BYTE false false \
-                     SKYBOX_RESOLUTION_X SKYBOX_RESOLUTION_Y",
-                ),
-                ("shaders/placeholder.glsl", ""),
-            ]),
-        )
-        .unwrap();
-        let mut macros = Macros::standard();
-        // The pack reads its properties with its options, and writes the size as macros it
-        // defines further up in the same file, inside an `#if` (IterationRP's
-        // `SKYBOX_RESOLUTION_X/Y`).
-        let (properties, _) = crate::read_properties(&pack, &mut macros);
-        let post = load_post(&pack, "", &properties, &macros, &GameInputs::default());
-        assert!(post.notes.is_empty(), "{:?}", post.notes);
-        assert_eq!(post.images.len(), 1);
-        assert_eq!(post.images[0].size, ImageSize::Absolute([384, 256]));
     }
 
     #[test]
@@ -3600,6 +3456,21 @@ blend.composite1.colortex3 = ONE ONE ONE ONE
             (block.name.as_str(), block.blend),
             ("gbuffers_terrain", None)
         );
+        // The breaking cracks fall back to gbuffers_terrain too, as in Iris, and draw in their
+        // own slot: its name (depth bias, decal geometry) and the cracks' multiply blend.
+        let cracks = post.damaged_block.as_ref().unwrap();
+        assert_eq!(
+            (cracks.name.as_str(), cracks.blend),
+            (
+                "gbuffers_damagedblock",
+                Some([
+                    Factor::DstColor,
+                    Factor::SrcColor,
+                    Factor::One,
+                    Factor::Zero
+                ])
+            )
+        );
         // Translucent entity parts and particles blend; particles draw after deferred unless
         // the pack says otherwise, translucent entities before unless `separateEntityDraws`.
         let (translucent, particles) = (
@@ -3757,75 +3628,3 @@ mod buffer_blend_tests;
 
 #[cfg(test)]
 mod material_variant_tests;
-
-#[cfg(test)]
-mod shadow_image_demand_tests {
-    use super::*;
-
-    fn check_image_demand(line: bool) {
-        for (name, demand) in [
-            ("shadowcolorimg0", true),
-            ("shadowcolorimg1", true),
-            ("colorimg2", false),
-            ("shadowcolorimg2", false),
-        ] {
-            for (properties, enabled) in [("", demand), ("shadow.enabled=false", false)] {
-                let stage = if line {
-                    ""
-                } else {
-                    "layout(local_size_x=1) in;\n"
-                };
-                let output = if line {
-                    "gl_FragData[0]=vec4(0.5);"
-                } else {
-                    ""
-                };
-                let shader = format!(
-                    "#version 430\n{stage}layout(rgba8) writeonly uniform image2D {name};\nvoid main() {{ imageStore({name},ivec2(0),vec4(0.25)); {output} }}"
-                );
-                let mut files = vec![("shaders/shaders.properties", properties)];
-                if line {
-                    files.push((
-                        "shaders/gbuffers_line.vsh",
-                        "#version 430\nvoid main() { gl_Position=vec4(0,0,0,1); }",
-                    ));
-                    files.push(("shaders/gbuffers_line.fsh", shader.as_str()));
-                } else {
-                    files.push(("shaders/prepare.csh", shader.as_str()));
-                }
-                let pack =
-                    Pack::from_zip_bytes("original-shadow-demand", crate::pack::tests::zip(&files))
-                        .unwrap();
-                let mut macros = Macros::standard();
-                let (properties, _) = crate::read_properties(&pack, &mut macros);
-                let inputs = GameInputs {
-                    lines: line.then(GbuffersInputs::default),
-                    ..Default::default()
-                };
-                let post = load_post(&pack, "", &properties, &macros, &inputs);
-                assert_eq!(
-                    post.programs.len(),
-                    usize::from(!line),
-                    "line={line}, {name}: {:?}",
-                    post.notes
-                );
-                assert_eq!(post.lines.is_some(), line, "{name}: {:?}", post.notes);
-                assert_eq!(
-                    post.shadow_pass, enabled,
-                    "line={line}, {name}: {:?}",
-                    post.notes
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn shadow_images_request_shadow_buffers_without_a_sampler_and_respect_disable() {
-        check_image_demand(false);
-    }
-
-    #[test]
-    fn line_images_request_shadow_buffers_and_respect_disable() {
-        check_image_demand(true);
-    }
-}

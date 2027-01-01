@@ -1,65 +1,31 @@
 //! A content mod's `assets/` and `data/` (API 0.2, docs/modpacks.md): the
 //! files it adds to the game's resource tree, and the blocks, items, mob
-//! effects, entity types, menu types and processing machines it declares in
-//! `data/<id>/horizon/{block,item,mob_effect,entity_type,menu,machine}/`.
+//! effects, entity types and menu types it declares in
+//! `data/<id>/horizon/{block,item,mob_effect,entity_type,menu}/`.
 //!
 //! Content is data, not code: nothing here executes. What a mod
 //! may add is fenced instead. Its own namespaces (its id and the ones its
-//! manifest lists), plus additions to vanilla tags, to the convention
-//! tags (`c`, which NeoForge and Fabric mods share), to the villagers'
-//! work-block tags (`horizon:villager_secondary_poi/<job>`) and to the
-//! golem-head tag (`horizon:golem_heads`). Paths are plain, files
+//! manifest lists), plus additions to vanilla tags and to the convention
+//! tags (`c`, which NeoForge and Fabric mods share). Paths are plain, files
 //! and totals are capped, vanilla ids cannot be redefined, and no two mods
 //! share a namespace ([`clash`]).
 use crate::manifest::Manifest;
 pub use horizon_core::arm_pose::ArmPose;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Read,
     path::{Path, PathBuf},
 };
 
-/// Content files per mod, bytes per file and bytes per mod. A big decoration mod carries
-/// more than 65,536 files (about 87,000 in about 200 MiB), so the file count is
-/// 2^18 and the bytes stay what bounds a mod. `MAX_FILE`/`MAX_TOTAL` remain the
-/// primary byte-size guards; `HORIZON_MAX_CONTENT_FILES` overrides [`MAX_FILES`]
-/// when set to a positive integer.
-pub const MAX_FILES: usize = 1 << 18;
-/// Environment override for the content-file cap. Parsed as a positive integer.
-/// Invalid or zero values fall back to [`MAX_FILES`].
-pub const MAX_FILES_ENV: &str = "HORIZON_MAX_CONTENT_FILES";
+/// Content files per mod, bytes per file and bytes per mod.
+pub const MAX_FILES: usize = 65_536;
 pub const MAX_FILE: u64 = 16 << 20;
 pub const MAX_TOTAL: u64 = 512 << 20;
 
-/// Returns the active content-file cap.
-///
-/// Default is [`MAX_FILES`]. `HORIZON_MAX_CONTENT_FILES` overrides it when set to a
-/// positive integer; invalid values fall back to the default.
-pub fn max_files() -> usize {
-    parse_max_files(std::env::var(MAX_FILES_ENV).ok().as_deref())
-}
-
-fn parse_max_files(value: Option<&str>) -> usize {
-    value
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|v| *v > 0)
-        .unwrap_or(MAX_FILES)
-}
-
-/// Why the game would refuse a content file for what it is, not where it lies
-/// ([`check_path`]): an executable, by its extension or its first bytes (a `#!`
-/// script, an ELF, Mach-O, PE or wasm binary). A tool that writes content,
-/// such as a port of a Java mod, leaves such a file out; the game refuses the
-/// whole mod for one.
-pub fn check_bytes(name: &str, bytes: &[u8]) -> Result<(), String> {
-    crate::manifest::check_file(name, 0o100_644, || Ok(bytes)).map_err(|e| e.to_string())
-}
-
 /// Checks a content path: `assets/` or `data/`, then `/`-separated parts of
-/// `[a-z0-9_.-]`, none of them `.` or `..` and none ending in `.` (vanilla's
-/// resource-location characters, so the path means the same on every OS: Windows
-/// drops a trailing dot). No part is a Windows device name or over 255 bytes either.
+/// `[a-z0-9_.-]`, none of them `.` or `..` (vanilla's resource-location
+/// characters, so the path means the same on every OS).
 pub fn check_path(name: &str) -> Result<(), String> {
     let bad = || format!("{name:?} is not a plain assets/ or data/ path");
     let mut parts = name.split('/');
@@ -72,11 +38,8 @@ pub fn check_path(name: &str) -> Result<(), String> {
         let chars_ok = part
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_.-".contains(&b));
-        if part.is_empty() || part.ends_with('.') || !chars_ok {
+        if part.is_empty() || part == "." || part == ".." || !chars_ok {
             return Err(bad());
-        }
-        if let Some(why) = crate::manifest::part_problem(part) {
-            return Err(format!("{name:?}: {why}; rename it"));
         }
     }
     // assets/<namespace>/<file> at least.
@@ -101,29 +64,10 @@ pub(crate) fn check_namespace(name: &str, manifest: &Manifest) -> Result<(), Str
     // tags and atlases, and to the convention tags mods share.
     let shared = matches!(namespace, "minecraft" | "c");
     let atlas = top == "assets" && namespace == "minecraft" && rest.starts_with("atlases/");
-    // The blocks each job's villagers also work at, which the villager brain reads: one
-    // `<job>.json` per job, nothing deeper; the rest of the `horizon` namespace stays the game's.
-    let villager_poi = top == "data"
-        && namespace == "horizon"
-        && rest
-            .strip_prefix("tags/block/villager_secondary_poi/")
-            .and_then(|file| file.strip_suffix(".json"))
-            .is_some_and(|job| {
-                !job.is_empty()
-                    && job
-                        .bytes()
-                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-            });
-    let golem_heads =
-        top == "data" && namespace == "horizon" && rest == "tags/block/golem_heads.json";
-    let allowed = owned
-        || (top == "data" && shared && rest.starts_with("tags/"))
-        || atlas
-        || villager_poi
-        || golem_heads;
+    let allowed = owned || (top == "data" && shared && rest.starts_with("tags/")) || atlas;
     if !allowed {
         return Err(format!(
-            "{name}: a mod adds files in its own namespaces ({top}/{id}/ and those listed in namespaces), to vanilla and convention (c) tags, to the villagers' work-block tags (data/horizon/tags/block/villager_secondary_poi/<job>.json, <job> of [a-z0-9_]), to the golem-head tag (data/horizon/tags/block/golem_heads.json), or to vanilla's atlases"
+            "{name}: a mod adds files in its own namespaces ({top}/{id}/ and those listed in namespaces), to vanilla and convention (c) tags, or to vanilla's atlases"
         ));
     }
 
@@ -181,128 +125,16 @@ pub struct BlockProperties {
     /// `false`: the block occludes nothing, so its neighbours' faces are drawn and light passes
     /// it (`BlockBehaviour.Properties.noOcclusion`); unset or `true`: as its template.
     pub occludes: Option<bool>,
+    /// Starling: the block's own shape, for a block shaped unlike its template: boxes
+    /// `[x1, y1, z1, x2, y2, z2]` in sixteenths (as model elements, -16 to 32: a block out at
+    /// most), made for a state facing up (or along y) and turned to each state's `facing` (else
+    /// `axis`), as Create's shapers are made. Its outline, collision and support are these
+    /// boxes, and it hides none of its neighbours' faces nor their light.
+    pub shape: Option<Vec<[f32; 6]>>,
     /// `false`: the breaking crack (`destroy_stage_0..9`) is not drawn on the block, as for a
     /// block broken by use; unset or `true`, it is drawn. Only the overlay: the break and the
     /// destroy-progress packets are vanilla's.
     pub destroy_overlay: Option<bool>,
-    /// Vanilla's `NoteBlockInstrument` constant name, or the template's when unset.
-    #[serde(default, deserialize_with = "deserialize_note_instrument")]
-    pub instrument: Option<NoteInstrument>,
-    /// Whether lava can ignite this block (`BlockBehaviour.Properties.ignitedByLava`); unset
-    /// inherits the template.
-    pub ignited_by_lava: Option<bool>,
-    /// Whether this block can be replaced by placement and features
-    /// (`BlockBehaviour.Properties.replaceable`); unset inherits the template.
-    pub replaceable: Option<bool>,
-    /// `true`: hide faces against another state of the same block (`same_block`); `false`:
-    /// disable same-block face skipping (`never`); unset inherits the template's render rule.
-    pub skip_same_block_faces: Option<bool>,
-}
-
-/// Vanilla's `NoteBlockInstrument`, by its constant's name.
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum NoteInstrument {
-    Harp,
-    Basedrum,
-    Snare,
-    Hat,
-    Bass,
-    Flute,
-    Bell,
-    Guitar,
-    Chime,
-    Xylophone,
-    IronXylophone,
-    CowBell,
-    Didgeridoo,
-    Bit,
-    Banjo,
-    Pling,
-    Trumpet,
-    TrumpetExposed,
-    TrumpetOxidized,
-    TrumpetWeathered,
-    Zombie,
-    Skeleton,
-    Creeper,
-    Dragon,
-    WitherSkeleton,
-    Piglin,
-    CustomHead,
-}
-
-impl NoteInstrument {
-    /// Every vanilla instrument, in `NoteBlockInstrument` declaration order.
-    pub const ALL: [Self; 27] = [
-        Self::Harp,
-        Self::Basedrum,
-        Self::Snare,
-        Self::Hat,
-        Self::Bass,
-        Self::Flute,
-        Self::Bell,
-        Self::Guitar,
-        Self::Chime,
-        Self::Xylophone,
-        Self::IronXylophone,
-        Self::CowBell,
-        Self::Didgeridoo,
-        Self::Bit,
-        Self::Banjo,
-        Self::Pling,
-        Self::Trumpet,
-        Self::TrumpetExposed,
-        Self::TrumpetOxidized,
-        Self::TrumpetWeathered,
-        Self::Zombie,
-        Self::Skeleton,
-        Self::Creeper,
-        Self::Dragon,
-        Self::WitherSkeleton,
-        Self::Piglin,
-        Self::CustomHead,
-    ];
-
-    /// The constant's name, as `block-behaviours.json` writes it.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Harp => "HARP",
-            Self::Basedrum => "BASEDRUM",
-            Self::Snare => "SNARE",
-            Self::Hat => "HAT",
-            Self::Bass => "BASS",
-            Self::Flute => "FLUTE",
-            Self::Bell => "BELL",
-            Self::Guitar => "GUITAR",
-            Self::Chime => "CHIME",
-            Self::Xylophone => "XYLOPHONE",
-            Self::IronXylophone => "IRON_XYLOPHONE",
-            Self::CowBell => "COW_BELL",
-            Self::Didgeridoo => "DIDGERIDOO",
-            Self::Bit => "BIT",
-            Self::Banjo => "BANJO",
-            Self::Pling => "PLING",
-            Self::Trumpet => "TRUMPET",
-            Self::TrumpetExposed => "TRUMPET_EXPOSED",
-            Self::TrumpetOxidized => "TRUMPET_OXIDIZED",
-            Self::TrumpetWeathered => "TRUMPET_WEATHERED",
-            Self::Zombie => "ZOMBIE",
-            Self::Skeleton => "SKELETON",
-            Self::Creeper => "CREEPER",
-            Self::Dragon => "DRAGON",
-            Self::WitherSkeleton => "WITHER_SKELETON",
-            Self::Piglin => "PIGLIN",
-            Self::CustomHead => "CUSTOM_HEAD",
-        }
-    }
-}
-
-fn deserialize_note_instrument<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<NoteInstrument>, D::Error> {
-    Option::<NoteInstrument>::deserialize(deserializer)
-        .map_err(|e| serde::de::Error::custom(format!("instrument: {e}")))
 }
 
 /// Vanilla's `PushReaction`, by its constant's name.
@@ -358,6 +190,187 @@ impl RenderShape {
     }
 }
 
+/// What a block is in a kinetic network (rotation passed from block to block, as Create's):
+/// its part, a source's speed, and the models the game turns with it. Its axis or facing is
+/// its state's `axis` or `facing` property.
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Kinetic {
+    pub part: KineticPart,
+    /// A source's speed in RPM (a motor's always, a crank's while it is turned), at most 256
+    /// either way.
+    #[serde(default)]
+    pub rpm: f32,
+    /// The block's own model turns about its axis (the game draws it: its render shape is
+    /// `ENTITYBLOCK_ANIMATED`).
+    #[serde(default)]
+    pub spins: bool,
+    /// A model (`<ns>:block/<path>`) drawn turning at each face the part connects through,
+    /// made pointing south: a gearbox's and a motor's shaft ends.
+    #[serde(default)]
+    pub half: Option<String>,
+    /// Another model turning with the block, turned as its blockstate turns its own (a crank's
+    /// handle).
+    #[serde(default)]
+    pub extra: Option<String>,
+    /// The way `extra` is made pointing (`north`...), when it is not made as the block's own
+    /// model: it is turned from there to the state's `facing` (Create's crank handle points
+    /// north, its block up).
+    #[serde(default)]
+    pub extra_facing: Option<String>,
+    /// A model the machine moves down as it works, turned as the blockstate turns its own: a
+    /// press's head (Create's `mechanical_press/head`), a mixer's head, which also turns.
+    #[serde(default)]
+    pub head: Option<String>,
+    /// A model moving down with `head` without turning: a mixer's pole.
+    #[serde(default)]
+    pub pole: Option<String>,
+    /// More models the game draws for its part, in the order the part names them (a belt's:
+    /// start, middle, end, their bottoms, its diagonals, its pulley).
+    #[serde(default)]
+    pub models: Vec<String>,
+    /// Create's stress: what it takes from its network, in stress units per RPM it turns at
+    /// (Create's `impact`: a drill's 4, a press's 8).
+    #[serde(default)]
+    pub stress: f32,
+    /// A source's stress capacity, in stress units per RPM it turns its network at (a water
+    /// wheel's 32, a crank's 8). A network taking more than its sources give stands still.
+    #[serde(default)]
+    pub capacity: f32,
+}
+
+/// The directions a kinetic model may be made pointing.
+pub const DIRECTIONS: [&str; 6] = ["down", "up", "north", "south", "west", "east"];
+
+/// `north`... as a unit vector.
+pub fn direction(name: &str) -> Option<[i32; 3]> {
+    Some(match name {
+        "north" => [0, 0, -1],
+        "south" => [0, 0, 1],
+        "west" => [-1, 0, 0],
+        "east" => [1, 0, 0],
+        "down" => [0, -1, 0],
+        "up" => [0, 1, 0],
+        _ => return None,
+    })
+}
+
+/// The quarter turns about x and y (a blockstate variant's) that point a model made pointing
+/// south at face `f`: a kinetic part's `half`.
+pub fn turns_to(f: [i32; 3]) -> [u8; 3] {
+    turns_from([0, 0, 1], f)
+}
+
+/// The quarter turns about x and y (a blockstate variant's) that point a model made pointing
+/// `made` at `f`: the first of x then y, as a variant turns its model (x first, each quarter
+/// taking south up and south west).
+pub fn turns_from(made: [i32; 3], f: [i32; 3]) -> [u8; 3] {
+    let x = |[a, b, c]: [i32; 3]| [a, c, -b];
+    let y = |[a, b, c]: [i32; 3]| [-c, b, a];
+    for tx in 0..4u8 {
+        let mut v = made;
+        for _ in 0..tx {
+            v = x(v);
+        }
+        for ty in 0..4u8 {
+            if v == f {
+                return [tx, ty, 0];
+            }
+            v = y(v);
+        }
+    }
+    [0; 3]
+}
+
+/// A kinetic part: what it joins and how.
+#[derive(Clone, Copy, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum KineticPart {
+    /// Along its axis, both ends.
+    Shaft,
+    /// A shaft that also meshes with the cogwheels beside it (radius half a block).
+    Cogwheel,
+    /// The same, a block in radius: meshes diagonally with small ones and at right angles with
+    /// large ones.
+    LargeCogwheel,
+    /// Joins the four faces around its axis.
+    Gearbox,
+    /// A source turning its facing side at `rpm`.
+    Motor,
+    /// A source turning its back while a player turns it (sneaking: the other way).
+    Crank,
+    /// Turned through its back, it breaks the block it faces (Create's mechanical drill: a
+    /// step a tick past its hardness over a hundredth of its speed, ten steps a block).
+    Drill,
+    /// A shaft along its axis; two a block apart turning opposite ways crush the items that
+    /// fall between them (Create's crushing wheels and their crushing and milling recipes).
+    CrushingWheel,
+    /// A small cogwheel about y that also joins the block below; turned, it mills what is put
+    /// in it (Create's millstone and its milling recipes).
+    Millstone,
+    /// An axle along its facing's axis; turned, it presses what is below it (Create's
+    /// mechanical press: an item on a depot or on the ground, a basin's items compacted).
+    Press,
+    /// A small cogwheel about y joining nothing else; turned above a basin, it mixes what is in
+    /// it (Create's mechanical mixer).
+    Mixer,
+    /// Turned through its back, it blows (or pulls) air out of its front: the items in the air
+    /// are pushed, and washed, blasted, smoked or haunted by what the air passes (Create's
+    /// encased fan).
+    Fan,
+    /// An axle along its axis (or its facing's) that water flowing past its rim turns, 8 RPM
+    /// the way it flows (Create's water wheel).
+    WaterWheel,
+    /// An axle along its axis that a redstone signal (its state's `powered`) breaks (Create's
+    /// clutch).
+    Clutch,
+    /// An axle along its axis that a redstone signal turns the other way past it (Create's
+    /// gearshift).
+    Gearshift,
+    /// A mechanical belt's segment (Create's belt): its pulleys (at its ends) join the shafts at
+    /// their sides and turn together, and it carries items along.
+    Belt,
+    /// Create's mechanical saw: facing sideways, turned through its back, it cuts the block it
+    /// faces as a drill does (only wood, leaves and plants) and the whole tree above it; facing
+    /// up or down, an axle across it (its state's `axis_along_first`), and facing up it cuts the
+    /// items put on it (cutting and stonecutting recipes).
+    Saw,
+    /// Create's mechanical and windmill bearings: turned through its back (or, a windmill's,
+    /// turning it), it carries the blocks attached in front of it round its facing's axis; a
+    /// windmill's is a source by its sails (`capacity`), a mechanical one starts and stops
+    /// with its network.
+    Bearing,
+    /// Create's mechanical arm: a small cogwheel about y also joined from below (above, its
+    /// state's `ceiling`), moving items between the points marked for it as it turns.
+    Arm,
+}
+
+/// What a block with work of its own keeps and does (Starling: Create's machines,
+/// `game/kinetic_machines.rs`), besides any kinetic part: its items live in a block entity the
+/// world saves (its id the block's), and nearby players see them.
+#[derive(Clone, Copy, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Machine {
+    /// Holds a stack on top for a press or a fan to work on (Create's depot).
+    Depot,
+    /// Holds the items a press compacts or a mixer mixes, and their results (Create's basin).
+    Basin,
+    /// A belt segment (Create's belt; with the kinetic part `belt`): the belt's items are its
+    /// start's.
+    Belt,
+    /// Burns fuel and heats the basin above it, its state's `blaze` saying how much (Create's
+    /// blaze burner).
+    Burner,
+    /// Faces away from the inventory behind it: puts what comes in at its open side into it, or
+    /// (its state's `extracting`) takes items out and drops them; `powered` pauses it (Create's
+    /// funnels; a `brass` one takes up to a stack at a time).
+    Funnel,
+    /// Items fall through it, from the inventory above (or landing on it) to the one below, the
+    /// chute it leads into (its state's `facing`: down, or a diagonal one's way), or dropped
+    /// below (Create's chute).
+    Chute,
+}
+
 /// Which of a block's states get random ticks (`BlockBehaviour.isRandomlyTicking(state)`), so a
 /// crop, sapling or soil on a template that doesn't tick still grows. The sections' random tick
 /// counts follow it, and `native_random_tick` fires for the states it picks.
@@ -398,9 +411,35 @@ pub struct StateValues<T> {
     pub default: Option<T>,
 }
 
-/// Block-local boxes selected by one state property or an ordered tuple.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+/// Block-local boxes selected by an ordered tuple of state properties.
+#[derive(Clone, Debug, PartialEq)]
 pub struct BlockShapes(pub StateValues<Vec<[f64; 6]>>);
+
+impl<'de> Deserialize<'de> for BlockShapes {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Shapes {
+            // Starling: one property by name, as light and the other state values take it.
+            // Horizon's catalog mods (voltz, factory_blocks, additional_lights, simplylight)
+            // write their shapes so, and were refused whole for it.
+            #[serde(default)]
+            property: String,
+            #[serde(default)]
+            properties: Vec<String>,
+            #[serde(default)]
+            values: BTreeMap<String, Vec<[f64; 6]>>,
+            default: Option<Vec<[f64; 6]>>,
+        }
+        let shapes = Shapes::deserialize(deserializer)?;
+        Ok(Self(StateValues {
+            property: shapes.property,
+            properties: shapes.properties,
+            values: shapes.values,
+            default: shapes.default,
+        }))
+    }
+}
 
 impl std::ops::Deref for BlockShapes {
     type Target = StateValues<Vec<[f64; 6]>>;
@@ -454,11 +493,13 @@ impl BlockShapes {
     fn check(&self) -> Result<(), String> {
         self.check_selection("shapes")?;
         for boxes in self.values.values().chain(self.default.iter()) {
-            if boxes.iter().any(|bounds| {
-                bounds.iter().any(|value| !value.is_finite())
-                    || (0..3).any(|axis| bounds[axis] > bounds[axis + 3])
-            }) {
-                return Err("shape needs finite boxes with ordered bounds".into());
+            if boxes.len() > 16
+                || boxes.iter().any(|bounds| {
+                    bounds.iter().any(|value| !value.is_finite())
+                        || (0..3).any(|axis| bounds[axis] > bounds[axis + 3])
+                })
+            {
+                return Err("shape needs at most 16 finite boxes with ordered bounds".into());
             }
         }
         Ok(())
@@ -501,89 +542,6 @@ impl ShapeEntityKind {
     }
 }
 
-/// A vanilla block's shape for one entity class: each state's own vanilla shape of the
-/// same channel cut to a box, or a table of boxes by the block's vanilla state properties.
-#[derive(Clone, Debug, PartialEq)]
-pub enum VanillaShape {
-    /// `{"clip": [minX,minY,minZ,maxX,maxY,maxZ]}`, in block units.
-    Clip([f64; 6]),
-    /// A shape table, as `shapes` takes it.
-    Table(BlockShapes),
-}
-
-impl<'de> Deserialize<'de> for VanillaShape {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Clip {
-            clip: [f64; 6],
-        }
-        let value = serde_json::Value::deserialize(d)?;
-        if value.get("clip").is_some() {
-            let Clip { clip } = serde_json::from_value(value).map_err(serde::de::Error::custom)?;
-            Ok(Self::Clip(clip))
-        } else {
-            serde_json::from_value(value)
-                .map(Self::Table)
-                .map_err(serde::de::Error::custom)
-        }
-    }
-}
-
-/// Entity-context outlines and collisions for vanilla blocks
-/// (`data/<id>/horizon/vanilla_block_shapes/<name>.json`, or `mod_api::VanillaBlockShapes`
-/// from code): a mod block's `outline_context_shapes` and `collision_context_shapes`, for
-/// blocks no mod owns.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct VanillaBlockShapes {
-    /// `minecraft:<path>` block ids.
-    pub blocks: Vec<String>,
-    #[serde(default)]
-    pub outline_context_shapes: BTreeMap<ShapeEntityKind, VanillaShape>,
-    #[serde(default)]
-    pub collision_context_shapes: BTreeMap<ShapeEntityKind, VanillaShape>,
-}
-
-impl VanillaBlockShapes {
-    /// What can be checked without the vanilla registry: ids, boxes and tables. Whether each
-    /// block exists, its tables' properties and its shape being static are checked at load.
-    pub fn check(&self) -> Result<(), String> {
-        if self.blocks.is_empty() {
-            return Err("vanilla block shapes name no blocks".into());
-        }
-        let mut seen = BTreeSet::new();
-        for block in &self.blocks {
-            if !vanilla_id(block) {
-                return Err(format!("{block:?} is not a minecraft: block id"));
-            }
-            if !seen.insert(block) {
-                return Err(format!("{block} is named twice"));
-            }
-        }
-        if self.outline_context_shapes.is_empty() && self.collision_context_shapes.is_empty() {
-            return Err("vanilla block shapes declare no outline or collision".into());
-        }
-        for shape in self
-            .outline_context_shapes
-            .values()
-            .chain(self.collision_context_shapes.values())
-        {
-            match shape {
-                VanillaShape::Clip(bounds) => {
-                    if bounds.iter().any(|value| !value.is_finite())
-                        || (0..3).any(|axis| bounds[axis] > bounds[axis + 3])
-                    {
-                        return Err("clip needs a finite box with ordered bounds".into());
-                    }
-                }
-                VanillaShape::Table(table) => table.check()?,
-            }
-        }
-        Ok(())
-    }
-}
-
 /// A state property a block declares on its own, beside its template's.
 /// A block's states become the template's states times these values, so a
 /// pipe can have a connection per side without a template that has one.
@@ -615,28 +573,10 @@ fn state_name(s: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
-/// Vanilla's default suspicious stew effect duration in ticks (`SuspiciousStewEffects.DEFAULT_DURATION`).
-pub const DEFAULT_SUSPICIOUS_STEW_DURATION: i32 = 160;
-
-fn default_stew_duration() -> i32 {
-    DEFAULT_SUSPICIOUS_STEW_DURATION
-}
-
-/// One effect entry in a block's `suspicious_stew_effects` (`SuspiciousStewEffects.Entry`).
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct SuspiciousStewEffect {
-    pub id: String,
-    #[serde(default = "default_stew_duration")]
-    pub duration: i32,
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BlockFile {
     template: String,
-    #[serde(default)]
-    growing_plant: Option<GrowingPlant>,
     #[serde(default)]
     properties: BlockProperties,
     shapes: Option<BlockShapes>,
@@ -659,23 +599,14 @@ struct BlockFile {
     wood_type: Option<String>,
     #[serde(default)]
     wall_block: Option<String>,
-    attachment_direction: Option<String>,
     #[serde(default)]
     sign_text_color: Option<String>,
     #[serde(default)]
     sign_text_glow: Option<bool>,
     #[serde(default)]
     base_block: Option<String>,
-    #[serde(default)]
-    scaffolding_collision: bool,
-    #[serde(default)]
-    shapes_from_block_entity: bool,
-    #[serde(default)]
-    suspicious_stew_effects: Vec<SuspiciousStewEffect>,
     #[serde(default = "yes")]
     item: bool,
-    #[serde(default = "yes")]
-    use_block_description_prefix: bool,
     #[serde(default)]
     open_sound: Option<String>,
     #[serde(default)]
@@ -686,7 +617,11 @@ struct BlockFile {
     #[serde(default)]
     components: BTreeMap<String, serde_json::Value>,
     #[serde(default)]
-    menu: Option<String>,
+    kinetic: Option<Kinetic>,
+    #[serde(default)]
+    machine: Option<Machine>,
+    #[serde(default)]
+    models: Vec<String>,
 }
 fn yes() -> bool {
     true
@@ -703,9 +638,6 @@ pub struct Block {
     pub id: String,
     /// The vanilla block it copies, `minecraft:<path>`.
     pub template: String,
-    /// A custom growing-plant family, declared on its head block. The same
-    /// pair is used for survival checks of both the head and body blocks.
-    pub growing_plant: Option<GrowingPlant>,
     pub properties: BlockProperties,
     pub shapes: Option<BlockShapes>,
     pub collision_shapes: Option<BlockShapes>,
@@ -722,10 +654,6 @@ pub struct Block {
     pub default_state: BTreeMap<String, String>,
     /// Also add a block item with the same id.
     pub item: bool,
-    /// Name the block's item by its own key (`item.<namespace>.<path>`) instead of
-    /// the block's (`block.<namespace>.<path>`): the inverse of `use_block_description_prefix`,
-    /// so `Default` leaves it false. Needs `item` true.
-    pub own_item_name: bool,
     /// The sound event a fence gate plays opening, instead of its wood's
     /// (`WoodType.fenceGateOpen`); needs a `*_fence_gate` template.
     pub open_sound: Option<String>,
@@ -741,10 +669,6 @@ pub struct Block {
     pub pick_item: Option<String>,
     /// Its item's component patch, as an [`Item`]'s.
     pub components: BTreeMap<String, serde_json::Value>,
-    /// The `menu/` type right-clicking the block opens, holding its slots in
-    /// its block entity (`ModBlockEntity`). One of this mod's own, checked
-    /// when the content loads; the block is a container of that many slots.
-    pub menu: Option<String>,
     /// A connecting block (template `minecraft:chorus_plant`, a `PipeBlock`
     /// without the chorus plant's rules): the block tag, without `#`, whose
     /// blocks it joins besides itself (a cable's machines).
@@ -756,11 +680,18 @@ pub struct Block {
     /// background: `<namespace>:<path>` a mod's texture, a bare name vanilla's.
     /// The template's when unset.
     pub wood_type: Option<String>,
-    /// The wall form placed by this block's item, another block of this mod.
-    /// Signs require the matching wall sign template.
+    /// The block a standing or ceiling sign's item places on a wall
+    /// (`StandingAndWallBlockItem.wallBlock`): one of this mod's blocks, whose
+    /// template is the matching wall sign and which has no item. The
+    /// template's when unset.
     pub wall_block: Option<String>,
-    /// `"down"` for a floor or `"up"` for a ceiling; requires `wall_block`.
-    pub attachment_direction: Option<String>,
+    /// Its part in a kinetic network, if any.
+    pub kinetic: Option<Kinetic>,
+    /// The machine it is, if it keeps items of its own.
+    pub machine: Option<Machine>,
+    /// Starling: models (`<ns>:block/<path>`) the game draws for it besides its own, in the
+    /// order its machine names them (a blaze burner's blaze, its rods and its flame).
+    pub models: Vec<String>,
     /// A sign's new text colour (`SignBlockEntity.createDefaultSignText`): a `DyeColor` name,
     /// black when unset. Applies to a sign when it is placed, front and back.
     pub sign_text_color: Option<String>,
@@ -768,72 +699,14 @@ pub struct Block {
     pub sign_text_glow: Option<bool>,
     /// The block farmland turns into; the template's base when unset.
     pub base_block: Option<String>,
-    /// Whether this block uses scaffolding-style collision (stand on top, climb up, descend
-    /// through like vanilla scaffolding).
-    pub scaffolding_collision: bool,
-    /// Whether its block entity publishes its outline and collision (`BlockEntityShapes`, its
-    /// handle's `set_shapes`); the declared shapes stand until it does. Needs a block entity
-    /// type that owns the block. False when unset.
-    pub shapes_from_block_entity: bool,
-    /// Suspicious stew effects supplied by this block (`SuspiciousEffectHolder`), in list order.
-    pub suspicious_stew_effects: Vec<SuspiciousStewEffect>,
-}
-
-/// The paired blocks and vertical direction of a content growing plant.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct GrowingPlant {
-    /// The declared growing-plant head block id.
-    pub head: String,
-    /// The declared growing-plant body block id.
-    pub body: String,
-    /// Direction in which the family grows.
-    pub direction: GrowingPlantDirection,
-    /// Whether the family refuses support blocks tagged `cannot_support_kelp`.
-    #[serde(default)]
-    pub kelp: bool,
-}
-
-impl GrowingPlant {
-    pub fn direction_name(&self) -> &'static str {
-        match self.direction {
-            GrowingPlantDirection::Up => "up",
-            GrowingPlantDirection::Down => "down",
-        }
-    }
-}
-
-/// The vertical direction of a growing plant.
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum GrowingPlantDirection {
-    Up,
-    Down,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CreativeTabFile {
     title: String,
-    icon: CreativeTabIconFile,
+    icon: String,
     items: Vec<String>,
-    before: Option<String>,
-    after: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum CreativeTabIconFile {
-    Item(String),
-    Stack(CreativeTabIconStack),
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CreativeTabIconStack {
-    id: String,
-    #[serde(default)]
-    components: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize, PartialEq, horizon_mod_api_macros::Wire)]
@@ -842,15 +715,13 @@ struct CreativeTabIconStack {
 struct FluidFile {
     sprite: Option<String>,
     tint: Option<u32>,
-    bucket_item: Option<String>,
-    light_level: Option<u8>,
     world: Option<WorldFluid>,
 }
 
 /// What makes a fluid exist in the world: a block holding it, as `minecraft:water`'s does, and
 /// how it flows. Each value defaults to water's, in `data/<id>/horizon/fluid/` as in code
 /// (`Registrar::declare_world_fluid`).
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, horizon_mod_api_macros::Wire)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, horizon_mod_api_macros::Wire)]
 #[wire(crate = ::mod_vocab::wire)]
 #[serde(default, deny_unknown_fields)]
 pub struct WorldFluid {
@@ -863,10 +734,8 @@ pub struct WorldFluid {
     /// Whether two sources make a third (`FlowingFluid.canConvertToSource`). Off by default:
     /// water's comes from a game rule, which a mod's fluid does not read.
     pub source_conversion: bool,
-    /// Whether it registers a filled bucket item (`<id>_bucket` unless `bucket_item` overrides it).
+    /// Whether it has a filled bucket, the item `<id>_bucket`.
     pub bucket: bool,
-    /// The flowing form's id in the fluid's namespace (`<namespace>:flowing_<path>` when unset).
-    pub flowing: Option<String>,
 }
 impl Default for WorldFluid {
     fn default() -> Self {
@@ -876,13 +745,11 @@ impl Default for WorldFluid {
             slope_find_distance: 4,
             source_conversion: false,
             bucket: true,
-            flowing: None,
         }
     }
 }
 impl WorldFluid {
-    /// Refuses values the simulation cannot run: no step, no spread, an unbounded search, or an
-    /// invalid flowing identifier.
+    /// Refuses values the simulation cannot run: no step, no spread, or an unbounded search.
     pub fn check(&self) -> Result<(), String> {
         if self.tick_delay < 1 {
             return Err("tick_delay is 1 or more".into());
@@ -892,11 +759,6 @@ impl WorldFluid {
         }
         if !(1..=4).contains(&self.slope_find_distance) {
             return Err("slope_find_distance is 1 to 4".into());
-        }
-        if let Some(flowing) = &self.flowing
-            && !namespaced_id(flowing)
-        {
-            return Err("flowing is a namespaced identifier (namespace:path)".into());
         }
         Ok(())
     }
@@ -914,36 +776,26 @@ pub struct FluidLook {
     pub sprite: Option<String>,
     /// `0xAARRGGBB`.
     pub tint: Option<u32>,
-    /// The filled bucket item's id (`Fluid.getBucket`), when declared explicitly.
-    pub bucket_item: Option<String>,
-    /// Emitted light level (`FluidType.getLightLevel`), 0 to 15.
-    pub light_level: u8,
     /// How it exists in the world; none for a fluid only a tank holds.
     pub world: Option<WorldFluid>,
 }
 impl FluidLook {
-    /// The registry name of its flowing form: `world.flowing` when declared, else
-    /// `<namespace>:flowing_<path>`.
+    /// The registry name of its flowing form: `<namespace>:flowing_<path>`.
     pub fn flowing_id(&self) -> String {
-        if let Some(flowing) = self.world.as_ref().and_then(|w| w.flowing.as_deref()) {
-            return flowing.to_owned();
-        }
         match self.id.split_once(':') {
             Some((namespace, path)) => format!("{namespace}:flowing_{path}"),
             None => format!("flowing_{}", self.id),
         }
     }
-    /// The generated filled bucket item a world fluid registers when `world.bucket` is true.
+    /// The filled bucket a world fluid has.
     pub fn bucket_id(&self) -> Option<String> {
-        self.world.as_ref().filter(|world| world.bucket).map(|_| {
-            self.bucket_item
-                .clone()
-                .unwrap_or_else(|| format!("{}_bucket", self.id))
-        })
+        self.world
+            .filter(|world| world.bucket)
+            .map(|_| format!("{}_bucket", self.id))
     }
     /// The block a world fluid is in the world: water's behaviour and states under its own id.
     pub fn world_block(&self) -> Option<Block> {
-        self.world.as_ref().map(|_| Block {
+        self.world.map(|_| Block {
             id: self.id.clone(),
             template: "minecraft:water".into(),
             ..Block::default()
@@ -983,63 +835,7 @@ pub struct CreativeTab {
     pub id: String,
     pub title: String,
     pub icon: String,
-    /// The icon stack's components compound, absent for an item-id-only icon.
-    pub icon_components: Option<horizon_core::nbt::Tag>,
     pub items: Vec<String>,
-    /// An optional custom tab this one precedes.
-    pub before: Option<String>,
-    /// An optional custom tab this one follows.
-    pub after: Option<String>,
-}
-
-/// Orders custom tabs by their declared constraints. Unavailable anchors in
-/// other packages add no edges. Prefer the original order whenever multiple
-/// tabs are ready to be placed; tab IDs and vanilla positions never change.
-pub fn sort_creative_tabs(tabs: &mut [&CreativeTab]) -> Result<(), String> {
-    if !tabs.iter().any(|t| t.before.is_some() || t.after.is_some()) {
-        return Ok(());
-    }
-    let indices: BTreeMap<_, _> = tabs
-        .iter()
-        .enumerate()
-        .map(|(i, tab)| (tab.id.as_str(), i))
-        .collect();
-    let mut successors = vec![Vec::new(); tabs.len()];
-    let mut incoming = vec![0; tabs.len()];
-    let mut edge = |before: usize, after: usize| {
-        successors[before].push(after);
-        incoming[after] += 1;
-    };
-    for (i, tab) in tabs.iter().enumerate() {
-        if let Some(&j) = tab.before.as_deref().and_then(|id| indices.get(id)) {
-            edge(i, j);
-        }
-        if let Some(&j) = tab.after.as_deref().and_then(|id| indices.get(id)) {
-            edge(j, i);
-        }
-    }
-    let mut ready: BTreeSet<_> = (0..tabs.len()).filter(|&i| incoming[i] == 0).collect();
-    let mut ordered = Vec::with_capacity(tabs.len());
-    while let Some(i) = ready.pop_first() {
-        ordered.push(tabs[i]);
-        for &j in &successors[i] {
-            incoming[j] -= 1;
-            if incoming[j] == 0 {
-                ready.insert(j);
-            }
-        }
-    }
-    if ordered.len() != tabs.len() {
-        let blocked = tabs
-            .iter()
-            .zip(incoming)
-            .filter_map(|(tab, n)| (n > 0).then_some(tab.id.as_str()))
-            .collect::<Vec<_>>()
-            .join(", ");
-        return Err(format!("creative tab ordering cycle blocks: {blocked}"));
-    }
-    tabs.copy_from_slice(&ordered);
-    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -1094,27 +890,8 @@ pub enum EffectCategory {
     Neutral,
 }
 
-/// One attribute modifier entry on a content mod's [`MobEffect`]
-/// (`MobEffect.addAttributeModifier`), scaled by `amplifier + 1` while active.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct EffectAttributeModifier {
-    /// Target attribute registry id (`minecraft:movement_speed` or `<mod>:<path>`).
-    pub attribute: String,
-    /// Namespaced modifier id (`<mod>:<path>`).
-    pub id: String,
-    /// Modifier amount at amplifier 0 (multiplied by `amplifier + 1`).
-    pub amount: f64,
-    /// Vanilla operation name: `"add_value"`, `"add_multiplied_base"`, or `"add_multiplied_total"`.
-    pub operation: String,
-}
-
-/// Valid `AttributeModifier.Operation` serialized names.
-pub const ATTRIBUTE_MODIFIER_OPERATIONS: [&str; 3] =
-    ["add_value", "add_multiplied_base", "add_multiplied_total"];
-
 /// A mob effect the mod adds: what `new MobEffect(category, color)` takes.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct MobEffect {
     /// `<mod id>:<path>`.
@@ -1128,10 +905,6 @@ pub struct MobEffect {
     /// compares the colour, which it is when absent.
     #[serde(default)]
     pub sort_order: Option<i32>,
-    /// Attribute modifiers attached to this effect (`MobEffect.addAttributeModifier`),
-    /// scaled by `amplifier + 1` while active.
-    #[serde(default)]
-    pub attribute_modifiers: Vec<EffectAttributeModifier>,
 }
 
 /// Vanilla's `DyeColor` names, by id.
@@ -1157,12 +930,10 @@ pub const DYE_COLORS: [&str; 16] = [
 /// the vanilla entity types a mod's type may copy: thrown item
 /// projectiles (`ThrowableItemProjectile`), then living mobs
 /// ([`LIVING_TEMPLATES`]).
-pub const ENTITY_TEMPLATES: [&str; 9] = [
+pub const ENTITY_TEMPLATES: [&str; 7] = [
     "minecraft:snowball",
     "minecraft:cat",
-    "minecraft:drowned",
     "minecraft:parrot",
-    "minecraft:skeleton",
     "minecraft:villager",
     "minecraft:wandering_trader",
     "minecraft:wolf",
@@ -1176,11 +947,9 @@ pub const ENTITY_TEMPLATES: [&str; 9] = [
 /// which a native mod can replace (`register_goals`); a villager's is its
 /// brain. The cat, the parrot and the wolf are the tameable ones
 /// (`TamableAnimal`): a type copying one tames, sits and follows its owner.
-pub const LIVING_TEMPLATES: [&str; 8] = [
+pub const LIVING_TEMPLATES: [&str; 6] = [
     "minecraft:cat",
-    "minecraft:drowned",
     "minecraft:parrot",
-    "minecraft:skeleton",
     "minecraft:villager",
     "minecraft:wandering_trader",
     "minecraft:wolf",
@@ -1189,7 +958,6 @@ pub const LIVING_TEMPLATES: [&str; 8] = [
 
 pub mod entity_sounds;
 mod entity_type;
-pub mod references;
 pub use entity_type::EntityType;
 
 /// A block entity type declared in code, with the blocks it supports.
@@ -1218,9 +986,6 @@ pub struct MenuType {
     /// slots a player takes from but never puts into, each below `slots`.
     #[serde(default)]
     pub results: Vec<u16>,
-    /// machine feed slots, each below `slots`, unique, and not a result or crafting slot.
-    #[serde(default)]
-    pub inputs: Vec<u16>,
     /// a crafting grid over some of the slots, which crafts as vanilla's
     /// crafting table does (`CraftingMenu`).
     #[serde(default)]
@@ -1230,11 +995,6 @@ pub struct MenuType {
     /// mod names the containers (`native_menu_links`).
     #[serde(default)]
     pub links: Option<MenuLinks>,
-    /// whether the menu appends the player's four worn armour slots (head to
-    /// feet, `Inventory` 39..36) and off-hand slot (`Inventory` 40) after the
-    /// 36 player inventory slots.
-    #[serde(default)]
-    pub player_equipment: bool,
 }
 
 /// a mod menu type's linked slots (`links`): `count` slots from `from` on,
@@ -1283,124 +1043,6 @@ impl MenuCrafting {
 /// container (`native_block_entity_container`) may.
 pub const MAX_MENU_SLOTS: u16 = 256;
 
-/// A processing machine a mod adds (`data/<id>/horizon/machine/`): the recipes
-/// its block entity runs, read from a Java mod's own recipe type by the port
-/// pack (`horizon-port-pack`). A block entity no native mod claims ticks from it.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Machine {
-    /// `<mod id>:<path>`, from the file's name.
-    #[serde(skip)]
-    pub id: String,
-    /// The recipes it runs, in file order.
-    pub recipes: Vec<MachineRecipe>,
-}
-
-impl Machine {
-    fn check(&self) -> Result<(), String> {
-        if self.recipes.is_empty() {
-            return Err("a machine has no recipes".into());
-        }
-        for (i, recipe) in self.recipes.iter().enumerate() {
-            recipe.check().map_err(|e| format!("recipe {i}: {e}"))?;
-        }
-        Ok(())
-    }
-}
-
-/// One recipe a machine runs: what goes in, what comes out, after `time` ticks
-/// and `energy` FE.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct MachineRecipe {
-    /// Ingredient forms the game matches: an item id, `#tag`, or a list of item ids.
-    pub inputs: Vec<serde_json::Value>,
-    /// What it makes.
-    pub outputs: Vec<MachineOutput>,
-    /// Ticks of work, 1 or more.
-    pub time: u32,
-    /// FE the work takes, 0 for none.
-    #[serde(default)]
-    pub energy: u32,
-}
-
-impl MachineRecipe {
-    fn check(&self) -> Result<(), String> {
-        if self.inputs.is_empty() {
-            return Err("no inputs".into());
-        }
-        for input in &self.inputs {
-            check_machine_ingredient(input)?;
-        }
-        if self.outputs.is_empty() {
-            return Err("no outputs".into());
-        }
-        for output in &self.outputs {
-            if !namespaced_id(&output.id) {
-                return Err(format!(
-                    "output {:?} is not a namespaced item id",
-                    output.id
-                ));
-            }
-            if !(1..=99).contains(&output.count) {
-                return Err(format!("{}: count is 1 to 99", output.id));
-            }
-            if let Some(chance) = output.chance
-                && (!chance.is_finite() || !(0.0..=1.0).contains(&chance))
-            {
-                return Err(format!("{}: chance is 0 to 1", output.id));
-            }
-        }
-        if self.time == 0 {
-            return Err("time is 1 or more".into());
-        }
-        Ok(())
-    }
-}
-
-/// One output of a machine recipe.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct MachineOutput {
-    /// Item id, in a mod's own namespace or vanilla's.
-    pub id: String,
-    /// 1 to 99.
-    #[serde(default = "MachineOutput::one")]
-    pub count: u32,
-    /// 0 to 1: how often it is made; unset, every time.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub chance: Option<f32>,
-}
-
-impl MachineOutput {
-    fn one() -> u32 {
-        1
-    }
-}
-
-/// An ingredient of a machine recipe: an item id, `#tag`, or a list of item ids.
-fn check_machine_ingredient(v: &serde_json::Value) -> Result<(), String> {
-    let item = |id: &str| !id.starts_with('#') && namespaced_id(id);
-    match v {
-        serde_json::Value::String(s) if s.starts_with('#') => {
-            if namespaced_id(&s[1..]) {
-                Ok(())
-            } else {
-                Err(format!("ingredient {v} is not a #tag of a namespaced item"))
-            }
-        }
-        serde_json::Value::String(s) if namespaced_id(s) => Ok(()),
-        serde_json::Value::Array(list)
-            if !list.is_empty() && list.iter().all(|v| v.as_str().is_some_and(item)) =>
-        {
-            Ok(())
-        }
-        _ => Err(format!(
-            "ingredient {v} is not an item id, a #tag or a list of item ids"
-        )),
-    }
-}
-
 #[derive(Debug, Clone)]
 enum Source {
     Dir(PathBuf),
@@ -1414,12 +1056,12 @@ enum Source {
 #[derive(Debug)]
 pub struct Content {
     source: Source,
+    /// Its fetched assets (Starling, [`crate::fetch`]): their folder, and the files there the
+    /// mod has none of its own for.
+    fetched: Option<(PathBuf, BTreeSet<String>)>,
     /// Every content file (`assets/...`, `data/...`), sorted.
     pub files: Vec<String>,
     pub blocks: Vec<Block>,
-    /// Package-relative declaration file path (`data/<ns>/horizon/block/<path>.json`)
-    /// for each file-declared block, keyed by block id. Code-declared blocks have none.
-    pub block_files: BTreeMap<String, String>,
     pub items: Vec<Item>,
     pub effects: Vec<MobEffect>,
     /// Its creative inventory tabs, by id.
@@ -1430,16 +1072,16 @@ pub struct Content {
     /// Block entity types declared by native code, not content files.
     pub block_entity_types: Vec<BlockEntityType>,
     pub menu_types: Vec<MenuType>,
-    /// Processing machines its recipes run, by id.
-    pub machines: Vec<Machine>,
-    /// Entity-context shapes it gives vanilla blocks, from its files and its code.
-    pub vanilla_shapes: Vec<VanillaBlockShapes>,
     /// The namespaces it owns: the mod id, then the manifest's `namespaces`.
     pub namespaces: Vec<String>,
 }
 
 /// Reads a mod's content files ([`Content::reader`]).
-pub enum FileReader<'a> {
+pub struct FileReader<'a> {
+    own: OwnFiles<'a>,
+    fetched: Option<(&'a Path, &'a BTreeSet<String>)>,
+}
+enum OwnFiles<'a> {
     Dir(&'a Path),
     #[cfg(not(target_arch = "wasm32"))]
     Zip(Box<zip::ZipArchive<std::fs::File>>),
@@ -1448,12 +1090,20 @@ impl FileReader<'_> {
     /// One content file's bytes.
     pub fn read(&mut self, name: &str) -> Result<Vec<u8>, String> {
         check_path(name)?;
-        let reader: Box<dyn Read + '_> = match self {
-            Self::Dir(root) => {
-                Box::new(std::fs::File::open(root.join(name)).map_err(|e| format!("{name}: {e}"))?)
+        let fetched = self
+            .fetched
+            .filter(|(_, names)| names.contains(name))
+            .map(|(dir, _)| dir);
+        let open = |root: &Path| std::fs::File::open(root.join(name));
+        let reader: Box<dyn Read + '_> = match (&mut self.own, fetched) {
+            (_, Some(root)) => Box::new(open(root).map_err(|e| format!("{name}: {e}"))?),
+            (OwnFiles::Dir(root), None) => {
+                Box::new(open(root).map_err(|e| format!("{name}: {e}"))?)
             }
             #[cfg(not(target_arch = "wasm32"))]
-            Self::Zip(zip) => Box::new(zip.by_name(name).map_err(|e| format!("{name}: {e}"))?),
+            (OwnFiles::Zip(zip), None) => {
+                Box::new(zip.by_name(name).map_err(|e| format!("{name}: {e}"))?)
+            }
         };
         let mut out = Vec::new();
         reader
@@ -1469,10 +1119,15 @@ impl FileReader<'_> {
     /// the size), for a caller that copies it without reading it; `None` in an archive.
     pub fn path(&self, name: &str) -> Result<Option<std::path::PathBuf>, String> {
         check_path(name)?;
-        let root = match self {
-            Self::Dir(root) => root,
+        let fetched = self
+            .fetched
+            .filter(|(_, names)| names.contains(name))
+            .map(|(dir, _)| dir);
+        let root = match (&self.own, fetched) {
+            (_, Some(root)) => root,
+            (OwnFiles::Dir(root), None) => root,
             #[cfg(not(target_arch = "wasm32"))]
-            Self::Zip(_) => return Ok(None),
+            (OwnFiles::Zip(_), None) => return Ok(None),
         };
         let path = root.join(name);
         let len = std::fs::metadata(&path)
@@ -1483,6 +1138,68 @@ impl FileReader<'_> {
         }
         Ok(Some(path))
     }
+}
+
+fn reader<'a>(
+    source: &'a Source,
+    fetched: &'a Option<(PathBuf, BTreeSet<String>)>,
+) -> Result<FileReader<'a>, String> {
+    Ok(FileReader {
+        own: match source {
+            Source::Dir(root) => OwnFiles::Dir(root),
+            #[cfg(not(target_arch = "wasm32"))]
+            Source::Zip(path) => OwnFiles::Zip(Box::new(open_zip(path)?)),
+            Source::Code => OwnFiles::Dir(Path::new("")),
+        },
+        fetched: fetched.as_ref().map(|(dir, names)| (dir.as_path(), names)),
+    })
+}
+
+/// JSON text without the comments Gson's lenient reader skips: `//` and
+/// `#` to the end of the line, and `/* ... */`, outside strings.
+pub fn without_comments(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let mut string = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if string {
+            out.push(b);
+            if b == b'\\' {
+                out.extend(bytes.get(i + 1));
+                i += 1;
+            } else if b == b'"' {
+                string = false;
+            }
+            i += 1;
+            continue;
+        }
+        match (b, bytes.get(i + 1)) {
+            (b'"', _) => {
+                string = true;
+                out.push(b);
+                i += 1;
+            }
+            (b'/', Some(b'/')) | (b'#', _) => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            (b'/', Some(b'*')) => {
+                i += 2;
+                while i < bytes.len() && !bytes[i..].starts_with(b"*/") {
+                    i += 1;
+                }
+                i += 2;
+                out.push(b' ');
+            }
+            _ => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    out
 }
 
 /// Why two content mods cannot be on together: a namespace both own (one's
@@ -1509,7 +1226,27 @@ impl Content {
         manifest: &Manifest,
         declared: &[String],
     ) -> Result<Content, String> {
-        let (source, sized) = if path.is_dir() {
+        Self::read_all(path, manifest, declared, None)
+    }
+
+    /// [`Content::read_declaring`], with the assets its manifest fetches when they are unpacked
+    /// in `fetched` ([`crate::fetch::dir`]): a file the mod has of its own is its own.
+    pub fn read_with(
+        path: &Path,
+        manifest: &Manifest,
+        declared: &[String],
+        fetched: Option<&Path>,
+    ) -> Result<Content, String> {
+        Self::read_all(path, manifest, declared, fetched)
+    }
+
+    fn read_all(
+        path: &Path,
+        manifest: &Manifest,
+        declared: &[String],
+        fetched: Option<&Path>,
+    ) -> Result<Content, String> {
+        let (source, mut sized) = if path.is_dir() {
             (Source::Dir(path.to_owned()), folder_files(path)?)
         } else {
             #[cfg(target_arch = "wasm32")]
@@ -1521,12 +1258,6 @@ impl Content {
                 for i in 0..zip.len() {
                     let entry = zip.by_index_raw(i).map_err(|e| e.to_string())?;
                     let name = entry.name().map_err(|e| e.to_string())?.into_owned();
-                    // As `Package::read_zip`: the loader reads `\` as `/`, so no entry may
-                    // name a path these checks would read differently.
-                    let bare = name.strip_suffix('/').unwrap_or(&name);
-                    if let Some(why) = crate::manifest::path_problem(bare) {
-                        return Err(format!("invalid package path: {name:?}: {why}; rename it"));
-                    }
                     if (name.starts_with("assets/") || name.starts_with("data/")) && !entry.is_dir()
                     {
                         out.push((name.to_owned(), entry.size()));
@@ -1534,6 +1265,22 @@ impl Content {
                 }
                 (Source::Zip(path.to_owned()), out)
             }
+        };
+        let fetch = manifest.assets.as_ref().map(|a| &a.fetch);
+        let fetched = match (fetched, fetch) {
+            (Some(dir), Some(fetch)) if crate::fetch::ready(dir, fetch) => {
+                let own: BTreeSet<&str> = sized.iter().map(|(n, _)| n.as_str()).collect();
+                let mut found = Vec::new();
+                walk(dir, &dir.join("assets"), &mut found)?;
+                // Only the folders it takes, whatever else is there.
+                found.retain(|(n, _)| {
+                    !own.contains(n.as_str()) && fetch.take.iter().any(|t| n.starts_with(t))
+                });
+                let names = found.iter().map(|(n, _)| n.clone()).collect();
+                sized.extend(found);
+                Some((dir.to_owned(), names))
+            }
+            _ => None,
         };
         let mut files = Vec::with_capacity(sized.len());
         let mut total = 0u64;
@@ -1545,9 +1292,8 @@ impl Content {
             total += size;
             files.push(name);
         }
-        let max_files = max_files();
-        if files.len() > max_files {
-            return Err(format!("more than {max_files} content files"));
+        if files.len() > MAX_FILES {
+            return Err(format!("more than {MAX_FILES} content files"));
         }
         if total > MAX_TOTAL {
             return Err(format!("content is over {} MiB", MAX_TOTAL >> 20));
@@ -1556,9 +1302,9 @@ impl Content {
         files.dedup();
         let mut content = Content {
             source,
+            fetched,
             files,
             blocks: Vec::new(),
-            block_files: BTreeMap::new(),
             items: Vec::new(),
             effects: Vec::new(),
             creative_tabs: Vec::new(),
@@ -1566,8 +1312,6 @@ impl Content {
             entity_types: Vec::new(),
             block_entity_types: Vec::new(),
             menu_types: Vec::new(),
-            machines: Vec::new(),
-            vanilla_shapes: Vec::new(),
             namespaces: manifest.owned_namespaces().map(str::to_owned).collect(),
         };
         content.check(manifest, declared)?;
@@ -1579,9 +1323,9 @@ impl Content {
     pub fn declared(namespace: &str) -> Content {
         Content {
             source: Source::Code,
+            fetched: None,
             files: Vec::new(),
             blocks: Vec::new(),
-            block_files: BTreeMap::new(),
             items: Vec::new(),
             effects: Vec::new(),
             creative_tabs: Vec::new(),
@@ -1589,20 +1333,8 @@ impl Content {
             entity_types: Vec::new(),
             block_entity_types: Vec::new(),
             menu_types: Vec::new(),
-            machines: Vec::new(),
-            vanilla_shapes: Vec::new(),
             namespaces: vec![namespace.to_owned()],
         }
-    }
-
-    /// Adds the vanilla block shapes a mod's code declares (`vanilla_block_shapes`), checked
-    /// as declaration files are. All or nothing: on an error nothing is added.
-    pub fn declare_vanilla_shapes(&mut self, shapes: &[VanillaBlockShapes]) -> Result<(), String> {
-        for shape in shapes {
-            shape.check()?;
-        }
-        self.vanilla_shapes.extend_from_slice(shapes);
-        Ok(())
     }
 
     /// Adds blocks and items a native mod declares in code (`native_blocks`,
@@ -1648,8 +1380,7 @@ impl Content {
             }
         }
         let all: Vec<&Block> = self.blocks.iter().chain(blocks).collect();
-        check_growing_plant_pairs(&all, &self.namespaces)?;
-        check_wall_pairs(&all)?;
+        check_sign_walls(&all)?;
         for item in items {
             let id = item.id.as_str();
             if !in_own(id) {
@@ -1691,38 +1422,14 @@ impl Content {
         }
     }
 
+    /// The folder its fetched assets are read from, when they are.
+    pub fn fetched(&self) -> Option<&Path> {
+        self.fetched.as_ref().map(|(dir, _)| dir.as_path())
+    }
+
     /// No files: a mod with code only.
     pub fn is_empty(&self) -> bool {
         self.files.is_empty()
-    }
-
-    /// The refusal of a `side = "server"` package whose files declare registry content
-    /// (`data/<owned namespace>/horizon/`), naming the mod and the first such file: every client
-    /// must have that content. Assets and data vanilla syncs itself (recipes, loot, tags) are
-    /// allowed. None for a package of any other side.
-    pub fn server_only_refusal(&self, manifest: &Manifest) -> Option<String> {
-        if manifest.side != crate::manifest::Side::Server {
-            return None;
-        }
-        let name = self.files.iter().find(|name| {
-            let mut parts = name.splitn(3, '/');
-            let (top, namespace, rest) = (parts.next(), parts.next(), parts.next());
-            top == Some("data")
-                && rest.is_some_and(|rest| rest.starts_with("horizon/"))
-                && manifest
-                    .owned_namespaces()
-                    .any(|owned| Some(owned) == namespace)
-        })?;
-        Some(format!(
-            "{}: a side = \"server\" mod carries {name}, which every client must have; \
-             declare side = \"both\"",
-            manifest.id
-        ))
-    }
-
-    /// Package-relative declaration file path for a file-declared block, if any.
-    pub fn block_file(&self, id: &str) -> Option<&str> {
-        self.block_files.get(id).map(String::as_str)
     }
 
     /// One content file's bytes.
@@ -1733,7 +1440,7 @@ impl Content {
     /// A reader of its content files. A packaged mod's archive is opened
     /// once for all of them (opening it reads its whole index).
     pub fn reader(&self) -> Result<FileReader<'_>, String> {
-        reader_of(&self.source)
+        reader(&self.source, &self.fetched)
     }
 
     /// Where content may go, and the declarations.
@@ -1746,8 +1453,6 @@ impl Content {
         let mut fluids = Vec::new();
         let mut types = Vec::new();
         let mut menus = Vec::new();
-        let mut machines = Vec::new();
-        let mut vanilla_shapes = Vec::new();
         for name in &self.files {
             let mut parts = name.splitn(3, '/');
             let (top, namespace, rest) = (
@@ -1763,12 +1468,6 @@ impl Content {
             else {
                 continue;
             };
-            // A server package's registry declaration refuses the whole package by name
-            // (`server_only_refusal`), so it is not parsed: a malformed one must not turn
-            // that refusal into a skipped content error.
-            if manifest.side == crate::manifest::Side::Server {
-                continue;
-            }
             let parse = |kind: &str| -> Option<String> {
                 let path = decl
                     .strip_prefix(kind)?
@@ -1790,27 +1489,17 @@ impl Content {
                 types.push((kind, name.clone()));
             } else if let Some(menu) = parse("menu") {
                 menus.push((menu, name.clone()));
-            } else if let Some(machine) = parse("machine") {
-                machines.push((machine, name.clone()));
-            } else if parse("vanilla_block_shapes").is_some() {
-                vanilla_shapes.push(name.clone());
             } else {
                 return Err(format!(
-                    "{name}: data/{id}/horizon/ holds block/, item/, mob_effect/, creative_tab/, fluid/, entity_type/, menu/, machine/ and vanilla_block_shapes/*.json only"
+                    "{name}: data/{id}/horizon/ holds block/, item/, mob_effect/, creative_tab/, fluid/, entity_type/ and menu/*.json only"
                 ));
             }
         }
-        // One reader for every declaration: opening a packaged mod reads its
-        // whole index, so a reader per file made loading a big mod quadratic.
-        let source = self.source.clone();
-        let mut reader = reader_of(&source)?;
-        for name in vanilla_shapes {
-            let file: VanillaBlockShapes =
-                serde_json::from_slice(&reader.read(&name)?).map_err(|e| format!("{name}: {e}"))?;
-            file.check().map_err(|e| format!("{name}: {e}"))?;
-            self.vanilla_shapes.push(file);
-        }
         let mut ids = BTreeSet::new();
+        // One reader for every declaration: a packaged mod's archive opened per file read its
+        // whole index each time (Create's 900 declarations in 10,000 files: half a minute on a
+        // phone, at every start).
+        let mut reader = reader(&self.source, &self.fetched)?;
         for (block, name) in blocks {
             let file: BlockFile =
                 serde_json::from_slice(&reader.read(&name)?).map_err(|e| format!("{name}: {e}"))?;
@@ -1826,7 +1515,6 @@ impl Content {
             let block = Block {
                 id: block,
                 template: file.template,
-                growing_plant: file.growing_plant,
                 properties: file.properties,
                 shapes: file.shapes,
                 collision_shapes: file.collision_shapes,
@@ -1837,37 +1525,32 @@ impl Content {
                 state_properties: file.state_properties,
                 default_state: file.default_state,
                 item: file.item,
-                own_item_name: !file.use_block_description_prefix,
                 open_sound: file.open_sound,
                 close_sound: file.close_sound,
                 block_item: file.block_item,
                 pick_item: file.pick_item,
                 components: file.components,
-                menu: file.menu,
                 connects_to: file
                     .connects_to
                     .map(|t| t.trim_start_matches('#').to_owned()),
                 thickness: file.thickness,
                 wood_type: file.wood_type,
                 wall_block: file.wall_block,
-                attachment_direction: file.attachment_direction,
+                kinetic: file.kinetic,
+                machine: file.machine,
+                models: file.models,
                 sign_text_color: file.sign_text_color,
                 sign_text_glow: file.sign_text_glow,
                 base_block: file.base_block,
-                scaffolding_collision: file.scaffolding_collision,
-                shapes_from_block_entity: file.shapes_from_block_entity,
-                suspicious_stew_effects: file.suspicious_stew_effects,
             };
             check_block(&block).map_err(|e| format!("{name}: {e}"))?;
             if block.item {
                 ids.insert(block.id.clone());
             }
-            self.block_files.insert(block.id.clone(), name);
             self.blocks.push(block);
         }
-        check_growing_plant_pairs(&self.blocks.iter().collect::<Vec<_>>(), &self.namespaces)?;
         // After every block, so a wall form may be declared in a later file.
-        check_wall_pairs(&self.blocks.iter().collect::<Vec<_>>())?;
+        check_sign_walls(&self.blocks.iter().collect::<Vec<_>>())?;
         let mut remainders = Vec::new();
         for (item, name) in items {
             let file: ItemFile =
@@ -1897,39 +1580,6 @@ impl Content {
             if file.color > 0xFF_FFFF {
                 return Err(format!("{name}: color is RGB, 0 to 16777215 (0xFFFFFF)"));
             }
-            let mut seen_modifier_ids = BTreeSet::new();
-            for m in &file.attribute_modifiers {
-                if !namespaced_id(&m.attribute) {
-                    return Err(format!(
-                        "{name}: attribute_modifiers attribute {:?} must be a namespaced id",
-                        m.attribute
-                    ));
-                }
-                if !namespaced_id(&m.id) {
-                    return Err(format!(
-                        "{name}: attribute_modifiers id {:?} must be a namespaced id",
-                        m.id
-                    ));
-                }
-                if !m.amount.is_finite() {
-                    return Err(format!(
-                        "{name}: attribute_modifiers {:?} amount must be finite",
-                        m.id
-                    ));
-                }
-                if !ATTRIBUTE_MODIFIER_OPERATIONS.contains(&m.operation.as_str()) {
-                    return Err(format!(
-                        "{name}: attribute_modifiers {:?} unknown operation {:?} (expected one of add_value, add_multiplied_base, add_multiplied_total)",
-                        m.id, m.operation
-                    ));
-                }
-                if !seen_modifier_ids.insert(m.id.as_str()) {
-                    return Err(format!(
-                        "{name}: duplicate attribute_modifiers id {:?}",
-                        m.id
-                    ));
-                }
-            }
             self.effects.push(MobEffect { id: effect, ..file });
         }
         // After every item, so a remainder may be declared in a later file.
@@ -1948,163 +1598,59 @@ impl Content {
         for (tab, name) in tabs {
             let file: CreativeTabFile =
                 serde_json::from_slice(&reader.read(&name)?).map_err(|e| format!("{name}: {e}"))?;
-            if !namespaced_id(&tab) {
-                return Err(format!(
-                    "{name}: expected a valid creative tab id (namespace:path)"
-                ));
-            }
             let id_like = |s: &str| {
                 s.split_once(':')
                     .is_some_and(|(n, p)| !n.is_empty() && !p.is_empty())
             };
-            let (icon, icon_components) = match file.icon {
-                CreativeTabIconFile::Item(id) if id_like(&id) => (id, None),
-                CreativeTabIconFile::Item(_) => {
-                    return Err(format!(
-                        "{name}: icon and items are item ids (namespace:path)"
-                    ));
-                }
-                CreativeTabIconFile::Stack(stack) => {
-                    if !namespaced_id(&stack.id) {
-                        return Err(format!(
-                            "{name}: icon.id must be a valid item id (namespace:path)"
-                        ));
-                    }
-                    check_components(&stack.components, &[])
-                        .map_err(|e| format!("{name}: icon: {e}"))?;
-                    let components = if stack.components.is_empty() {
-                        None
-                    } else {
-                        let fields = stack
-                            .components
-                            .iter()
-                            .map(|(key, value)| (key.as_str(), value));
-                        let map = horizon_core::json_nbt::json_fields_to_compound(fields, 1)
-                            .map_err(|e| format!("{name}: icon.components: {e}"))?;
-                        Some(horizon_core::nbt::Tag::Compound(map))
-                    };
-                    (stack.id, components)
-                }
-            };
-            if !file.items.iter().all(|i| id_like(i)) {
-                return Err(format!("{name}: items are item ids (namespace:path)"));
-            }
-            for (field, anchor) in [("before", &file.before), ("after", &file.after)] {
-                if let Some(anchor) = anchor
-                    && (!namespaced_id(anchor) || anchor.starts_with("minecraft:"))
-                {
-                    return Err(format!(
-                        "{name}: {field} must name a custom tab (namespace:path)"
-                    ));
-                }
+            if !id_like(&file.icon) || !file.items.iter().all(|i| id_like(i)) {
+                return Err(format!(
+                    "{name}: icon and items are item ids (namespace:path)"
+                ));
             }
             self.creative_tabs.push(CreativeTab {
                 id: tab,
                 title: file.title,
-                icon,
-                icon_components,
+                icon: file.icon,
                 items: file.items,
-                before: file.before,
-                after: file.after,
             });
         }
-        if self
-            .creative_tabs
-            .iter()
-            .any(|t| t.before.is_some() || t.after.is_some())
-        {
-            let mut tabs: Vec<_> = self.creative_tabs.iter().collect();
-            let ids: BTreeSet<_> = tabs.iter().map(|t| t.id.as_str()).collect();
-            for tab in &tabs {
-                for (field, anchor) in [("before", &tab.before), ("after", &tab.after)] {
-                    if let Some(anchor) = anchor
-                        && let Some((namespace, _)) = anchor.split_once(':')
-                        && manifest.owned_namespaces().any(|owned| owned == namespace)
-                        && !ids.contains(anchor.as_str())
-                    {
-                        return Err(format!(
-                            "{}: {field} names undeclared creative tab {anchor:?}",
-                            tab.id
-                        ));
-                    }
-                }
-            }
-            sort_creative_tabs(&mut tabs)?;
-        }
-        let mut fluid_names = BTreeSet::new();
-        let mut block_ids: BTreeSet<String> = self.blocks.iter().map(|b| b.id.clone()).collect();
-        let mut item_ids: BTreeSet<String> = self.items.iter().map(|i| i.id.clone()).collect();
         for (fluid, name) in fluids {
             let file: FluidFile =
-                serde_json::from_slice(&reader.read(&name)?).map_err(|e| format!("{name}: {e}"))?;
+                serde_json::from_slice(&self.file(&name)?).map_err(|e| format!("{name}: {e}"))?;
             if file.sprite.as_deref().is_some_and(|s| !namespaced_id(s)) {
                 return Err(format!(
                     "{name}: sprite is an atlas sprite id (namespace:path)"
                 ));
             }
-            let light_level = file.light_level.unwrap_or(0);
-            if light_level > 15 {
-                return Err(format!("{name}: light_level is 0 to 15"));
-            }
-            let fluid_namespace = fluid.split_once(':').map(|(ns, _)| ns).unwrap_or("");
-            if let Some(bucket_item) = &file.bucket_item {
-                if !namespaced_id(bucket_item) {
-                    return Err(format!(
-                        "{name}: bucket_item is a namespaced identifier (namespace:path)"
-                    ));
-                }
-                if file.world.as_ref().is_some_and(|w| w.bucket)
-                    && bucket_item.split_once(':').map(|(ns, _)| ns) != Some(fluid_namespace)
-                {
-                    return Err(format!(
-                        "{name}: bucket_item {bucket_item:?} must be in namespace {fluid_namespace:?} when world.bucket is true"
-                    ));
-                }
-            }
             if let Some(world) = &file.world {
                 world.check().map_err(|e| format!("{name}: world: {e}"))?;
-                if let Some(flowing) = &world.flowing {
-                    if flowing.split_once(':').map(|(ns, _)| ns) != Some(fluid_namespace) {
-                        return Err(format!(
-                            "{name}: world.flowing {flowing:?} must be in namespace {fluid_namespace:?}"
-                        ));
-                    }
-                    if flowing == &fluid {
-                        return Err(format!(
-                            "{name}: world.flowing cannot be the fluid's own id {fluid:?}"
-                        ));
-                    }
-                }
             }
             let look = FluidLook {
                 id: fluid,
                 sprite: file.sprite,
                 tint: file.tint,
-                bucket_item: file.bucket_item,
-                light_level,
                 world: file.world,
             };
-            // Every registry name a fluid takes: its id, and its flowing form if it flows.
-            if fluid_names.contains(&look.id)
-                || (look.world.is_some() && fluid_names.contains(&look.flowing_id()))
-            {
+            if self.fluids.iter().any(|known| {
+                known.id == look.id
+                    || (known.world.is_some() && known.flowing_id() == look.id)
+                    || (look.world.is_some()
+                        && (look.flowing_id() == known.id
+                            || (known.world.is_some() && look.flowing_id() == known.flowing_id())))
+            }) {
                 return Err(format!("{name}: fluid name declared twice"));
             }
             if let Some(block) = look.world_block() {
-                if !block_ids.insert(block.id.clone()) {
+                if self.blocks.iter().any(|known| known.id == block.id) {
                     return Err(format!("{name}: block {} is declared twice", block.id));
                 }
                 self.blocks.push(block);
             }
             if let Some(item) = look.world_bucket() {
-                if !item_ids.insert(item.id.clone()) {
+                if self.items.iter().any(|known| known.id == item.id) {
                     return Err(format!("{name}: item {} is declared twice", item.id));
                 }
                 self.items.push(item);
-            }
-            fluid_names.insert(look.id.clone());
-            if look.world.is_some() {
-                fluid_names.insert(look.flowing_id());
             }
             self.fluids.push(look);
         }
@@ -2145,7 +1691,6 @@ impl Content {
                         return Err(format!("{name}: passenger attachments are finite numbers"));
                     }
                 }
-                file.validate_box(&name)?;
                 self.entity_types.push(EntityType { id: kind, ..file });
                 continue;
             }
@@ -2201,21 +1746,6 @@ impl Content {
                     return Err(format!("{name}: result {r} is listed twice"));
                 }
             }
-            let mut seen_inputs = BTreeSet::new();
-            for &i in &file.inputs {
-                if i >= file.slots {
-                    return Err(format!(
-                        "{name}: input {i} is past the last slot, {}",
-                        file.slots - 1
-                    ));
-                }
-                if !seen_inputs.insert(i) {
-                    return Err(format!("{name}: input {i} is listed twice"));
-                }
-                if seen.contains(&i) {
-                    return Err(format!("{name}: input {i} is also a result"));
-                }
-            }
             if let Some(c) = file.crafting {
                 let end = u32::from(c.grid) + u32::from(c.size) * u32::from(c.size);
                 if !matches!(c.size, 2 | 3) {
@@ -2239,13 +1769,6 @@ impl Content {
                         "{name}: results lists a crafting slot (the result is take-only already)"
                     ));
                 }
-                if file
-                    .inputs
-                    .iter()
-                    .any(|&i| i == c.result || (u32::from(c.grid)..end).contains(&u32::from(i)))
-                {
-                    return Err(format!("{name}: inputs lists a crafting slot"));
-                }
             }
             if let Some(l) = file.links {
                 let linked = l.range();
@@ -2268,27 +1791,6 @@ impl Content {
                 }
             }
             self.menu_types.push(MenuType { id: menu, ..file });
-        }
-        for (machine, name) in machines {
-            let file: Machine =
-                serde_json::from_slice(&reader.read(&name)?).map_err(|e| format!("{name}: {e}"))?;
-            file.check().map_err(|e| format!("{name}: {e}"))?;
-            self.machines.push(Machine {
-                id: machine,
-                ..file
-            });
-        }
-        // After every menu, so a block may name one declared in a later file.
-        let menu_ids: BTreeSet<&str> = self.menu_types.iter().map(|m| m.id.as_str()).collect();
-        for block in &self.blocks {
-            if let Some(menu) = &block.menu
-                && !menu_ids.contains(menu.as_str())
-            {
-                return Err(format!(
-                    "{}: menu {menu:?} is not one of this mod's menu/ declarations",
-                    block.id
-                ));
-            }
         }
         Ok(())
     }
@@ -2373,9 +1875,6 @@ fn check_block(file: &Block) -> Result<(), String> {
                 "state property {name:?} is lower case letters, digits and underscores"
             ));
         }
-        if name == "waterlogged" && !matches!(property, StateProperty::Boolean) {
-            return Err("state property \"waterlogged\" must be boolean".into());
-        }
         let values = property.values();
         if values.is_empty() {
             return Err(format!("state property {name:?} needs a value"));
@@ -2435,11 +1934,45 @@ fn check_block(file: &Block) -> Result<(), String> {
     if p.sounds.as_deref().is_some_and(|s| !vanilla_id(s)) {
         return Err("sounds names a vanilla block (minecraft:...)".into());
     }
+    if p.shape.as_ref().is_some_and(|boxes| {
+        boxes.is_empty()
+            || boxes.iter().any(|b| {
+                b.iter().any(|v| !(-16.0..=32.0).contains(v)) || (0..3).any(|i| b[i] >= b[i + 3])
+            })
+    }) {
+        return Err(
+            "shape is boxes [x1, y1, z1, x2, y2, z2] in sixteenths, -16 to 32, each \
+                    from its least corner to its greatest"
+                .into(),
+        );
+    }
+    if p.shape.is_some() && file.shapes.is_some() {
+        return Err("properties.shape and shapes both give the outline, so a block has one".into());
+    }
+    if let Some(k) = &file.kinetic {
+        if !k.rpm.is_finite() || k.rpm.abs() > 256.0 {
+            return Err("kinetic rpm is a number from -256 to 256".into());
+        }
+        let model = |m: &Option<String>| {
+            m.as_deref().is_none_or(|m| {
+                m.split_once(':')
+                    .is_some_and(|(ns, p)| !ns.is_empty() && !p.is_empty())
+            })
+        };
+        if !model(&k.half) || !model(&k.extra) || !model(&k.head) || !model(&k.pole) {
+            return Err(
+                "kinetic half, extra, head and pole name models as <namespace>:<path>".into(),
+            );
+        }
+        if k.extra_facing
+            .as_deref()
+            .is_some_and(|f| !DIRECTIONS.contains(&f))
+        {
+            return Err("kinetic extra_facing is down, up, north, south, west or east".into());
+        }
+    }
     if !file.item && !file.components.is_empty() {
         return Err("item is false, so the block has no item to take components".into());
-    }
-    if !file.item && file.own_item_name {
-        return Err("item is false, so the block has no item to name".into());
     }
     check_components(&file.components, &[])?;
     // A block file has no `max_stack_size` / `rarity` keys, so those two take the same checks here.
@@ -2488,20 +2021,6 @@ fn check_block(file: &Block) -> Result<(), String> {
             return Err("base_block is a block id, namespace:path".into());
         }
     }
-    if let Some(family) = &file.growing_plant {
-        if file.id != family.head {
-            return Err("growing_plant must be declared on its head block".into());
-        }
-        if !namespaced_id(&family.head) || !namespaced_id(&family.body) {
-            return Err("growing_plant head and body are namespaced block ids".into());
-        }
-        if family.head == family.body {
-            return Err("growing_plant head and body must be different blocks".into());
-        }
-        if growing_plant_body_template(&file.template).is_none() {
-            return Err("growing_plant needs a vanilla growing-plant head template".into());
-        }
-    }
     // Every vanilla `SignBlock`'s id ends in `_sign`, and no other block's does.
     let sign = file.template.ends_with("_sign");
     if let Some(wood) = &file.wood_type {
@@ -2525,25 +2044,6 @@ fn check_block(file: &Block) -> Result<(), String> {
     }
     if file.sign_text_glow.is_some() && !sign {
         return Err("sign_text_glow needs a vanilla sign template".into());
-    }
-    for effect in &file.suspicious_stew_effects {
-        if effect.duration <= 0 {
-            return Err(format!(
-                "suspicious_stew_effects duration for {:?} must be positive",
-                effect.id
-            ));
-        }
-        let qualified = if effect.id.contains(':') {
-            std::borrow::Cow::Borrowed(effect.id.as_str())
-        } else {
-            std::borrow::Cow::Owned(format!("minecraft:{}", effect.id))
-        };
-        if !namespaced_id(&qualified) {
-            return Err(format!(
-                "suspicious_stew_effects id {:?} is a mob effect id, namespace:path",
-                effect.id
-            ));
-        }
     }
     for (key, sound) in [
         ("open_sound", &file.open_sound),
@@ -2582,8 +2082,8 @@ fn check_block(file: &Block) -> Result<(), String> {
         return Err("pick_item is an item id, namespace:path".into());
     }
     if let Some(wall) = &file.wall_block {
-        if sign && file.template.contains("_wall_") {
-            return Err("wall_block needs a standing or ceiling sign, not a wall sign".into());
+        if !sign || file.template.contains("_wall_") {
+            return Err("wall_block needs a standing or ceiling sign template".into());
         }
         if !file.item {
             return Err("wall_block is where the item places the block, and item is false".into());
@@ -2592,132 +2092,47 @@ fn check_block(file: &Block) -> Result<(), String> {
             return Err("wall_block is a block id, namespace:path".into());
         }
     }
-    if let Some(direction) = file.attachment_direction.as_deref() {
-        if file.wall_block.is_none() || !matches!(direction, "down" | "up") {
-            return Err(
-                "attachment_direction needs wall_block and must be \"down\" or \"up\"".into(),
-            );
-        }
-        if sign && (direction == "up") != file.template.ends_with("_hanging_sign") {
-            return Err("attachment_direction must match the sign template".into());
-        }
-    }
     Ok(())
 }
 
-fn growing_plant_body_template(head_template: &str) -> Option<&'static str> {
-    match head_template {
-        "minecraft:kelp" => Some("minecraft:kelp_plant"),
-        "minecraft:cave_vines" => Some("minecraft:cave_vines_plant"),
-        "minecraft:twisting_vines" => Some("minecraft:twisting_vines_plant"),
-        "minecraft:weeping_vines" => Some("minecraft:weeping_vines_plant"),
-        _ => None,
-    }
-}
-
-fn check_growing_plant_pairs(blocks: &[&Block], namespaces: &[String]) -> Result<(), String> {
-    let mut body_owners = BTreeMap::new();
-    for head in blocks {
-        let Some(family) = &head.growing_plant else {
-            continue;
-        };
-        let body_is_owned = family
-            .body
-            .split_once(':')
-            .is_some_and(|(namespace, _)| namespaces.iter().any(|owned| owned == namespace));
-        if !body_is_owned {
-            return Err(format!(
-                "{}: growing_plant body {} must be one of this mod's blocks",
-                head.id, family.body
-            ));
-        }
-        if let Some(previous_head) = body_owners.insert(family.body.as_str(), head.id.as_str()) {
-            return Err(format!(
-                "{}: growing_plant body {} is already assigned to {previous_head}",
-                head.id, family.body
-            ));
-        }
-        let body = blocks
-            .iter()
-            .find(|block| block.id == family.body)
-            .ok_or_else(|| {
-                format!(
-                    "{}: growing_plant body {} is not declared",
-                    head.id, family.body
-                )
-            })?;
-        let expected_template = growing_plant_body_template(&head.template)
-            .expect("check_block validates growing_plant head templates");
-        if body.template != expected_template {
-            return Err(format!(
-                "{}: growing_plant body {} must use template {expected_template}",
-                head.id, family.body
-            ));
-        }
-        if body.item || body.block_item.is_some() || body.pick_item.is_some() {
-            return Err(format!(
-                "{}: growing_plant body {} has no item, so it sets \"item\": false and no block_item or pick_item",
-                head.id, family.body
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// A wall form is owned by exactly one block item in the same mod. A wall form
-/// cannot itself be a primary form, so chains and cycles are invalid.
-fn check_wall_pairs(blocks: &[&Block]) -> Result<(), String> {
-    // First block of each id, as `iter().find` would return it.
-    let mut by_id: BTreeMap<&str, &Block> = BTreeMap::new();
-    for block in blocks {
-        by_id.entry(block.id.as_str()).or_insert(*block);
-    }
+/// A sign's `wall_block` is one of the mod's own blocks: the wall form of its
+/// kind, with no item of its own and no other sign. Checked here, a pair that
+/// doesn't fit leaves out its mod alone.
+fn check_sign_walls(blocks: &[&Block]) -> Result<(), String> {
     let mut paired = BTreeMap::new();
-    for primary in blocks {
-        let Some(wall) = &primary.wall_block else {
+    for sign in blocks {
+        let Some(wall) = &sign.wall_block else {
             continue;
         };
-        let id = &primary.id;
-        if id == wall {
-            return Err(format!("{id}: wall_block must be a distinct block"));
-        }
-        let Some(block) = by_id.get(wall.as_str()).copied() else {
+        let id = &sign.id;
+        let form = if sign.template.ends_with("_hanging_sign") {
+            "_wall_hanging_sign"
+        } else {
+            "_wall_sign"
+        };
+        let Some(block) = blocks.iter().find(|b| b.id == *wall) else {
             return Err(format!(
                 "{id}: wall_block {wall} is not one of this mod's blocks"
             ));
         };
-        let form = if primary.template.ends_with("_hanging_sign") {
-            Some("_wall_hanging_sign")
-        } else if primary.template.ends_with("_sign") {
-            Some("_wall_sign")
-        } else {
-            None
-        };
-        if let Some(form) = form
-            && !block.template.ends_with(form)
-        {
+        if !block.template.ends_with(form) {
             return Err(format!(
                 "{id}: wall_block {wall} needs a template ending in {form}"
             ));
         }
-        if block.wall_block.is_some() {
-            return Err(format!(
-                "{id}: wall_block {wall} cannot itself declare wall_block"
-            ));
-        }
         if block.block_item.is_some() {
             return Err(format!(
-                "{id}: wall_block {wall} shares the primary block's item, so it declares no block_item"
+                "{id}: wall_block {wall} has this sign's item, so it declares no block_item"
             ));
         }
         if block.pick_item.is_some() {
             return Err(format!(
-                "{id}: wall_block {wall} picks the primary block's item, so it declares no pick_item"
+                "{id}: wall_block {wall} picks this sign's item, so it declares no pick_item"
             ));
         }
         if block.item {
             return Err(format!(
-                "{id}: wall_block {wall} shares the primary block's item, so its own \"item\" is false"
+                "{id}: wall_block {wall} has this sign's item, so its own \"item\" is false"
             ));
         }
         fn text(b: &Block) -> (&str, bool) {
@@ -2726,7 +2141,7 @@ fn check_wall_pairs(blocks: &[&Block]) -> Result<(), String> {
                 b.sign_text_glow.unwrap_or(false),
             )
         }
-        if form.is_some() && text(primary) != text(block) {
+        if text(sign) != text(block) {
             return Err(format!(
                 "{id}: wall_block {wall} declares a different sign_text_color or sign_text_glow"
             ));
@@ -2740,15 +2155,6 @@ fn check_wall_pairs(blocks: &[&Block]) -> Result<(), String> {
     Ok(())
 }
 
-fn reader_of(source: &Source) -> Result<FileReader<'_>, String> {
-    Ok(match source {
-        Source::Dir(root) => FileReader::Dir(root),
-        #[cfg(not(target_arch = "wasm32"))]
-        Source::Zip(path) => FileReader::Zip(Box::new(open_zip(path)?)),
-        Source::Code => FileReader::Dir(Path::new("")),
-    })
-}
-
 #[cfg(not(target_arch = "wasm32"))]
 fn open_zip(path: &Path) -> Result<zip::ZipArchive<std::fs::File>, String> {
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
@@ -2759,19 +2165,13 @@ fn open_zip(path: &Path) -> Result<zip::ZipArchive<std::fs::File>, String> {
 /// are not followed: a mod folder holds its own files.
 pub(crate) fn folder_files(root: &Path) -> Result<Vec<(String, u64)>, String> {
     let mut out = Vec::new();
-    let max_files = max_files();
     for top in ["assets", "data"] {
-        walk(root, &root.join(top), &mut out, max_files)?;
+        walk(root, &root.join(top), &mut out)?;
     }
     Ok(out)
 }
 
-fn walk(
-    root: &Path,
-    dir: &Path,
-    out: &mut Vec<(String, u64)>,
-    max_files: usize,
-) -> Result<(), String> {
+fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, u64)>) -> Result<(), String> {
     match std::fs::symlink_metadata(dir) {
         Ok(m) if !m.is_dir() => {
             return Err(format!(
@@ -2788,7 +2188,7 @@ fn walk(
         let path = entry.map_err(|e| e.to_string())?.path();
         let meta = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
         if meta.is_dir() {
-            walk(root, &path, out, max_files)?;
+            walk(root, &path, out)?;
         } else if meta.is_file() {
             let rel = path.strip_prefix(root).map_err(|e| e.to_string())?;
             let parts: Option<Vec<&str>> = rel.iter().map(|p| p.to_str()).collect();
@@ -2800,8 +2200,8 @@ fn walk(
                 path.display()
             ));
         }
-        if out.len() > max_files {
-            return Err(format!("more than {max_files} content files"));
+        if out.len() > MAX_FILES {
+            return Err(format!("more than {MAX_FILES} content files"));
         }
     }
     Ok(())
@@ -2822,7 +2222,10 @@ mod tests {
             .unwrap()
             .set_len(MAX_FILE + 1)
             .unwrap();
-        let mut reader = FileReader::Dir(&dir);
+        let mut reader = FileReader {
+            own: OwnFiles::Dir(&dir),
+            fetched: None,
+        };
         let error = reader.path(name).unwrap_err();
         assert!(error.contains("is over"), "{error}");
         let error = reader.read(name).unwrap_err();
@@ -2830,7 +2233,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    pub(super) const MANIFEST_TEXT: &str = r#"
+    const MANIFEST_TEXT: &str = r#"
 id = "ruby"
 name = "Ruby"
 version = "0.1.0"
@@ -2843,13 +2246,8 @@ capabilities = ["registries"]
     const ITEM: &[u8] = br#"{"template": "minecraft:diamond", "rarity": "uncommon"}"#;
 
     fn scratch(name: &str) -> PathBuf {
-        // Tests run together and may repeat a name, so each call gets its own folder.
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "horizon-content-{}-{}-{name}",
-            std::process::id(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("horizon-content-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -2869,8 +2267,10 @@ capabilities = ["registries"]
             block.collision_shapes.as_ref().unwrap().default,
             Some(vec![])
         );
+        // Starling: one property by name, as Horizon's catalog mods write their shapes.
+        let one: BlockShapes = serde_json::from_str(r#"{"property":"axis","default":[]}"#).unwrap();
+        assert_eq!(one.property, "axis");
         for value in [
-            r#"{"property":"axis","properties":["axis"],"default":[]}"#,
             r#"{"properties":["axis","axis"],"default":[]}"#,
             r#"{"properties":["Axis"],"default":[]}"#,
             r#"{"properties":["axis","count"],"values":{"x":[]}}"#,
@@ -2892,100 +2292,19 @@ capabilities = ["registries"]
                 "{value}"
             );
         }
+        let oversized = BlockShapes(StateValues {
+            property: String::new(),
+            properties: vec![],
+            values: BTreeMap::new(),
+            default: Some(vec![[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]; 17]),
+        });
+        assert!(oversized.check().is_err());
+        let mut nonfinite = oversized;
+        nonfinite.default = Some(vec![[f64::NAN; 6]]);
+        assert!(nonfinite.check().is_err());
     }
 
-    #[test]
-    fn vanilla_block_shapes_files_name_minecraft_blocks_and_valid_shapes() {
-        let read = |text: &str| {
-            hmod(
-                "vanilla-shapes",
-                MANIFEST_TEXT,
-                &[(
-                    "data/ruby/horizon/vanilla_block_shapes/fences.json",
-                    text.as_bytes(),
-                )],
-            )
-        };
-        let content = read(
-            r#"{"blocks":["minecraft:oak_fence","minecraft:stone_wall"],
-                "collision_context_shapes":{"player":{"clip":[0,0,0,1,1,1]},
-                  "item":{"default":[[0,0,0,1,0.5,1]]}}}"#,
-        )
-        .unwrap();
-        let [shapes] = content.vanilla_shapes.as_slice() else {
-            panic!("{:?}", content.vanilla_shapes)
-        };
-        assert_eq!(
-            shapes.blocks,
-            ["minecraft:oak_fence", "minecraft:stone_wall"]
-        );
-        assert_eq!(
-            shapes.collision_context_shapes[&ShapeEntityKind::Player],
-            VanillaShape::Clip([0.0, 0.0, 0.0, 1.0, 1.0, 1.0])
-        );
-        assert!(matches!(
-            shapes.collision_context_shapes[&ShapeEntityKind::Item],
-            VanillaShape::Table(_)
-        ));
-        for (text, refusal) in [
-            (
-                r#"{"blocks":["ruby:post"],"collision_context_shapes":{"player":{"clip":[0,0,0,1,1,1]}}}"#,
-                "is not a minecraft: block id",
-            ),
-            (
-                r#"{"blocks":["minecraft:oak_fence"],"collision_context_shapes":{"player":{"clip":[0,1,0,1,0,1]}}}"#,
-                "ordered bounds",
-            ),
-            (
-                r#"{"blocks":["minecraft:oak_fence"]}"#,
-                "no outline or collision",
-            ),
-            (
-                r#"{"blocks":["minecraft:oak_fence"],"collision_context_shapes":{"player":{"clip":[0,0,0,1,1,1],"default":[]}}}"#,
-                "unknown field",
-            ),
-        ] {
-            let error = read(text).unwrap_err();
-            assert!(error.contains(refusal), "{text}: {error}");
-        }
-    }
-
-    #[test]
-    fn content_package_accepts_legacy_single_property_shapes() {
-        let content = hmod(
-            "legacy-shapes",
-            MANIFEST_TEXT,
-            &[(
-                "data/ruby/horizon/block/pipe.json",
-                br#"{"template":"minecraft:iron_chain","shapes":{"property":"axis","values":{"x":[[0,0.375,0.375,1,0.625,0.625]]}},"collision_shapes":{"property":"axis","values":{"x":[]}}}"#,
-            )],
-        )
-        .unwrap();
-        let block = &content.blocks[0];
-        let shapes = block.shapes.as_ref().unwrap();
-        assert_eq!(shapes.property_names(), ["axis"]);
-        assert_eq!(shapes.values["x"], [[0.0, 0.375, 0.375, 1.0, 0.625, 0.625]]);
-        let collision = block.collision_shapes.as_ref().unwrap();
-        assert_eq!(collision.property_names(), ["axis"]);
-        assert!(collision.values["x"].is_empty());
-    }
-
-    /// A mod of more than 65,536 small files loads.
-    #[test]
-    fn a_mod_may_hold_more_than_65536_files() {
-        let names: Vec<String> = (0..70_000)
-            .map(|i| format!("assets/ruby/textures/block/t{i}.png"))
-            .collect();
-        let files: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &b""[..])).collect();
-        let content = hmod("many-files", MANIFEST_TEXT, &files).unwrap();
-        assert_eq!(content.files.len(), 70_000);
-    }
-
-    pub(super) fn hmod(
-        name: &str,
-        manifest: &str,
-        files: &[(&str, &[u8])],
-    ) -> Result<Content, String> {
+    fn hmod(name: &str, manifest: &str, files: &[(&str, &[u8])]) -> Result<Content, String> {
         let dir = scratch(name);
         let path = dir.join("m.hmod");
         std::fs::write(&path, Package::write_files(manifest, files)?).unwrap();
@@ -3189,8 +2508,6 @@ capabilities = ["registries"]
             [Block {
                 id: "ruby:ruby_block".into(),
                 template: "minecraft:iron_block".into(),
-                menu: None,
-                growing_plant: None,
                 shapes: None,
                 collision_shapes: None,
                 outline_context_shapes: BTreeMap::new(),
@@ -3206,7 +2523,6 @@ capabilities = ["registries"]
                     ..BlockProperties::default()
                 },
                 item: true,
-                own_item_name: false,
                 open_sound: None,
                 close_sound: None,
                 block_item: None,
@@ -3216,13 +2532,12 @@ capabilities = ["registries"]
                 thickness: None,
                 wood_type: None,
                 wall_block: None,
-                attachment_direction: None,
+                kinetic: None,
+                machine: None,
+                models: Vec::new(),
                 sign_text_color: None,
                 sign_text_glow: None,
                 base_block: None,
-                scaffolding_collision: false,
-                shapes_from_block_entity: false,
-                suspicious_stew_effects: Vec::new(),
             }]
         );
         assert_eq!(content.items[0].id, "ruby:ruby");
@@ -3394,26 +2709,6 @@ capabilities = ["registries"]
                 r#"{"category": "neutral"}"#,
                 "missing field",
             ),
-            (
-                "effect-bad-op",
-                r#"{"category": "harmful", "color": 1, "attribute_modifiers": [{"attribute": "minecraft:movement_speed", "id": "ruby:slow", "amount": -0.2, "operation": "multiply"}]}"#,
-                "unknown operation",
-            ),
-            (
-                "effect-dup-mod-id",
-                r#"{"category": "harmful", "color": 1, "attribute_modifiers": [{"attribute": "minecraft:movement_speed", "id": "ruby:slow", "amount": -0.2, "operation": "add_multiplied_total"}, {"attribute": "minecraft:attack_damage", "id": "ruby:slow", "amount": -1.0, "operation": "add_value"}]}"#,
-                "duplicate attribute_modifiers id",
-            ),
-            (
-                "effect-bad-attr-id",
-                r#"{"category": "harmful", "color": 1, "attribute_modifiers": [{"attribute": "movement_speed", "id": "ruby:slow", "amount": -0.2, "operation": "add_value"}]}"#,
-                "must be a namespaced id",
-            ),
-            (
-                "effect-bad-mod-id",
-                r#"{"category": "harmful", "color": 1, "attribute_modifiers": [{"attribute": "minecraft:movement_speed", "id": "slow", "amount": -0.2, "operation": "add_value"}]}"#,
-                "must be a namespaced id",
-            ),
         ] {
             let files: &[(&str, &[u8])] =
                 &[("data/ruby/horizon/mob_effect/a.json", file.as_bytes())];
@@ -3423,100 +2718,30 @@ capabilities = ["registries"]
     }
 
     #[test]
-    fn mob_effects_parse_attribute_modifiers() {
-        let files: &[(&str, &[u8])] = &[(
-            "data/ruby/horizon/mob_effect/bind.json",
-            br#"{
-                "category": "harmful",
-                "color": 3355443,
-                "attribute_modifiers": [
-                    {
-                        "attribute": "minecraft:movement_speed",
-                        "id": "ruby:effect.bind_speed",
-                        "amount": -0.3,
-                        "operation": "add_multiplied_total"
-                    },
-                    {
-                        "attribute": "minecraft:attack_damage",
-                        "id": "ruby:effect.bind_damage",
-                        "amount": -2.0,
-                        "operation": "add_value"
-                    }
-                ]
-            }"#,
-        )];
-        let content = hmod("effect-modifiers", MANIFEST_TEXT, files).unwrap();
-        assert_eq!(content.effects.len(), 1);
-        assert_eq!(
-            content.effects[0].attribute_modifiers,
-            vec![
-                EffectAttributeModifier {
-                    attribute: "minecraft:movement_speed".into(),
-                    id: "ruby:effect.bind_speed".into(),
-                    amount: -0.3,
-                    operation: "add_multiplied_total".into(),
-                },
-                EffectAttributeModifier {
-                    attribute: "minecraft:attack_damage".into(),
-                    id: "ruby:effect.bind_damage".into(),
-                    amount: -2.0,
-                    operation: "add_value".into(),
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn a_block_names_the_menu_it_opens_and_only_one_of_its_own() {
-        let chest = br#"{"template": "minecraft:chest", "menu": "ruby:press"}"#;
-        let files: &[(&str, &[u8])] = &[
-            ("data/ruby/horizon/block/press.json", chest),
-            ("data/ruby/horizon/menu/press.json", br#"{"slots": 27}"#),
-        ];
-        let content = hmod("block-menu", MANIFEST_TEXT, files).unwrap();
-        assert_eq!(content.blocks[0].menu.as_deref(), Some("ruby:press"));
-
-        let files: &[(&str, &[u8])] = &[("data/ruby/horizon/block/press.json", chest)];
-        let e = hmod("block-menu-undeclared", MANIFEST_TEXT, files).unwrap_err();
-        assert!(
-            e.contains("menu \"ruby:press\" is not one of this mod's menu/ declarations"),
-            "{e}"
-        );
-    }
-
-    #[test]
     fn menu_types_take_slots_data_slots_and_results() {
         let files: &[(&str, &[u8])] = &[
             (
                 "data/ruby/horizon/menu/press.json",
-                br#"{"slots": 9, "data_slots": 2, "results": [7, 8], "inputs": [0, 1]}"#,
+                br#"{"slots": 9, "data_slots": 2, "results": [7, 8]}"#,
             ),
             ("data/ruby/horizon/menu/bag.json", br#"{"slots": 4}"#),
             (
                 "data/ruby/horizon/menu/station.json",
-                br#"{"slots": 16, "results": [11], "inputs": [10, 12], "crafting": {"grid": 1, "result": 0}, "links": {"from": 12, "count": 4}}"#,
+                br#"{"slots": 16, "results": [11], "crafting": {"grid": 1, "result": 0}, "links": {"from": 12, "count": 4}}"#,
             ),
         ];
         let content = hmod("menus", MANIFEST_TEXT, files).unwrap();
         let menus: Vec<_> = content
             .menu_types
             .iter()
-            .map(|m| {
-                (
-                    m.id.as_str(),
-                    m.slots,
-                    m.data_slots,
-                    m.results.clone(),
-                    m.inputs.clone(),
-                )
-            })
+            .map(|m| (m.id.as_str(), m.slots, m.data_slots, m.results.clone()))
             .collect();
         assert_eq!(
             menus,
             [
-                ("ruby:bag", 4, 0, vec![], vec![]),
-                ("ruby:press", 9, 2, vec![7, 8], vec![0, 1]),
-                ("ruby:station", 16, 0, vec![11], vec![10, 12])
+                ("ruby:bag", 4, 0, vec![]),
+                ("ruby:press", 9, 2, vec![7, 8]),
+                ("ruby:station", 16, 0, vec![11])
             ]
         );
         let links: Vec<_> = content.menu_types.iter().map(|m| m.links).collect();
@@ -3537,14 +2762,6 @@ capabilities = ["registries"]
                 })
             ]
         );
-        assert!(content.menu_types.iter().all(|m| !m.player_equipment));
-        let equip_files: &[(&str, &[u8])] = &[(
-            "data/ruby/horizon/menu/charger.json",
-            br#"{"slots": 2, "player_equipment": true}"#,
-        )];
-        let equip_content = hmod("menu-equipment", MANIFEST_TEXT, equip_files).unwrap();
-        assert_eq!(equip_content.menu_types.len(), 1);
-        assert!(equip_content.menu_types[0].player_equipment);
         for (case, file, why) in [
             ("menu-empty", r#"{"slots": 0}"#, "slots is 1 to 256"),
             ("menu-large", r#"{"slots": 257}"#, "slots is 1 to 256"),
@@ -3562,31 +2779,6 @@ capabilities = ["registries"]
                 "menu-twice",
                 r#"{"slots": 3, "results": [1, 1]}"#,
                 "result 1 is listed twice",
-            ),
-            (
-                "menu-input-past",
-                r#"{"slots": 3, "inputs": [3]}"#,
-                "input 3 is past the last slot, 2",
-            ),
-            (
-                "menu-input-twice",
-                r#"{"slots": 3, "inputs": [1, 1]}"#,
-                "input 1 is listed twice",
-            ),
-            (
-                "menu-input-result",
-                r#"{"slots": 3, "results": [2], "inputs": [2]}"#,
-                "input 2 is also a result",
-            ),
-            (
-                "craft-inputs-grid",
-                r#"{"slots": 10, "inputs": [2], "crafting": {"grid": 0, "result": 9}}"#,
-                "inputs lists a crafting slot",
-            ),
-            (
-                "craft-inputs-result",
-                r#"{"slots": 10, "inputs": [9], "crafting": {"grid": 0, "result": 9}}"#,
-                "inputs lists a crafting slot",
             ),
             ("menu-key", r#"{"slots": 3, "rows": 1}"#, "unknown field"),
             (
@@ -3647,83 +2839,6 @@ capabilities = ["registries"]
             ("menu-missing", r#"{"data_slots": 1}"#, "missing field"),
         ] {
             let files: &[(&str, &[u8])] = &[("data/ruby/horizon/menu/a.json", file.as_bytes())];
-            let e = hmod(case, MANIFEST_TEXT, files).unwrap_err();
-            assert!(e.contains(why), "{case}: {e}");
-        }
-    }
-
-    #[test]
-    fn machine_recipes_are_read_and_checked() {
-        let files: &[(&str, &[u8])] = &[(
-            "data/ruby/horizon/machine/crushing.json",
-            br##"{"recipes": [
-                {"inputs": ["minecraft:iron_ore", "#c:raw_materials"],
-                 "outputs": [{"id": "ruby:gem", "count": 2}, {"id": "minecraft:gravel", "chance": 0.25}],
-                 "time": 200, "energy": 400}
-            ]}"##,
-        )];
-        let content = hmod("machines", MANIFEST_TEXT, files).unwrap();
-        let machine = &content.machines[0];
-        assert_eq!(machine.id, "ruby:crushing");
-        let recipe = &machine.recipes[0];
-        assert_eq!(
-            recipe.inputs,
-            [
-                serde_json::json!("minecraft:iron_ore"),
-                serde_json::json!("#c:raw_materials")
-            ]
-        );
-        assert_eq!(
-            recipe.outputs,
-            [
-                MachineOutput {
-                    id: "ruby:gem".into(),
-                    count: 2,
-                    chance: None
-                },
-                MachineOutput {
-                    id: "minecraft:gravel".into(),
-                    count: 1,
-                    chance: Some(0.25)
-                }
-            ]
-        );
-        assert_eq!((recipe.time, recipe.energy), (200, 400));
-        for (case, text, why) in [
-            ("machine-empty", r#"{"recipes": []}"#, "no recipes"),
-            (
-                "machine-input",
-                r#"{"recipes": [{"inputs": [1], "outputs": [{"id": "ruby:gem"}], "time": 1}]}"#,
-                "ingredient",
-            ),
-            (
-                "machine-output",
-                r#"{"recipes": [{"inputs": ["minecraft:stone"], "outputs": [{"id": "Gem"}], "time": 1}]}"#,
-                "namespaced",
-            ),
-            (
-                "machine-count",
-                r#"{"recipes": [{"inputs": ["minecraft:stone"], "outputs": [{"id": "ruby:gem", "count": 0}], "time": 1}]}"#,
-                "count is 1 to 99",
-            ),
-            (
-                "machine-chance",
-                r#"{"recipes": [{"inputs": ["minecraft:stone"], "outputs": [{"id": "ruby:gem", "chance": 2.0}], "time": 1}]}"#,
-                "chance is 0 to 1",
-            ),
-            (
-                "machine-time",
-                r#"{"recipes": [{"inputs": ["minecraft:stone"], "outputs": [{"id": "ruby:gem"}], "time": 0}]}"#,
-                "time is 1 or more",
-            ),
-            (
-                "machine-field",
-                r#"{"recipes": [{"inputs": ["minecraft:stone"], "outputs": [{"id": "ruby:gem"}], "time": 1, "slots": 2}]}"#,
-                "unknown field",
-            ),
-        ] {
-            let name = format!("data/ruby/horizon/machine/{case}.json");
-            let files: &[(&str, &[u8])] = &[(name.as_str(), text.as_bytes())];
             let e = hmod(case, MANIFEST_TEXT, files).unwrap_err();
             assert!(e.contains(why), "{case}: {e}");
         }
@@ -3825,16 +2940,6 @@ capabilities = ["registries"]
                      "attributes": {"minecraft:max_health": 40, "minecraft:movement_speed": 0.3}}"#,
             ),
             (
-                "data/ruby/horizon/entity_type/archer.json",
-                br#"{"template": "minecraft:skeleton",
-                     "attributes": {"minecraft:max_health": 30}}"#,
-            ),
-            (
-                "data/ruby/horizon/entity_type/kelpie.json",
-                br#"{"template": "minecraft:drowned",
-                     "attributes": {"minecraft:max_health": 26}}"#,
-            ),
-            (
                 "data/ruby/horizon/entity_type/settler.json",
                 br#"{"template": "minecraft:villager"}"#,
             ),
@@ -3842,7 +2947,7 @@ capabilities = ["registries"]
                 "data/ruby/horizon/entity_type/merchant.json",
                 br#"{"template": "minecraft:wandering_trader"}"#,
             ),
-            // The tameable ones (arismoko/horizon#4031).
+            // The tameable ones (#4031).
             (
                 "data/ruby/horizon/entity_type/hound.json",
                 br#"{"template": "minecraft:wolf", "attributes": {"minecraft:max_health": 20}}"#,
@@ -3875,12 +2980,6 @@ capabilities = ["registries"]
             types,
             [
                 (
-                    "ruby:archer",
-                    "minecraft:skeleton",
-                    true,
-                    vec![("minecraft:max_health", 30.0)]
-                ),
-                (
                     "ruby:ghoul",
                     "minecraft:zombie",
                     true,
@@ -3894,12 +2993,6 @@ capabilities = ["registries"]
                     "minecraft:wolf",
                     true,
                     vec![("minecraft:max_health", 20.0)]
-                ),
-                (
-                    "ruby:kelpie",
-                    "minecraft:drowned",
-                    true,
-                    vec![("minecraft:max_health", 26.0)]
                 ),
                 ("ruby:macaw", "minecraft:parrot", true, vec![]),
                 ("ruby:merchant", "minecraft:wandering_trader", true, vec![]),
@@ -4024,24 +3117,6 @@ capabilities = ["registries"]
     }
 
     #[test]
-    fn blocks_choose_vanilla_instruments_and_property_flags() {
-        for expected in NoteInstrument::ALL {
-            let name = expected.name();
-            let text = format!(
-                r#"{{"template":"minecraft:stone","properties":{{"instrument":"{name}","ignited_by_lava":true,"replaceable":true,"skip_same_block_faces":true}}}}"#
-            );
-            let files: &[(&str, &[u8])] = &[("data/ruby/horizon/block/tone.json", text.as_bytes())];
-            let content = hmod("instrument", MANIFEST_TEXT, files).unwrap();
-            let props = &content.blocks[0].properties;
-            assert_eq!(props.instrument, Some(expected));
-            assert_eq!(props.instrument.unwrap().name(), name);
-            assert_eq!(props.ignited_by_lava, Some(true));
-            assert_eq!(props.replaceable, Some(true));
-            assert_eq!(props.skip_same_block_faces, Some(true));
-        }
-    }
-
-    #[test]
     fn blocks_pick_the_states_that_tick_randomly() {
         let own = r#""state_properties": {"grown": {"type": "boolean"}}"#;
         let block = |ticks: &str| {
@@ -4092,35 +3167,65 @@ capabilities = ["registries"]
     }
 
     #[test]
-    fn a_server_mod_is_refused_for_registry_files_but_not_for_assets() {
-        let server = MANIFEST_TEXT.replace("side = \"both\"", "side = \"server\"");
-        let manifest = Manifest::parse(&server).unwrap();
-        let recipe: &[u8] = br#"{"type": "minecraft:crafting_shapeless"}"#;
-        for (file, bytes) in [
-            ("data/ruby/horizon/item/gem.json", ITEM),
-            ("data/ruby/horizon/block/ruby_block.json", BLOCK),
-        ] {
-            let content = hmod("server-refused", &server, &[(file, bytes)]).unwrap();
-            assert_eq!(
-                content.server_only_refusal(&manifest).unwrap(),
-                format!(
-                    "ruby: a side = \"server\" mod carries {file}, which every client must have; declare side = \"both\""
-                )
-            );
-        }
-        let content = hmod(
-            "server-loads",
-            &server,
-            &[
-                ("assets/ruby/lang/en_us.json", &b"{}"[..]),
-                ("data/ruby/recipe/gem.json", recipe),
-            ],
+    fn a_kinetic_block_names_its_part_its_models_and_a_render_shape() {
+        let block = |json: &str| {
+            let files: &[(&str, &[u8])] = &[("data/ruby/horizon/block/part.json", json.as_bytes())];
+            hmod("kinetic", MANIFEST_TEXT, files)
+        };
+        let content = block(
+            r#"{"template":"minecraft:iron_chain",
+                "properties":{"render_shape":"ENTITYBLOCK_ANIMATED"},
+                "kinetic":{"part":"large_cogwheel","spins":true}}"#,
         )
         .unwrap();
-        assert_eq!(content.server_only_refusal(&manifest), None);
+        let kinetic = content.blocks[0].kinetic.clone().unwrap();
+        assert_eq!(kinetic.part, KineticPart::LargeCogwheel);
+        assert!(kinetic.spins && kinetic.half.is_none() && kinetic.rpm == 0.0);
+        assert!(
+            block(r#"{"template":"minecraft:iron_chain","properties":{"render_shape":"SPIN"}}"#)
+                .is_err()
+        );
+        assert!(
+            block(r#"{"template":"minecraft:iron_chain","kinetic":{"part":"motor","rpm":300}}"#)
+                .is_err()
+        );
+        assert!(block(r#"{"template":"minecraft:oak_log","kinetic":{"part":"gearbox","half":"shaft_half"}}"#).is_err());
+        assert!(block(r#"{"template":"minecraft:lightning_rod","kinetic":{"part":"crank","extra_facing":"in"}}"#).is_err());
+        // A shape of its own: boxes in sixteenths, a block out at most, least corner first.
+        let shaped = block(
+            r#"{"template":"minecraft:oak_log","properties":{"shape":[[0,6,0,16,10,16],[-8,0,6,24,16,10]]}}"#,
+        )
+        .unwrap();
         assert_eq!(
-            content.files,
-            ["assets/ruby/lang/en_us.json", "data/ruby/recipe/gem.json"]
+            shaped.blocks[0].properties.shape.as_ref().map(Vec::len),
+            Some(2)
+        );
+        assert!(
+            block(r#"{"template":"minecraft:oak_log","properties":{"shape":[[0,0,0,16,40,16]]}}"#)
+                .is_err()
+        );
+        assert!(
+            block(r#"{"template":"minecraft:oak_log","properties":{"shape":[[8,0,0,4,16,16]]}}"#)
+                .is_err()
+        );
+        assert!(block(r#"{"template":"minecraft:oak_log","properties":{"shape":[]}}"#).is_err());
+        let crank = block(
+            r#"{"template":"minecraft:lightning_rod","kinetic":{"part":"crank",
+                "extra":"create:block/hand_crank/handle","extra_facing":"north"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            crank.blocks[0]
+                .kinetic
+                .as_ref()
+                .unwrap()
+                .extra_facing
+                .as_deref(),
+            Some("north")
+        );
+        // A part the game does not know is not read at all.
+        assert!(
+            block(r#"{"template":"minecraft:iron_chain","kinetic":{"part":"flywheel"}}"#).is_err()
         );
     }
 
@@ -4376,17 +3481,7 @@ capabilities = ["registries"]
                 .contains("sign_text_glow")
         );
         for bad in [
-            r#"{"template":"minecraft:stone","attachment_direction":"up"}"#,
-            r#"{"template":"minecraft:stone","wall_block":"ruby:wall","attachment_direction":"north"}"#,
-            r#"{"template":"minecraft:oak_sign","wall_block":"ruby:wall","attachment_direction":"up"}"#,
-            r#"{"template":"minecraft:oak_hanging_sign","wall_block":"ruby:wall","attachment_direction":"down"}"#,
-        ] {
-            assert!(
-                block(bad).unwrap_err().contains("attachment_direction"),
-                "{bad}"
-            );
-        }
-        for bad in [
+            r#"{"template": "minecraft:stone", "wall_block": "ruby:notice_wall"}"#,
             r#"{"template": "minecraft:oak_wall_sign", "wall_block": "ruby:notice_wall", "item": false}"#,
             r#"{"template": "minecraft:oak_sign", "wall_block": "notice_wall"}"#,
             r#"{"template": "minecraft:oak_sign", "wall_block": ":wall"}"#,
@@ -4491,221 +3586,6 @@ capabilities = ["registries"]
         assert_eq!(content.blocks.len(), 2);
     }
 
-    #[test]
-    fn growing_plant_families_validate_their_head_and_body_pair() {
-        let family = |head: &str, body: &str| GrowingPlant {
-            head: head.into(),
-            body: body.into(),
-            direction: GrowingPlantDirection::Down,
-            kelp: false,
-        };
-        let block = |id: &str, template: &str, growing_plant: Option<GrowingPlant>| Block {
-            id: id.into(),
-            template: template.into(),
-            growing_plant,
-            ..Block::default()
-        };
-        const VALID_HEAD: &[u8] = br#"{"template":"minecraft:weeping_vines","growing_plant":{"head":"ruby:head","body":"ruby:body","direction":"down"}}"#;
-        const MISSING_BODY_HEAD: &[u8] = br#"{"template":"minecraft:weeping_vines","growing_plant":{"head":"ruby:head","body":"ruby:missing","direction":"down"}}"#;
-        const VALID_BODY: &[u8] = br#"{"template":"minecraft:weeping_vines_plant","item":false}"#;
-        const WRONG_BODY: &[u8] = br#"{"template":"minecraft:twisting_vines_plant"}"#;
-        let load = |name: &str, head: &[u8], body: Option<&[u8]>| {
-            let mut files = vec![("data/ruby/horizon/block/head.json", head)];
-            if let Some(body) = body {
-                files.push(("data/ruby/horizon/block/body.json", body));
-            }
-            hmod(name, MANIFEST_TEXT, &files)
-        };
-
-        for (invalid, message) in [
-            (
-                block(
-                    "ruby:body",
-                    "minecraft:weeping_vines_plant",
-                    Some(family("ruby:head", "ruby:body")),
-                ),
-                "declared on its head",
-            ),
-            (
-                block(
-                    "ruby:plant",
-                    "minecraft:weeping_vines",
-                    Some(family("ruby:plant", "ruby:plant")),
-                ),
-                "must be different blocks",
-            ),
-            (
-                block(
-                    "ruby:plant",
-                    "minecraft:stone",
-                    Some(family("ruby:plant", "ruby:body")),
-                ),
-                "vanilla growing-plant head template",
-            ),
-        ] {
-            assert!(check_block(&invalid).unwrap_err().contains(message));
-        }
-
-        let head = block(
-            "ruby:head",
-            "minecraft:weeping_vines",
-            Some(family("ruby:head", "ruby:body")),
-        );
-        let body = block("ruby:body", "minecraft:weeping_vines_plant", None);
-
-        let foreign_head = block(
-            "ruby:head",
-            "minecraft:weeping_vines",
-            Some(family("ruby:head", "dependency:body")),
-        );
-        let error = Content::declared("ruby")
-            .declare(&[foreign_head], &[])
-            .unwrap_err();
-        assert!(error.contains("body dependency:body must be one of this mod's blocks"));
-
-        let mut namespaced_content = Content::declared("ruby");
-        namespaced_content.namespaces.push("ruby_extra".into());
-        namespaced_content
-            .declare(
-                &[
-                    block(
-                        "ruby:head",
-                        "minecraft:weeping_vines",
-                        Some(family("ruby:head", "ruby_extra:body")),
-                    ),
-                    block("ruby_extra:body", "minecraft:weeping_vines_plant", None),
-                ],
-                &[],
-            )
-            .unwrap();
-
-        for (name, body) in [
-            {
-                let mut body = block("ruby:body", "minecraft:weeping_vines_plant", None);
-                body.item = true;
-                ("item", body)
-            },
-            {
-                let mut body = block("ruby:body", "minecraft:weeping_vines_plant", None);
-                body.block_item = Some("ruby:body_item".into());
-                ("block_item", body)
-            },
-            {
-                let mut body = block("ruby:body", "minecraft:weeping_vines_plant", None);
-                body.pick_item = Some("ruby:seed".into());
-                ("pick_item", body)
-            },
-        ] {
-            let mut content = Content::declared("ruby");
-            let error = content.declare(&[head.clone(), body], &[]).unwrap_err();
-            assert!(
-                error.contains("body ruby:body has no item"),
-                "{name}: {error}"
-            );
-        }
-
-        let mut content = Content::declared("ruby");
-        content.declare(&[head, body.clone()], &[]).unwrap();
-
-        let duplicate_head = block(
-            "ruby:other_head",
-            "minecraft:twisting_vines",
-            Some(family("ruby:other_head", "ruby:body")),
-        );
-        let error = content
-            .declare(std::slice::from_ref(&duplicate_head), &[])
-            .unwrap_err();
-        assert!(error.contains("already assigned to ruby:head"), "{error}");
-        assert_eq!(content.blocks.len(), 2, "a rejected family is not declared");
-
-        let loaded = load("growing-plant", VALID_HEAD, Some(VALID_BODY)).unwrap();
-        let loaded_head = loaded
-            .blocks
-            .iter()
-            .find(|block| block.id == "ruby:head")
-            .unwrap();
-        assert_eq!(
-            loaded_head.growing_plant.as_ref().unwrap().body,
-            "ruby:body"
-        );
-
-        let missing_body = load("growing-plant-missing-body", MISSING_BODY_HEAD, None).unwrap_err();
-        assert!(
-            missing_body.contains("body ruby:missing is not declared"),
-            "{missing_body}"
-        );
-
-        let wrong_body_template =
-            load("growing-plant-wrong-body", VALID_HEAD, Some(WRONG_BODY)).unwrap_err();
-        assert!(
-            wrong_body_template.contains("must use template minecraft:weeping_vines_plant"),
-            "{wrong_body_template}"
-        );
-    }
-
-    #[test]
-    fn a_non_sign_wall_pair_has_one_owner_and_no_other_item() {
-        let block = |id: &str, item, wall: Option<&str>| Block {
-            id: id.into(),
-            template: "minecraft:stone".into(),
-            item,
-            wall_block: wall.map(str::to_owned),
-            ..Block::default()
-        };
-        let primary = block("ruby:sconce", true, Some("ruby:wall"));
-        let wall = block("ruby:wall", false, None);
-        let check = |blocks: &[Block]| Content::declared("ruby").declare(blocks, &[]);
-        assert!(check(&[primary.clone(), wall.clone()]).is_ok());
-
-        for (pair, why) in [
-            (
-                vec![block("ruby:sconce", true, Some("ruby:sconce"))],
-                "distinct block",
-            ),
-            (
-                vec![block("ruby:sconce", true, Some("other:wall")), wall.clone()],
-                "not one of this mod's blocks",
-            ),
-            (
-                vec![
-                    primary.clone(),
-                    block("ruby:wall", true, Some("ruby:sconce")),
-                ],
-                "cannot itself declare wall_block",
-            ),
-            (
-                vec![
-                    primary.clone(),
-                    wall.clone(),
-                    block("ruby:other", true, Some("ruby:wall")),
-                ],
-                "already paired",
-            ),
-            (
-                vec![
-                    primary.clone(),
-                    Block {
-                        block_item: Some("minecraft:stick".into()),
-                        ..wall.clone()
-                    },
-                ],
-                "declares no block_item",
-            ),
-            (
-                vec![
-                    primary,
-                    Block {
-                        pick_item: Some("minecraft:stick".into()),
-                        ..wall
-                    },
-                ],
-                "declares no pick_item",
-            ),
-        ] {
-            assert!(check(&pair).unwrap_err().contains(why), "{why}");
-        }
-    }
-
     /// A creative tab: a title, an icon and its items, all item ids.
     #[test]
     fn world_fluid_generated_names_cannot_collide() {
@@ -4738,8 +3618,8 @@ capabilities = ["registries"]
         let content = hmod("world-fluid", MANIFEST_TEXT, files).unwrap();
         let oil = content.fluids.iter().find(|f| f.id == "ruby:oil").unwrap();
         assert_eq!(oil.flowing_id(), "ruby:flowing_oil");
-        assert_eq!(oil.world.as_ref().unwrap().tick_delay, 20);
-        assert!(!oil.world.as_ref().unwrap().source_conversion);
+        assert_eq!(oil.world.unwrap().tick_delay, 20);
+        assert!(!oil.world.unwrap().source_conversion);
         let block = content.blocks.iter().find(|b| b.id == "ruby:oil").unwrap();
         assert_eq!(block.template, "minecraft:water");
         assert!(!block.item, "the fluid's block has no block item");
@@ -4778,106 +3658,6 @@ capabilities = ["registries"]
     }
 
     #[test]
-    fn fluids_declare_custom_bucket_flowing_id_and_light_level() {
-        let files: &[(&str, &[u8])] = &[
-            (
-                "data/ruby/horizon/fluid/xp_still.json",
-                br#"{"bucket_item":"ruby:xp_bucket","light_level":12,"world":{"flowing":"ruby:xp_flowing"}}"#,
-            ),
-            (
-                "data/ruby/horizon/fluid/tank_xp.json",
-                br#"{"bucket_item":"other:tank_xp_bucket","light_level":10}"#,
-            ),
-            (
-                "data/ruby/horizon/fluid/custom_world.json",
-                br#"{"bucket_item":"other:custom_bucket","light_level":15,"world":{"bucket":false}}"#,
-            ),
-        ];
-        let content = hmod("custom-fluid", MANIFEST_TEXT, files).unwrap();
-        let xp = content
-            .fluids
-            .iter()
-            .find(|f| f.id == "ruby:xp_still")
-            .unwrap();
-        assert_eq!(xp.flowing_id(), "ruby:xp_flowing");
-        assert_eq!(xp.bucket_id().as_deref(), Some("ruby:xp_bucket"));
-        assert_eq!(xp.light_level, 12);
-        assert!(content.items.iter().any(|i| i.id == "ruby:xp_bucket"));
-        assert!(!content.items.iter().any(|i| i.id == "ruby:xp_still_bucket"));
-
-        let tank_xp = content
-            .fluids
-            .iter()
-            .find(|f| f.id == "ruby:tank_xp")
-            .unwrap();
-        assert_eq!(tank_xp.bucket_item.as_deref(), Some("other:tank_xp_bucket"));
-        assert_eq!(tank_xp.bucket_id(), None);
-        assert_eq!(tank_xp.light_level, 10);
-
-        let custom_world = content
-            .fluids
-            .iter()
-            .find(|f| f.id == "ruby:custom_world")
-            .unwrap();
-        assert_eq!(
-            custom_world.bucket_item.as_deref(),
-            Some("other:custom_bucket")
-        );
-        assert_eq!(custom_world.bucket_id(), None);
-        assert_eq!(custom_world.light_level, 15);
-
-        for (bad_json, expected) in [
-            (br#"{"light_level":16}"#.as_slice(), "light_level"),
-            (br#"{"bucket_item":"no_namespace"}"#, "bucket_item"),
-            (
-                br#"{"bucket_item":"other:xp_bucket","world":{"bucket":true}}"#,
-                "bucket_item",
-            ),
-            (br#"{"world":{"flowing":"no_namespace"}}"#, "flowing"),
-            (br#"{"world":{"flowing":"other:xp_flowing"}}"#, "flowing"),
-            (br#"{"world":{"flowing":"ruby:bad"}}"#, "flowing"),
-        ] {
-            let bad: &[(&str, &[u8])] = &[("data/ruby/horizon/fluid/bad.json", bad_json)];
-            let err = hmod("bad-custom-fluid", MANIFEST_TEXT, bad).unwrap_err();
-            assert!(err.contains(expected), "{err}");
-        }
-    }
-
-    #[test]
-    fn many_fluids_load_and_a_flowing_name_taken_by_an_earlier_fluid_is_refused() {
-        let names: Vec<String> = (0..300)
-            .map(|i| format!("data/ruby/horizon/fluid/f{i}.json"))
-            .collect();
-        let files: Vec<(&str, &[u8])> = names
-            .iter()
-            .enumerate()
-            .map(|(i, n)| {
-                (
-                    n.as_str(),
-                    if i % 2 == 0 {
-                        &b"{}"[..]
-                    } else {
-                        br#"{"world":{}}"#
-                    },
-                )
-            })
-            .collect();
-        let content = hmod("many-fluids", MANIFEST_TEXT, &files).unwrap();
-        assert_eq!(content.fluids.len(), 300);
-        assert_eq!(content.blocks.len(), 150);
-        // `a` flows into `flowing_a`, which a later file may not declare.
-        let files: &[(&str, &[u8])] = &[
-            ("data/ruby/horizon/fluid/a.json", br#"{"world":{}}"#),
-            ("data/ruby/horizon/fluid/flowing_a.json", b"{}"),
-        ];
-        assert!(
-            hmod("flowing-taken", MANIFEST_TEXT, files)
-                .unwrap_err()
-                .contains("declared twice")
-        );
-    }
-
-    #[test]
     fn fluids_declare_a_sprite_and_a_tint() {
         let files: &[(&str, &[u8])] = &[
             (
@@ -4894,16 +3674,12 @@ capabilities = ["registries"]
                     id: "ruby:bare".into(),
                     sprite: None,
                     tint: None,
-                    bucket_item: None,
-                    light_level: 0,
                     world: None,
                 },
                 FluidLook {
                     id: "ruby:steam".into(),
                     sprite: Some("ruby:gui/fluids/steam".into()),
                     tint: Some(4291343520),
-                    bucket_item: None,
-                    light_level: 0,
                     world: None,
                 },
             ]
@@ -4936,172 +3712,11 @@ capabilities = ["registries"]
                 id: "ruby:gems".into(),
                 title: "Ruby Gems".into(),
                 icon: "ruby:ruby".into(),
-                icon_components: None,
                 items: vec!["ruby:ruby".into(), "minecraft:diamond".into()],
-                before: None,
-                after: None,
             }]
         );
         let e = tab(r#"{"title": "Gems", "icon": "ruby", "items": []}"#).unwrap_err();
         assert!(e.contains("item ids"), "{e}");
-    }
-
-    #[test]
-    fn creative_tab_icon_stacks_and_ordering_use_namespaced_keys() {
-        let tab = |fields: &str| {
-            let json = format!(r#"{{"title":"Gems","items":[],{fields}}}"#);
-            hmod(
-                "tab-icon",
-                MANIFEST_TEXT,
-                &[("data/ruby/horizon/creative_tab/gems.json", json.as_bytes())],
-            )
-        };
-        let content = tab(
-            r#""icon":{"id":"ruby:ruby","components":{"minecraft:custom_name":{"text":"Gems"}}},"before":"other:first","after":"other:last""#,
-        )
-        .unwrap();
-        let tab_info = &content.creative_tabs[0];
-        assert_eq!(tab_info.icon, "ruby:ruby");
-        assert_eq!(
-            tab_info
-                .icon_components
-                .as_ref()
-                .and_then(|components| components.get("minecraft:custom_name")),
-            Some(&horizon_core::nbt::Tag::Compound(BTreeMap::from([(
-                "text".into(),
-                horizon_core::nbt::Tag::String("Gems".into()),
-            )])))
-        );
-        assert_eq!(tab_info.before.as_deref(), Some("other:first"));
-        assert_eq!(tab_info.after.as_deref(), Some("other:last"));
-
-        for (fields, error) in [
-            (r#""icon":{"id":"not namespaced"}"#, "icon.id"),
-            (
-                r#""icon":{"id":"ruby:ruby","components":{"custom_name":"Gems"}}"#,
-                "component \"custom_name\"",
-            ),
-            (r#""icon":"ruby:ruby","before":"Bad:tab""#, "before"),
-            (r#""icon":"ruby:ruby","after":"minecraft:search""#, "after"),
-            (r#""icon":"ruby:ruby","after":"ruby:missing""#, "undeclared"),
-        ] {
-            assert!(tab(fields).unwrap_err().contains(error), "{fields}");
-        }
-    }
-
-    #[test]
-    fn creative_tab_ordering_rejects_a_cycle_within_a_package() {
-        let files: &[(&str, &[u8])] = &[
-            (
-                "data/ruby/horizon/creative_tab/a.json",
-                br#"{"title":"A","icon":"ruby:ruby","items":[],"before":"ruby:b"}"#,
-            ),
-            (
-                "data/ruby/horizon/creative_tab/b.json",
-                br#"{"title":"B","icon":"ruby:ruby","items":[],"before":"ruby:a"}"#,
-            ),
-        ];
-        let error = hmod("tab-cycle", MANIFEST_TEXT, files).unwrap_err();
-        assert!(error.contains("ordering cycle"), "{error}");
-        assert!(
-            error.contains("ruby:a") && error.contains("ruby:b"),
-            "{error}"
-        );
-    }
-
-    /// An archive entry is checked under the name every reader sees: one with `\`, a leading
-    /// `/` or an empty part refuses the archive, even beside valid files, as the resource
-    /// loader would read `data\minecraft\...` as `data/minecraft/...`.
-    #[test]
-    fn an_archive_entry_with_another_separator_is_refused() {
-        use std::io::Write;
-
-        let read = |name: &str, extra: &str| {
-            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-            let options = zip::write::SimpleFileOptions::default();
-            let entries: [(&str, &[u8]); 3] = [
-                ("horizon-mod.toml", MANIFEST_TEXT.as_bytes()),
-                ("data/ruby/horizon/block/ruby_block.json", BLOCK),
-                (extra, b"{}"),
-            ];
-            for (entry, bytes) in entries {
-                zip.start_file(entry, options).unwrap();
-                zip.write_all(bytes).unwrap();
-            }
-            let dir = scratch(name);
-            let path = dir.join("m.hmod");
-            std::fs::write(&path, zip.finish().unwrap().into_inner()).unwrap();
-            let manifest = Manifest::parse(MANIFEST_TEXT).unwrap();
-            let package = Package::read(&path).map(|_| ());
-            let content = Content::read(&path, &manifest).map(|_| ());
-            std::fs::remove_dir_all(&dir).unwrap();
-            (package, content)
-        };
-        let (package, content) = read(
-            "plain-entry",
-            "data/minecraft/tags/block/mineable/pickaxe.json",
-        );
-        assert!(
-            package.is_ok() && content.is_ok(),
-            "{package:?} {content:?}"
-        );
-        for bad in [
-            "data\\minecraft\\tags\\block\\mineable\\pickaxe.json",
-            "data/minecraft\\recipe/stone.json",
-            "/data/ruby/a.json",
-            "data//ruby/a.json",
-        ] {
-            let (package, content) = read("alias-entry", bad);
-            for e in [package.unwrap_err(), content.unwrap_err()] {
-                assert!(e.contains("invalid package path"), "{bad}: {e}");
-            }
-        }
-    }
-
-    #[test]
-    fn adds_villager_work_blocks_but_nothing_else_of_horizon() {
-        let farmer = br#"{"values": ["ruby:ruby_block"]}"#;
-        let files: &[(&str, &[u8])] = &[
-            ("data/ruby/horizon/block/ruby_block.json", BLOCK),
-            (
-                "data/horizon/tags/block/villager_secondary_poi/farmer.json",
-                farmer,
-            ),
-            ("data/horizon/tags/block/golem_heads.json", farmer),
-        ];
-        let content = hmod("villager-poi", MANIFEST_TEXT, files).unwrap();
-        assert_eq!(content.files.len(), 3);
-        for name in [
-            "data/horizon/tags/block/other.json",
-            "data/horizon/tags/item/golem_heads.json",
-            "assets/horizon/tags/block/golem_heads.json",
-            "data/horizon/tags/item/villager_secondary_poi/farmer.json",
-            "data/horizon/recipe/stone.json",
-            "assets/horizon/tags/block/villager_secondary_poi/farmer.json",
-            "data/horizon/tags/block/villager_secondary_poi/nested/farmer.json",
-            "data/horizon/tags/block/villager_secondary_poi/farmer.txt",
-            "data/horizon/tags/block/villager_secondary_poi/farmer.json.",
-            "data/horizon/tags/block/villager_secondary_poi/.json",
-            "data/horizon/tags/block/villager_secondary_poi/far.mer.json",
-        ] {
-            let e = hmod("horizon-ns", MANIFEST_TEXT, &[(name, farmer)]).unwrap_err();
-            // `farmer.json.` is already refused as a path part ending in a dot.
-            let expected = if name.ends_with("farmer.json.") {
-                "not a plain"
-            } else {
-                "own namespaces"
-            };
-            assert!(e.contains(expected), "{name}: {e}");
-        }
-        // A mod can't take the game's namespace as its id to step past the fence.
-        let as_horizon = MANIFEST_TEXT.replacen("id = \"ruby\"", "id = \"horizon\"", 1);
-        let e = hmod(
-            "horizon-id",
-            &as_horizon,
-            &[("data/horizon/recipe/stone.json", b"{}")],
-        )
-        .unwrap_err();
-        assert!(e.contains("no mod may claim"), "{e}");
     }
 
     #[test]
@@ -5153,14 +3768,6 @@ capabilities = ["registries"]
             )],
         );
         assert!(e.contains("push_reaction"), "{e}");
-        let e = refused(
-            "instrument",
-            &[(
-                "data/ruby/horizon/block/a.json",
-                br#"{"template":"minecraft:stone","properties":{"instrument":"KAZOO"}}"#,
-            )],
-        );
-        assert!(e.contains("instrument") && e.contains("KAZOO"), "{e}");
         refused("shape-reversed", &[("data/ruby/horizon/block/a.json", br#"{"template":"minecraft:stone","shapes":{"properties":["axis"],"values":{"x":[[1,0,0,0,1,1]]}}}"#)]);
         refused("shape-malformed", &[("data/ruby/horizon/block/a.json", br#"{"template":"minecraft:stone","shapes":{"properties":["axis"],"values":{"x":[[0,0,0,1,1]]}}}"#)]);
         refused(
@@ -5345,20 +3952,7 @@ capabilities = ["registries"]
     fn paths_are_plain() {
         assert!(check_path("assets/ruby/textures/block/ruby_block.png").is_ok());
         assert!(check_path("data/ruby/loot_table/blocks/a.json").is_ok());
-        for near in ["console.json", "com0.json", "lpt10.json", "nul_block.json"] {
-            assert!(
-                check_path(&format!("data/ruby/recipe/{near}")).is_ok(),
-                "{near}"
-            );
-        }
-        // 255 bytes is the longest file name the common file systems take.
-        assert!(check_path(&format!("data/ruby/{}.json", "a".repeat(250))).is_ok());
-        assert!(check_path(&format!("data/ruby/{}.json", "a".repeat(251))).is_err());
         for bad in [
-            "data/ruby/recipe/nul.json",
-            "data/ruby/recipe/com1.json",
-            "assets/ruby/aux/a.png",
-            "data/ruby/recipe/lpt9.tar.json",
             "assets/ruby",
             "assets/../x/y",
             "assets/ruby//a",
@@ -5367,303 +3961,11 @@ capabilities = ["registries"]
             "/assets/ruby/a",
             "other/ruby/a",
             "assets\\ruby\\a",
-            "data/ruby/a.",
-            "data/ruby./a",
-            "assets/ruby/a./b",
         ] {
             assert!(check_path(bad).is_err(), "{bad}");
         }
     }
 }
-
-#[cfg(test)]
-mod large_content_tests {
-    use super::*;
-    use crate::manifest::{Manifest, Package, Rules};
-
-    fn manifest() -> Manifest {
-        Manifest::parse_with(
-            r#"
-id = "bigmod"
-name = "Big Mod"
-version = "0.1.0"
-api = "0.2"
-side = "both"
-capabilities = ["registries"]
-"#,
-            Rules::Current,
-        )
-        .unwrap()
-    }
-
-    fn write_marker(root: &Path) {
-        let path = root.join("data/bigmod/horizon/item/marker.json");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, br#"{"template":"minecraft:paper"}"#).unwrap();
-    }
-
-    fn write_fillers(root: &Path, count: usize) {
-        let dir = root.join("assets/bigmod/filler");
-        std::fs::create_dir_all(&dir).unwrap();
-        for i in 0..count {
-            std::fs::write(dir.join(format!("{i}.txt")), b"").unwrap();
-        }
-    }
-
-    fn make_folder(name: &str, fillers: usize) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "horizon-bigmod-{}-{}-{name}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        write_marker(&dir);
-        write_fillers(&dir, fillers);
-        dir
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn folder_content_over_65536_files_loads() {
-        let dir = make_folder("folder-70k", 70_000);
-        let content = Content::read(&dir, &manifest()).unwrap();
-        assert!(
-            content
-                .files
-                .iter()
-                .any(|f| f == "data/bigmod/horizon/item/marker.json")
-        );
-        assert!(
-            content
-                .files
-                .iter()
-                .any(|f| f == "assets/bigmod/filler/69999.txt")
-        );
-        assert!(content.files.len() >= 70_001);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn hmod_content_over_65536_files_loads() {
-        let dir = make_folder("hmod-70k", 70_000);
-        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
-        for entry in walkdir(&dir) {
-            let rel = entry
-                .strip_prefix(&dir)
-                .unwrap()
-                .to_string_lossy()
-                .replace('\\', "/");
-            files.push((rel, std::fs::read(&entry).unwrap()));
-        }
-        let manifest_text = r#"
-id = "bigmod"
-name = "Big Mod"
-version = "0.1.0"
-api = "0.2"
-side = "both"
-capabilities = ["registries"]
-"#;
-        let bytes = Package::write_files(
-            manifest_text,
-            &files
-                .iter()
-                .map(|(n, b)| (n.as_str(), b.as_slice()))
-                .collect::<Vec<_>>(),
-        )
-        .unwrap();
-        let out = std::env::temp_dir().join(format!("horizon-bigmod-{}.hmod", std::process::id()));
-        std::fs::write(&out, &bytes).unwrap();
-        let pkg = Package::read(&out).unwrap();
-        let content = Content::read(&out, &pkg.manifest).unwrap();
-        assert!(
-            content
-                .files
-                .iter()
-                .any(|f| f == "data/bigmod/horizon/item/marker.json")
-        );
-        assert_eq!(content.items.len(), 1);
-        assert_eq!(content.items[0].id, "bigmod:marker");
-        let _ = std::fs::remove_dir_all(dir);
-        let _ = std::fs::remove_file(out);
-    }
-
-    fn walkdir(dir: &Path) -> Vec<PathBuf> {
-        let mut out = Vec::new();
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            let meta = std::fs::symlink_metadata(&path).unwrap();
-            if meta.is_dir() {
-                out.extend(walkdir(&path));
-            } else if meta.is_file() {
-                out.push(path);
-            }
-        }
-        out
-    }
-
-    #[test]
-    fn content_file_limit_parse_fallbacks() {
-        assert_eq!(parse_max_files(None), MAX_FILES);
-        assert_eq!(parse_max_files(Some("200001")), 200001);
-        assert_eq!(parse_max_files(Some("0")), MAX_FILES);
-        assert_eq!(parse_max_files(Some("nope")), MAX_FILES);
-    }
-
-    /// Invoked in a separate process by `content_file_limit_boundary_is_enforced`
-    /// with `HORIZON_MAX_CONTENT_FILES` set only for the child; reports each
-    /// enforcement path's verdict on stderr as `PROBE folder=.. package=.. content=..`.
-    #[test]
-    fn content_file_limit_child_probe() {
-        let Some(dir) = std::env::var_os("HORIZON_CONTENT_LIMIT_PROBE_DIR") else {
-            return;
-        };
-        let dir = PathBuf::from(dir);
-        let fillers: usize = std::env::var("HORIZON_CONTENT_LIMIT_PROBE_FILLERS")
-            .unwrap()
-            .parse()
-            .unwrap();
-        write_marker(&dir);
-        write_fillers(&dir, fillers);
-        let verdict = |r: &Result<(), String>| if r.is_ok() { "ok" } else { "err" };
-        let folder = Content::read(&dir, &manifest()).map(|_| ());
-        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
-        for entry in walkdir(&dir) {
-            let rel = entry
-                .strip_prefix(&dir)
-                .unwrap()
-                .to_string_lossy()
-                .replace('\\', "/");
-            files.push((rel, std::fs::read(&entry).unwrap()));
-        }
-        // Build the zip directly: Package::write_files self-validates and would
-        // refuse the over-cap archive before Package::read ever sees it.
-        let manifest_text = r#"
-id = "bigmod"
-name = "Big Mod"
-version = "0.1.0"
-api = "0.2"
-side = "both"
-capabilities = ["registries"]
-"#;
-        let bytes = {
-            use std::io::Write;
-            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-            let options = zip::write::SimpleFileOptions::default();
-            zip.start_file(crate::manifest::MANIFEST, options).unwrap();
-            zip.write_all(manifest_text.as_bytes()).unwrap();
-            for (name, data) in &files {
-                zip.start_file(name.as_str(), options).unwrap();
-                zip.write_all(data).unwrap();
-            }
-            zip.finish().unwrap().into_inner()
-        };
-        let out = dir.with_extension("hmod");
-        std::fs::write(&out, &bytes).unwrap();
-        let fallback = manifest();
-        let (package, content) = match Package::read(&out) {
-            Ok(pkg) => {
-                let content = Content::read(&out, &pkg.manifest).map(|_| ());
-                (Ok(()), content)
-            }
-            Err(e) => (Err(e), Content::read(&out, &fallback).map(|_| ())),
-        };
-        eprintln!(
-            "PROBE folder={} package={} content={}",
-            verdict(&folder),
-            verdict(&package),
-            verdict(&content)
-        );
-        let _ = std::fs::remove_file(out);
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn content_file_limit_boundary_is_enforced() {
-        // Cap 2: marker + 1 filler is exactly the cap (accept); +2 fillers is
-        // cap plus one (reject), through folder loading, archive loading and
-        // package validation, each in a subprocess with its own env override.
-        for (fillers, expected) in [(1usize, "ok"), (2, "err")] {
-            let dir = make_folder("limit-boundary", 0);
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--include-ignored",
-                    "--exact",
-                    "content::large_content_tests::content_file_limit_child_probe",
-                    "--nocapture",
-                ])
-                .env(MAX_FILES_ENV, "2")
-                .env("HORIZON_CONTENT_LIMIT_PROBE_DIR", &dir)
-                .env("HORIZON_CONTENT_LIMIT_PROBE_FILLERS", fillers.to_string())
-                .stdin(std::process::Stdio::null())
-                .output()
-                .unwrap();
-            let text = format!(
-                "{}{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert!(output.status.success(), "{text}");
-            let probe = format!("PROBE folder={expected} package={expected} content={expected}");
-            assert!(text.contains(&probe), "fillers={fillers}: {text}");
-            let _ = std::fs::remove_dir_all(dir);
-        }
-    }
-
-    #[test]
-    fn duplicate_and_invalid_paths_still_rejected() {
-        let dir = make_folder("invalid", 0);
-        std::fs::write(dir.join("assets/bigmod/BadName.txt"), b"").unwrap();
-        let err = Content::read(&dir, &manifest()).unwrap_err();
-        assert!(err.contains("not a plain assets/ or data/ path") || err.contains("rename it"));
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn oversized_file_still_rejected() {
-        let dir = make_folder("oversized", 0);
-        let path = dir.join("assets/bigmod/big.bin");
-        let f = std::fs::File::create(&path).unwrap();
-        f.set_len(MAX_FILE + 1).unwrap();
-        let err = Content::read(&dir, &manifest()).unwrap_err();
-        assert!(err.contains("is over"));
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn total_size_still_rejected() {
-        // MAX_TOTAL is 512MiB; create files whose declared sizes exceed it by using sparse? set_len works.
-        let dir = make_folder("total", 0);
-        for i in 0..33 {
-            let p = dir.join(format!("assets/bigmod/filler/{i}.bin"));
-            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-            let f = std::fs::File::create(&p).unwrap();
-            f.set_len(16 * 1024 * 1024).unwrap(); // 16MiB each, 33 files = 528MiB
-        }
-        let err = Content::read(&dir, &manifest()).unwrap_err();
-        assert!(err.contains("content is over") || err.contains("is over"));
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn perf_scan_100k_files() {
-        let dir = make_folder("perf-100k", 100_000);
-        let start = std::time::Instant::now();
-        let content = Content::read(&dir, &manifest()).unwrap();
-        let elapsed = start.elapsed();
-        eprintln!("scanned {} files in {:?}", content.files.len(), elapsed);
-        assert!(content.files.len() >= 100_001);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-}
-
-#[cfg(test)]
-mod waterlogged_tests;
 
 #[cfg(test)]
 mod context_shape_tests {
@@ -5706,84 +4008,6 @@ mod context_shape_tests {
         block.collision_context_shapes.clear();
         block.interaction_shapes = Some(bad);
         assert!(check_block(&block).is_err());
-    }
-
-    #[test]
-    fn block_file_parses_scaffolding_collision_flag() {
-        let plain: BlockFile =
-            serde_json::from_str(r#"{"template":"minecraft:iron_block"}"#).unwrap();
-        assert!(!plain.scaffolding_collision);
-        let scaffold: BlockFile = serde_json::from_str(
-            r#"{"template":"minecraft:iron_block","scaffolding_collision":true}"#,
-        )
-        .unwrap();
-        assert!(scaffold.scaffolding_collision);
-    }
-
-    #[test]
-    fn block_file_use_block_description_prefix_defaults_true_and_requires_item() {
-        let plain: BlockFile =
-            serde_json::from_str(r#"{"template":"minecraft:iron_block"}"#).unwrap();
-        assert!(plain.use_block_description_prefix);
-        let own: BlockFile = serde_json::from_str(
-            r#"{"template":"minecraft:iron_block","use_block_description_prefix":false}"#,
-        )
-        .unwrap();
-        assert!(!own.use_block_description_prefix);
-        let invalid = Block {
-            id: "bridges:oak/log_bridge".into(),
-            template: "minecraft:iron_block".into(),
-            item: false,
-            own_item_name: true,
-            ..Default::default()
-        };
-        assert!(
-            check_block(&invalid)
-                .unwrap_err()
-                .contains("no item to name")
-        );
-    }
-
-    #[test]
-    fn block_file_parses_and_validates_suspicious_stew_effects() {
-        let plain: BlockFile = serde_json::from_str(r#"{"template":"minecraft:poppy"}"#).unwrap();
-        assert!(plain.suspicious_stew_effects.is_empty());
-
-        let flower: BlockFile = serde_json::from_str(
-            r#"{"template":"minecraft:poppy","suspicious_stew_effects":[{"id":"minecraft:night_vision","duration":100},{"id":"glowing"}]}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            flower.suspicious_stew_effects,
-            vec![
-                SuspiciousStewEffect {
-                    id: "minecraft:night_vision".into(),
-                    duration: 100,
-                },
-                SuspiciousStewEffect {
-                    id: "glowing".into(),
-                    duration: DEFAULT_SUSPICIOUS_STEW_DURATION,
-                },
-            ]
-        );
-
-        let mut block = Block {
-            id: "test:bad_flower".into(),
-            template: "minecraft:poppy".into(),
-            suspicious_stew_effects: vec![SuspiciousStewEffect {
-                id: "BAD:ID".into(),
-                duration: 160,
-            }],
-            ..Default::default()
-        };
-        assert!(check_block(&block).is_err());
-
-        block.suspicious_stew_effects = flower.suspicious_stew_effects;
-        assert!(check_block(&block).is_ok());
-        for duration in [0, -1] {
-            block.suspicious_stew_effects[0].duration = duration;
-            assert!(check_block(&block).unwrap_err().contains("duration"));
-        }
     }
 }
 

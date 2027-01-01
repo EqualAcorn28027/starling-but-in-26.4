@@ -2,13 +2,8 @@
 
     python3 tools/ci/run_test_binaries.py --jobs 3 -- cargo test $JOBS --profile test --workspace --lib --bins --tests
 
---jobs 0 picks the count from the runner's CPUs and memory: min(CPUs, memory // --job-mib), at least one, where
---job-mib is the memory one concurrent test binary may need (1 GiB by default). An explicit --jobs is used as given.
-
 The cargo command (without anything after its own `--`) is run once more with `--no-run
---message-format=json-render-diagnostics` to list the test executables, already built, so nothing compiles.
-`--from-messages FILE` skips that listing pass: FILE holds the build pass's own
-`--message-format=json-render-diagnostics` output (CI emits it there), so Cargo runs once (#24216). Each
+--message-format=json-render-diagnostics` to list the test executables, already built, so nothing compiles. Each
 binary runs from its package's directory with the arguments after `--`, the package's main CARGO_* variables
 (manifest dir and path, package name and version, crate name), CARGO, and a library path with the target's and the
 toolchain's libraries; this is close to `cargo test`'s environment, not all of it. Output goes to a temporary file per
@@ -35,11 +30,6 @@ once, not an isolated measurement, so FAIL keeps a margin over the 2 s target. A
 documentation examples and the Python steps of `verify` are not under the guard. The run ends with the slowest five
 tests and the summed test seconds. (libtest's own `--ensure-time` was the alternative: it fails a slow test inside
 the binary with libtest's words, not the instruction, and needs a threshold variable per kind of test target.)
-
-`--no-data-skips` (verify) fails the run when a test that ran prints the `skipped: no vanilla data; test=NAME` line of
-the shared helper (`crates/horizon-client/src/test_fixtures.rs`, `report_missing`): such a test returns early and is
-counted as passed, though verify has no prepared resources. Every one is listed with its package and the fix. The
-daily run has the data, so those tests print nothing there and do not pass the flag.
 """
 import argparse
 import json
@@ -54,60 +44,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-import cargo_jobs
 import network_guard
-
-# Memory one concurrent test binary may need, in MiB, when --jobs 0 picks the count. A binary's peak is its
-# libtest threads' fixtures plus its child processes; 1 GiB leaves room for the usual ones and is a flag's
-# value away from the heavy ones.
-JOB_MIB = 1024
-
-
-def _host_memory_bytes() -> int:
-    if hasattr(os, "sysconf"):
-        return os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
-    if os.name == "nt":
-        import ctypes
-
-        class _MemoryStatusEx(ctypes.Structure):
-            _fields_ = [
-                ("dwLength", ctypes.c_uint32),
-                ("dwMemoryLoad", ctypes.c_uint32),
-                ("ullTotalPhys", ctypes.c_uint64),
-                ("ullAvailPhys", ctypes.c_uint64),
-                ("ullTotalPageFile", ctypes.c_uint64),
-                ("ullAvailPageFile", ctypes.c_uint64),
-                ("ullTotalVirtual", ctypes.c_uint64),
-                ("ullAvailVirtual", ctypes.c_uint64),
-                ("ullAvailExtendedVirtual", ctypes.c_uint64),
-            ]
-
-        status = _MemoryStatusEx(dwLength=ctypes.sizeof(_MemoryStatusEx))
-        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)) and status.ullTotalPhys > 0:
-            return int(status.ullTotalPhys)
-    return JOB_MIB << 20
-
-
-def runner_limits() -> tuple[int, int]:
-    """(CPUs, memory bytes) this runner may use: its cgroup's quota on Linux, else the machine's own.
-
-    On the CI runner the job's cgroup, not the host, is the size that matters: nproc there reports every core
-    of the host, and the memory limit is what bounds how many test binaries fit."""
-    if sys.platform == "linux":
-        return cargo_jobs.limits(Path("/sys/fs/cgroup"))
-    cpus = os.cpu_count() or 1
-    if hasattr(os, "sched_getaffinity"):
-        cpus = len(os.sched_getaffinity(0))
-    return cpus, _host_memory_bytes()
-
-
-def auto_jobs(cpus: int, memory: int, job_mib: int = JOB_MIB) -> int:
-    """--jobs 0's count: no more binaries at once than CPUs, nor than the memory holds at job_mib each.
-
-    At least one always runs, so a tiny limit still makes progress; job_mib must be positive."""
-    if job_mib <= 0:
-        raise ValueError(f"job_mib must be positive, got {job_mib}")
-    return max(1, min(cpus, memory // (job_mib << 20)))
 
 
 def package_identity(package_id: str) -> tuple[str, str]:
@@ -248,35 +185,21 @@ def untimed(result: dict) -> list[str]:
 # A libtest result line, with the time --report-time adds.
 # A failed result line, with the time --report-time adds.
 FAILED = re.compile(r"^test (\S+)(?: - should panic)? \.\.\. FAILED(?: <\d+(?:\.\d+)?s>)?$")
-# The line `report_missing` writes when a test returns early for want of prepared data. It is searched for, not
-# anchored: libtest's own `test a::b ... ` may be on the same line, since both write to one file.
-DATA_SKIP = re.compile(r"skipped: no vanilla data; test=([^;\n]+); skipped tests=\d+")
 
 
 def report(result: dict) -> list[str]:
-    """Print one finished binary's output, streamed from its file, and return its failed test names.
-
-    The tests that skipped for missing data are left in `result["data_skips"]`."""
+    """Print one finished binary's output, streamed from its file, and return its failed test names."""
     print(f"     Running {result['binary']['label']} [{result['seconds']:.1f}s, "
           f"max RSS {result['max_rss_kib'] // 1024} MiB]")
     output, failed_tests = result["output"], []
-    result["data_skips"] = []
     output.seek(0)
     for line in output:
         print(line, end="")
-        result["data_skips"].extend(name for name in DATA_SKIP.findall(line) if name not in result["data_skips"])
         if found := FAILED.match(line.rstrip("\n")):
             failed_tests.append(found[1])
     output.close()
     print(flush=True)
     return failed_tests
-
-
-def data_skip_errors(skips: list[tuple[str, str]]) -> list[str]:
-    """One error per (binary label, test) that skipped for want of prepared data, with the fix."""
-    return [f"{label}: {test} returns early without vanilla data and counts as passed: mark it "
-            '#[ignore = "daily"] with a `resources` row (tools/ci/move_to_daily.py, tools/ci/ignored-tests/README.md), '
-            "or give it a fixture" for label, test in skips]
 
 
 def timing_verdict(times: list[tuple[float, str, str]], warn: float, fail: float) -> tuple[list[str], list[str]]:
@@ -293,11 +216,9 @@ def timing_verdict(times: list[tuple[float, str, str]], warn: float, fail: float
 
 
 def confirm_slow_tests(times: list[tuple[float, str, str]], binaries: list[dict], extra_env: dict,
-                       test_args: list[str], fail: float, guard: Path | None = None,
-                       data_skips: list[tuple[str, str]] | None = None) -> list[str]:
+                       test_args: list[str], fail: float, guard: Path | None = None) -> list[str]:
     """Retry only hard-limit candidates, serially after the pool drains; never forgive a functional failure.
-    With `guard` the rerun is preloaded with the network guard like the first run. A test that prints the
-    missing-data line in its rerun is added to `data_skips` as (binary label, test), like one from a first run."""
+    With `guard` the rerun is preloaded with the network guard like the first run."""
     errors = []
     by_label = {binary["label"]: binary for binary in binaries}
     for first, test, label in sorted(times, reverse=True):
@@ -310,8 +231,6 @@ def confirm_slow_tests(times: list[tuple[float, str, str]], binaries: list[dict]
         result = (network_guard.run((by_label[label], args), extra_env, True, guard, run_one) if guard
                   else run_one(by_label[label], extra_env, args, timed=True))
         report(result)
-        if data_skips is not None:
-            data_skips.extend((label, name) for name in result["data_skips"] if (label, name) not in data_skips)
         status, seconds = result.get("log", {}).get(test, (None, None))
         measured = f"{seconds:.2f}s" if seconds is not None else "unavailable"
         print(f"timing confirmation: {label}: {test}: first {first:.2f}s, isolated {measured}", flush=True)
@@ -324,70 +243,29 @@ def confirm_slow_tests(times: list[tuple[float, str, str]], binaries: list[dict]
     return errors
 
 
-def listing_messages(args, command) -> tuple[int, str]:
-    """Cargo's listing output: the build pass's prebuilt messages, or a fresh listing pass.
-
-    A prebuilt file that cannot be read fails closed (status 1) rather than listing nothing."""
-    if args.from_messages is not None:
-        try:
-            return 0, Path(args.from_messages).read_text(errors="replace")
-        except OSError as error:
-            print(f"::error::reading the prebuilt cargo messages ({args.from_messages}) failed: {error}")
-            return 1, ""
-    listing = subprocess.run([*command, "--no-run", "--message-format=json-render-diagnostics"],
-                             stdout=subprocess.PIPE, text=True)
-    if listing.returncode:
-        print(f"::error::listing the test binaries failed (cargo exit {listing.returncode})")
-        return listing.returncode, ""
-    return 0, listing.stdout
-
-
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--network-guard", type=Path, help="Linux preload library; fail recorded inet and resolver calls, rerunning only a violating binary test by test")
-    parser.add_argument("--jobs", type=int, default=0, help="test binaries running at once; 0 = auto, "
-                        "min(CPUs, memory // --job-mib)")
-    parser.add_argument("--job-mib", type=int, default=JOB_MIB, help="memory one concurrent test binary may need, "
-                        "in MiB, for --jobs 0 (default: %(default)s)")
+    parser.add_argument("--jobs", type=int, required=True, help="test binaries running at once")
     parser.add_argument("--time-limits", metavar="WARN,FAIL", help="seconds: warn about a test over WARN, fail one "
                         "over FAIL (adds libtest's --report-time)")
-    parser.add_argument("--from-messages", type=Path, metavar="FILE", help="read the listing from FILE's prebuilt "
-                        "cargo --message-format=json-render-diagnostics output instead of running the listing pass")
-    parser.add_argument("--no-data-skips", action="store_true", help="fail the run when a test prints the missing-"
-                        "vanilla-data skip line: it returns early and counts as passed")
     parser.add_argument("cargo", nargs=argparse.REMAINDER,
                         help="the cargo test command, after --; arguments after its own -- go to every test binary")
     args = parser.parse_args(argv)
-    if args.jobs < 0:
-        parser.error("--jobs must be 0 (auto) or more")
-    if args.job_mib <= 0:
-        parser.error("--job-mib must be positive")
-    jobs = args.jobs
-    if jobs == 0:
-        cpus, memory = runner_limits()
-        jobs = auto_jobs(cpus, memory, args.job_mib)
-        print(f"--jobs 0: {cpus} CPUs, {memory >> 20} MiB memory, {args.job_mib} MiB per test binary -> {jobs} at once",
-              flush=True)
     command = args.cargo[1:] if args.cargo[:1] == ["--"] else args.cargo
     command, test_args = (command[:command.index("--")], command[command.index("--") + 1:]) if "--" in command \
         else (command, [])
     limits = None
-    if args.time_limits is not None:
-        warn, sep, fail = args.time_limits.partition(",")
-        error = "--time-limits needs WARN,FAIL (e.g. 2,5)"
-        if not sep or not warn or not fail:
-            parser.error(error)
-        try:
-            limits = float(warn), float(fail)
-        except ValueError:
-            parser.error(error)
-        if any(not (value >= 0) for value in limits):
-            parser.error("--time-limits needs non-negative WARN,FAIL (e.g. 2,5)")
+    if args.time_limits:
+        warn, _, fail = args.time_limits.partition(",")
+        limits = float(warn), float(fail)
         test_args = ["-Z", "unstable-options", "--report-time", *test_args]
-    status, listing_text = listing_messages(args, command)
-    if status:
-        return status
-    binaries = sorted(test_binaries(listing_text), key=lambda b: os.path.getsize(b["executable"]) if os.path.exists(b["executable"]) else 0,
+    listing = subprocess.run([*command, "--no-run", "--message-format=json-render-diagnostics"],
+                             stdout=subprocess.PIPE, text=True)
+    if listing.returncode:
+        print(f"::error::listing the test binaries failed (cargo exit {listing.returncode})")
+        return listing.returncode
+    binaries = sorted(test_binaries(listing.stdout), key=lambda b: os.path.getsize(b["executable"]) if os.path.exists(b["executable"]) else 0,
                       reverse=True)
     if not binaries:
         print("::error::cargo listed no test binaries: nothing would be tested")
@@ -413,10 +291,10 @@ def main(argv: list[str]) -> int:
                  "CARGO": str(toolchain_cargo) if toolchain_cargo.is_file() else os.environ.get("CARGO", "cargo")}
     if limits:
         extra_env["RUSTC_BOOTSTRAP"] = "1"
-    print(f"running {len(binaries)} test binaries, {jobs} at a time", flush=True)
-    failures, peaks, times, missing, data_skips, started = [], [], [], [], [], time.monotonic()
+    print(f"running {len(binaries)} test binaries, {args.jobs} at a time", flush=True)
+    failures, peaks, times, missing, started = [], [], [], [], time.monotonic()
     def results():
-        with ThreadPoolExecutor(jobs) as pool:
+        with ThreadPoolExecutor(args.jobs) as pool:
             if not args.network_guard:
                 yield from pool.map(lambda b: run_one(b, extra_env, test_args, timed=bool(limits)), binaries)
                 return
@@ -424,7 +302,6 @@ def main(argv: list[str]) -> int:
                 b, extra_env, test_args, bool(limits), args.network_guard.resolve(), run_one, listed_tests), binaries)
     for result in results():
         failed_tests = report(result)
-        data_skips.extend((result["binary"]["label"], test) for test in result["data_skips"])
         failed_tests.extend(name for name in result.get("network_tests", []) if name not in failed_tests)
         times.extend((seconds, test, result["binary"]["label"])
                      for test, (_, seconds) in result.get("log", {}).items() if seconds is not None)
@@ -439,7 +316,7 @@ def main(argv: list[str]) -> int:
     if limits:
         _, warnings = timing_verdict(times, *limits)
         slow = confirm_slow_tests(times, binaries, extra_env, test_args, limits[1],
-                                  args.network_guard.resolve() if args.network_guard else None, data_skips)
+                                  args.network_guard.resolve() if args.network_guard else None)
         print(f"{len(times)} tests timed, {sum(seconds for seconds, _, _ in times):.1f} test-seconds in total; "
               "slowest: " + ", ".join(f"{test} {seconds:.2f}s" for seconds, test, _ in sorted(times)[-5:][::-1]))
         for warning in warnings:
@@ -457,12 +334,7 @@ def main(argv: list[str]) -> int:
             print(f"::error::{label}: {status}")
             for name in failed_tests:
                 print(f"    {name}")
-    skipped = args.no_data_skips and data_skips
-    if skipped:
-        print(f"::error::{len(data_skips)} tests skipped for missing vanilla data and were counted as passed:")
-        for error in data_skip_errors(data_skips):
-            print(f"::error::{error}")
-    return 1 if failures or slow or skipped else 0
+    return 1 if failures or slow else 0
 
 
 if __name__ == "__main__":

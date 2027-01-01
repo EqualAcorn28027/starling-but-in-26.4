@@ -26,7 +26,6 @@ INPUTS = ROOT / "crates/horizon-mod-package/src/sdk/inputs.json"
 KINDS = {
     "surface": "The stable surface: everything an API-only mod can name, each item with its fingerprint "
                "([`surface.json`](02-surface.md)).",
-    "calls": "The wasm boundary used while comparing this SDK with its previous build (`calls.json`).",
     "build-data": "`points.json`, `internals.json`, `loops.json` and `functions.json`: data pinned to this build, "
                   "with no compatibility promise.",
     "api-source": "The mod API's crates with their generated code written out: what a mod project's "
@@ -70,7 +69,6 @@ RECORDS = {
     "type member": "Public field or variant of a type",
     "part": "Part kind",
     "capability": "Capability",
-    "behaviour": "Behaviour: a promise that is no type or signature",
 }
 ID_FORMS = {
     "hook": "hook:<name>",
@@ -85,7 +83,6 @@ ID_FORMS = {
     "type member": "type:<path>.<field or variant>",
     "part": "part:<kind>",
     "capability": "capability:<key>",
-    "behaviour": "behaviour:<name>",
 }
 
 
@@ -95,8 +92,6 @@ def kind_of(name):
         return BESIDE[name], None, None
     if name == "surface.json":
         return "surface", None, None
-    if name == "calls.json":
-        return "calls", None, None
     stem = name.removesuffix(".tar.xz")
     if stem in ("build-data", "api-source"):
         return stem, None, None
@@ -183,7 +178,7 @@ def export_surface(root):
     """This checkout's `surface.json`, exported by its own `horizon-stage`."""
     with tempfile.TemporaryDirectory() as folder:
         out = Path(folder) / "surface.json"
-        subprocess.run(["cargo", "run", "--quiet", "-p", "horizon-stage", "--bin", "horizon-stage", "--",
+        subprocess.run(["cargo", "run", "--quiet", "-p", "horizon-mod-api-gen", "--bin", "horizon-stage", "--",
                         "surface", str(root), str(out)],
                        cwd=root, check=True, stdout=sys.stderr)
         return json.loads(out.read_text())

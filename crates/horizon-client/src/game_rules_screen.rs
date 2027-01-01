@@ -151,8 +151,10 @@ impl RulesScreen {
         Self::build(rules, false)
     }
     fn build(rules: &GameRules, in_world: bool) -> Self {
-        // setInitialFocus: the search box.
-        let search = EditBox::new(0.0, 0.0, SEARCH_WIDTH, 15.0);
+        // setInitialFocus: the search box. On a phone the focus opens the keyboard: there it waits
+        // for a tap.
+        let mut search = EditBox::new(0.0, 0.0, SEARCH_WIDTH, 15.0);
+        search.focused = !cfg!(target_os = "android");
         let numbers = rules
             .available_rules()
             .filter(|r| matches!(r.default, Value::Int(_)))
@@ -365,6 +367,18 @@ impl RulesScreen {
     pub fn typing(&self) -> bool {
         !self.confirm && (self.search.focused || self.numbers.iter().any(|(_, b)| b.focused))
     }
+    /// The box that takes the keys, for the on-screen keyboard's editor on Android: 0 the
+    /// search, then the rules' number boxes in their order. `edit` sets it.
+    pub fn typed_box(&self) -> Option<(usize, &EditBox)> {
+        if self.confirm {
+            return None;
+        }
+        if self.search.focused {
+            return Some((0, &self.search));
+        }
+        let i = self.numbers.iter().position(|(_, b)| b.focused)?;
+        Some((i + 1, &self.numbers[i].1))
+    }
 
     /// A left click; Some when the screen closes.
     pub fn click(
@@ -403,6 +417,10 @@ impl RulesScreen {
             self.search.reset_blink();
             self.search.click(atlas, cursor.0, false, false);
             return None;
+        }
+        // On a phone a tap elsewhere lets go of the box, which closes the keyboard.
+        if cfg!(target_os = "android") {
+            self.unfocus();
         }
         let rows = self.rows();
         let i = self.hovered(rows.len(), cursor, size)?;
@@ -592,9 +610,7 @@ impl RulesScreen {
                                         narration(&r)
                                     );
                                 }
-                                let hovered = b.hovered_at(cursor)
-                                    && (HEADER..h - FOOTER).contains(&cursor.1);
-                                b.draw_hovered(batch, atlas, None, hovered);
+                                b.draw(batch, atlas, None);
                                 crate::widgets::last_narratable(|n| {
                                     *n = n
                                         .clone()
@@ -635,8 +651,7 @@ impl RulesScreen {
         );
         self.search.x = sx;
         self.search.y = sy;
-        let search_hovered = self.search.hovered_at(cursor);
-        self.search.draw_hovered(batch, atlas, None, search_hovered);
+        self.search.draw(batch, atlas, None);
         // The header's search box is added before the list.
         crate::widgets::last_narratable_at(0, |_| {});
         if self.search.value.is_empty() && !self.search.focused {
@@ -805,7 +820,7 @@ mod tests {
             max: 0,
         };
         let registry = std::sync::Arc::new(
-            crate::gamerules::RuleRegistry::with_mod_rules(&["example:machines".into()], &[rule])
+            crate::gamerules::RuleRegistry::with_bool_rules(&["example:machines".into()], &[rule])
                 .unwrap(),
         );
         let mut screen = RulesScreen::new(&GameRules::with_registry(registry, &[]));

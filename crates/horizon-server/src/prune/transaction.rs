@@ -1,7 +1,6 @@
 //! A write-ahead region transaction. Originals survive every rollback attempt; never start the game
 //! with an unfinished journal. A synced commit marker chooses the new state, otherwise recover old.
 use super::{Bits, KINDS, STAGING, stage};
-use horizon_platform::world::world_storage::PRUNE_COMPLETE;
 use serde::{Deserialize, Serialize};
 use std::{fs, io, path::Path};
 
@@ -62,7 +61,7 @@ fn flush(path: &Path) -> io::Result<()> {
 fn clean(folder: &Path) -> io::Result<()> {
     // Detach the whole journal before deleting backups: cleanup must never leave a live journal
     // with only some of its originals after an interruption.
-    let complete = folder.join(PRUNE_COMPLETE);
+    let complete = folder.join(".horizon-prune-complete");
     if complete.try_exists()? {
         fs::remove_dir_all(&complete)?;
     }
@@ -79,7 +78,7 @@ pub(super) fn recover_with(
     folder: &Path,
     checkpoint: &mut impl FnMut(&str) -> io::Result<()>,
 ) -> io::Result<()> {
-    let complete = folder.join(PRUNE_COMPLETE);
+    let complete = folder.join(".horizon-prune-complete");
     if complete.try_exists()? {
         fs::remove_dir_all(complete)?;
         sync_dir(folder)?;

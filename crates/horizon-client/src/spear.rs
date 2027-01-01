@@ -525,11 +525,11 @@ mod tests {
             prototypes: Arc::new(BTreeMap::from([
                 (
                     "minecraft:iron_spear".into(),
-                    serde_json::json!({"minecraft:kinetic_weapon": kinetic}),
+                    BTreeMap::from([("minecraft:kinetic_weapon".into(), kinetic.clone())]),
                 ),
                 (
                     "test:lance".into(),
-                    serde_json::json!({"minecraft:kinetic_weapon": kinetic}),
+                    BTreeMap::from([("minecraft:kinetic_weapon".into(), kinetic)]),
                 ),
             ])),
             ..Default::default()
@@ -681,7 +681,7 @@ mod tests {
 
     #[test]
     fn kinetic_pose_timing_uses_java_integer_arithmetic() {
-        let components = horizon_assets::item_model::Components::from_iter([(
+        let components = horizon_assets::item_model::Components::from([(
             "minecraft:kinetic_weapon".into(),
             serde_json::json!({
                 "delay_ticks": 2_147_483_647,

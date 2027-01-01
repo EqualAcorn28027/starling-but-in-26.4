@@ -30,8 +30,6 @@ const HOSTS: [&str; 4] = [
     "https://raw.githubusercontent.com/",
     "https://gitlab.com/",
 ];
-/// The host Modrinth serves exact files from, and the only one a looked-up jar is fetched from.
-pub const CDN_HOST: &str = "cdn.modrinth.com";
 /// No mod jar is this large; a bigger answer is not one.
 pub(crate) const MAX_JAR: u64 = 512 << 20;
 
@@ -99,7 +97,6 @@ pub fn fetch(
     records: &[Record],
     from: Option<&Path>,
     want: &dyn Fn(&Record) -> bool,
-    hosts: &[&str],
     log: Log,
 ) -> Result<Fetched, String> {
     let pack: Pack = read_json(&work.join("pack.json"))?;
@@ -139,7 +136,7 @@ pub fn fetch(
             }
         } else if let Some(url) = url_of(file, &cache) {
             log(format!("{}/{} {name}", i + 1, wanted.len()));
-            match download(&url, sha1, &dest, true, hosts) {
+            match download(&url, sha1, &dest, true) {
                 Ok(()) => outcome(How::Downloaded, url),
                 Err(e) => outcome(How::Failed, e),
             }
@@ -162,7 +159,7 @@ pub fn fetch(
         .filter(|(dest, _)| !dest.exists())
     {
         let checksum = format!("{url}.sha1");
-        let sha1 = crate::net::lookup_agent(&checksum)
+        let sha1 = crate::net::agent(&checksum)
             .get(&checksum)
             .set("User-Agent", modrinth::AGENT)
             .call()
@@ -179,7 +176,7 @@ pub fn fetch(
                     .as_deref()
                     .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
                     .ok_or_else(|| format!("{checksum}: no SHA-1"))?;
-                download(&url, Some(sha1), &dest, true, hosts)
+                download(&url, Some(sha1), &dest, true)
             }) {
             Ok(()) => log(format!("loader: {}", dest.display())),
             Err(e) => log(format!(
@@ -231,88 +228,38 @@ pub(crate) fn download(
     sha1: Option<&str>,
     dest: &Path,
     overwrite: bool,
-    hosts: &[&str],
 ) -> Result<(), String> {
-    let response =
-        crate::net::get_from_hosts(url, hosts)?.ok_or_else(|| format!("{url}: not found"))?;
+    let response = crate::net::get_from_hosts(
+        url,
+        &[
+            "cdn.modrinth.com",
+            "github.com",
+            "raw.githubusercontent.com",
+            "objects.githubusercontent.com",
+            "release-assets.githubusercontent.com",
+            "gitlab.com",
+            "maven.neoforged.net",
+        ],
+    )?
+    .ok_or_else(|| format!("{url}: not found"))?;
     store_download(response.into_reader(), sha1, dest, overwrite).map_err(|e| format!("{url}: {e}"))
 }
 
-/// Download exactly the manifest jar from `url`, contacting no host but `host`: a redirect to
-/// another host, to plain http or to a port is refused before it is contacted. The caller
-/// passes the host the manifest pinned, or Modrinth's CDN for a jar the
-/// manifest leaves to a lookup.
+/// Download exactly the manifest jar through the Modrinth CDN.
 pub fn download_jar(
     url: &str,
-    host: &str,
     jar: &horizon_mod_package::manifest::JarRef,
     dest: &Path,
 ) -> Result<(), String> {
-    download_jar_checked(url, host, jar, dest).map_err(String::from)
-}
-
-/// Download a jar, distinguishing failed body reads from local write errors.
-pub fn download_jar_checked(
-    url: &str,
-    host: &str,
-    jar: &horizon_mod_package::manifest::JarRef,
-    dest: &Path,
-) -> Result<(), crate::net::FetchError> {
-    use crate::net::FetchError;
-    let response = crate::net::get_from_hosts(url, &[host])?
-        .ok_or_else(|| FetchError::Failed("jar not found".into()))?;
-    struct Body<R> {
-        stream: R,
-        failed: bool,
-    }
-    impl<R: Read> Read for Body<R> {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            self.stream.read(buf).inspect_err(|error| {
-                self.failed = error.kind() != io::ErrorKind::Interrupted;
-            })
-        }
-    }
-    let mut body = Body {
-        stream: Deadline::new(response.into_reader()),
-        failed: false,
-    };
-    store::<sha2::Sha512>(&mut body, Some(jar.sha512()), dest, true, "SHA-512").map_err(|reason| {
-        if body.failed {
-            FetchError::Unavailable(reason)
-        } else {
-            FetchError::Failed(reason)
-        }
-    })
-}
-
-/// A transfer still running after this long is stopped, however slowly its server drips.
-pub(crate) const MAX_TRANSFER: std::time::Duration = std::time::Duration::from_secs(900);
-
-/// A stream that fails once its transfer has taken longer than [`MAX_TRANSFER`].
-struct Deadline<R> {
-    reader: R,
-    until: std::time::Instant,
-}
-
-impl<R: Read> Deadline<R> {
-    fn new(reader: R) -> Self {
-        Self {
-            reader,
-            until: std::time::Instant::now() + MAX_TRANSFER,
-        }
-    }
-}
-
-impl<R: Read> Read for Deadline<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if std::time::Instant::now() >= self.until {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "the download took longer than 15 minutes",
-            ));
-        }
-        self.reader.read(buf)
-    }
+    let response =
+        crate::net::get_from_hosts(url, &["cdn.modrinth.com"])?.ok_or("Modrinth jar not found")?;
+    store::<sha2::Sha512>(
+        response.into_reader(),
+        Some(jar.sha512()),
+        dest,
+        true,
+        "SHA-512",
+    )
 }
 
 /// Hash and copy a jar stream, refusing inputs larger than 512 MiB.
@@ -691,7 +638,6 @@ mod tests {
             &records,
             Some(&root.join("instance")),
             &|_| true,
-            &[],
             &|_| {},
         )
         .unwrap();
@@ -703,7 +649,7 @@ mod tests {
             b"jar b"
         );
         // A second run finds them in place.
-        let again = fetch(&work, &records, None, &|_| true, &[], &|_| {}).unwrap();
+        let again = fetch(&work, &records, None, &|_| true, &|_| {}).unwrap();
         assert_eq!(again.count(How::Present), 2);
         assert_eq!(Fetched::load(&work).count(How::Present), 2);
         fs::remove_dir_all(&root).unwrap();

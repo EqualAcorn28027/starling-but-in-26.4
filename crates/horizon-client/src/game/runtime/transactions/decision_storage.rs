@@ -66,11 +66,7 @@ impl Journal {
         #[cfg(test)]
         drop(self.after);
         for kept in self.menus.into_values() {
-            let mut inner = kept
-                .menu
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut inner = kept.menu.inner.borrow_mut();
             inner.epoch.advance();
             inner.state = kept.state;
         }

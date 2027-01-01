@@ -6,27 +6,67 @@ pub(crate) const INCLUDE: &str = "include!(concat!(env!(\"OUT_DIR\"), \"/game_mo
 
 pub(crate) fn declarations(game: &Path) -> Result<String, String> {
     horizon_game_discovery::declarations(game, &["native_hooks", "host", "creatures"])
+        .map_err(|e| format!("declarations {}: {e}", game.display()))
 }
 
-const NATIVE: &str = "include!(concat!(env!(\"OUT_DIR\"), \"/native_hook_modules.rs\"));";
-const LAN: &str = "include!(concat!(env!(\"OUT_DIR\"), \"/lan_action_modules.rs\"));";
-const HOST: &str = "include!(concat!(env!(\"OUT_DIR\"), \"/game_host_modules.rs\"));";
-
-/// Whether `source` holds an include [`expand`] replaces. Its module list comes from the folder
-/// beside the file, so such a file's items are not a function of its text alone.
-fn has_generated_include(source: &str) -> bool {
-    [INCLUDE, NATIVE, LAN, HOST]
-        .iter()
-        .any(|include| source.contains(include))
+pub(crate) fn lan_action_modules(directory: &Path) -> Result<String, String> {
+    let mut declarations = String::new();
+    for module in Catalog::modules(directory)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .chain(std::iter::once("mod".to_owned()))
+    {
+        let path = directory.join(format!("{module}.rs"));
+        if matches!(module.as_str(), "mod" | "shared") {
+            let source = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+            let file = syn::parse_file(&source).map_err(|e| e.to_string())?;
+            for item in file.items {
+                let syn::Item::Impl(item) = item else {
+                    continue;
+                };
+                let syn::Type::Path(ty) = &*item.self_ty else {
+                    continue;
+                };
+                if ty.path.segments.len() != 1 || ty.path.segments[0].ident != "Game" {
+                    continue;
+                }
+                if module == "shared"
+                    && item.items.iter().all(|member| {
+                        matches!(member, syn::ImplItem::Fn(method)
+                        if (method.sig.ident == "vehicle_has_other_viewers"
+                            || method.sig.ident.to_string().starts_with("__fnr_"))
+                            && method.sig.receiver().is_none())
+                    })
+                {
+                    continue;
+                }
+                return Err(format!(
+                    "{}: put Game methods in an action area",
+                    path.display()
+                ));
+            }
+            continue;
+        }
+        let absolute = path.canonicalize().map_err(|e| e.to_string())?;
+        declarations.push_str(&format!("#[path = {absolute:?}] mod {module};\n"));
+    }
+    Ok(declarations)
 }
 
 /// Expand the same directory-derived include before source traversal, without needing OUT_DIR.
 /// Other includes are left alone: source tools must not evaluate arbitrary build-time code.
 pub(crate) fn expand(path: &Path, source: &str) -> Result<String, String> {
-    if !has_generated_include(source) {
+    const NATIVE: &str = "include!(concat!(env!(\"OUT_DIR\"), \"/native_hook_modules.rs\"));";
+    const LAN: &str = "include!(concat!(env!(\"OUT_DIR\"), \"/lan_action_modules.rs\"));";
+    const HOST: &str = "include!(concat!(env!(\"OUT_DIR\"), \"/game_host_modules.rs\"));";
+    if !source.contains(INCLUDE)
+        && !source.contains(NATIVE)
+        && !source.contains(LAN)
+        && !source.contains(HOST)
+    {
         return Ok(source.to_owned());
     }
-    let file = syn::parse_file(source).map_err(|e| e.to_string())?;
+    let file = syn::parse_file(source).map_err(|e| format!("expand source {}: {e}", path.display()))?;
     let mut lines: Vec<_> = source.split_inclusive('\n').map(str::to_owned).collect();
     for item in file.items {
         if let syn::Item::Macro(item) = item
@@ -36,23 +76,18 @@ pub(crate) fn expand(path: &Path, source: &str) -> Result<String, String> {
             let declarations = match lines[line].trim_end_matches(['\r', '\n']) {
                 INCLUDE => declarations(&path.with_extension(""))?,
                 LAN => {
-                    let directory = path.parent().ok_or("LAN actions source has no parent")?;
-                    horizon_game_discovery::lan_action_modules(
-                        directory,
-                        Catalog::modules(directory)
-                            .map_err(|e| format!("{}: {e}", directory.display()))?,
-                    )?
+                    lan_action_modules(path.parent().ok_or("LAN actions source has no parent")?)?
                 }
                 HOST => crate::build::game_host_modules(
                     path.canonicalize()
-                        .map_err(|e| format!("{}: {e}", path.display()))?
+                        .map_err(|e| e.to_string())?
                         .ancestors()
                         .nth(6)
                         .ok_or("game host source outside the game tree")?,
                 )?,
-                NATIVE => horizon_game_discovery::native_hook_modules(
+                NATIVE => crate::build::native_hook_modules(
                     path.canonicalize()
-                        .map_err(|e| format!("{}: {e}", path.display()))?
+                        .map_err(|e| e.to_string())?
                         .ancestors()
                         .nth(6)
                         .ok_or("native hook source outside the game tree")?,
@@ -65,8 +100,8 @@ pub(crate) fn expand(path: &Path, source: &str) -> Result<String, String> {
                 .parent()
                 .ok_or("game source has no parent")?
                 .canonicalize()
-                .map_err(|e| format!("{}: {e}", path.display()))?;
-            let mut declarations = syn::parse_file(&declarations).map_err(|e| e.to_string())?;
+                .map_err(|e| e.to_string())?;
+            let mut declarations = syn::parse_file(&declarations).map_err(|e| format!("expand decls {}: {e}", path.display()))?;
             for item in &mut declarations.items {
                 let syn::Item::Mod(item) = item else { continue };
                 for attribute in &mut item.attrs {
@@ -107,11 +142,6 @@ pub fn materialize_game_modules(root: &Path) -> Result<(), String> {
 
 pub(crate) fn parse(path: &Path, source: &str) -> Result<syn::File, String> {
     syn::parse_file(&expand(path, source)?).map_err(|e| format!("{}: {e}", path.display()))
-}
-
-/// [`parse`], for a module walk.
-pub(crate) fn parse_layout(path: &Path, source: &str) -> Result<syn::File, String> {
-    parse(path, source)
 }
 
 #[cfg(test)]
@@ -196,13 +226,7 @@ mod tests {
             "impl Game<'_> { fn vehicle_has_other_viewers() {} } impl Game<'_> { fn __fnr_vehicle_has_other_viewers(f: fn()) -> bool { true } fn __fnr_get_vehicle_has_other_viewers() -> Option<fn()> { None } }", 
         )
         .unwrap();
-        assert!(
-            horizon_game_discovery::lan_action_modules(
-                &directory,
-                Catalog::modules(&directory).unwrap()
-            )
-            .is_ok()
-        );
+        assert!(lan_action_modules(&directory).is_ok());
         for file in ["shared.rs", "mod.rs"] {
             fs::write(
                 directory.join(file),
@@ -210,23 +234,15 @@ mod tests {
             )
             .unwrap();
             assert!(
-                horizon_game_discovery::lan_action_modules(
-                    &directory,
-                    Catalog::modules(&directory).unwrap()
-                )
-                .unwrap_err()
-                .contains("action area")
+                lan_action_modules(&directory)
+                    .unwrap_err()
+                    .contains("action area")
             );
             fs::write(directory.join(file), "").unwrap();
         }
         fs::remove_dir_all(directory).unwrap();
         let game = Path::new(env!("CARGO_MANIFEST_DIR")).join("../horizon-client/src/game");
-        let directory = game.join("network/lan_actions");
-        let actual = horizon_game_discovery::lan_action_modules(
-            &directory,
-            Catalog::modules(&directory).unwrap(),
-        )
-        .unwrap();
+        let actual = lan_action_modules(&game.join("network/lan_actions")).unwrap();
         assert!(!actual.contains("mod shared;"));
         assert!(actual.contains("mod packets;"));
     }

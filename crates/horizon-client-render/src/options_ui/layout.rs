@@ -21,6 +21,22 @@ impl OptionsLayout {
     }
 }
 impl OptionsUi {
+    /// The preview and the options list share the available width.
+    pub(super) fn wardrobe_columns(&self, width: f32) -> Option<(f32, f32, f32)> {
+        if self.page() != Page::Skin || !self.wardrobe_enabled {
+            return None;
+        }
+        let total = (width - 26.0).min(480.0);
+        let preview = (total * 0.33).floor();
+        Some(((width - total) / 2.0, preview, total - preview - 12.0))
+    }
+
+    pub fn wardrobe_preview_rect(&self, width: f32, height: f32) -> Option<[f32; 4]> {
+        let (left, preview, _) = self.wardrobe_columns(width)?;
+        let bottom = height - 59.0;
+        (bottom > 33.0).then_some([left, 33.0, left + preview, bottom])
+    }
+
     /// Something the page layout reads changed: make it again at the next
     /// read, once.
     pub(super) fn relayout(&mut self) {
@@ -32,20 +48,21 @@ impl OptionsUi {
     pub fn layout_changed(&mut self) {
         self.relayout();
     }
-    /// Splitscreen: the first player's sound output, from the game's every frame.
-    pub fn set_split_output(&mut self, device: &str, directional: bool) {
-        if self.split_output != device || self.split_directional != directional {
-            device.clone_into(&mut self.split_output);
-            self.split_directional = directional;
-            self.relayout();
-        }
-    }
     /// The Agent page's status lines and recording flag, from the game's
     /// poll: the page lays out again only when one of them changed.
     pub fn set_agent_status(&mut self, status: Vec<String>, recording: bool) {
         if self.agent_status != status || self.agent_recording != recording {
             self.agent_status = status;
             self.agent_recording = recording;
+            self.relayout();
+        }
+    }
+    /// The calibration page's lines and buttons, from the game while it shows: the page lays out
+    /// again only when one of them changed, so a tap lands on the buttons it shows.
+    pub fn set_calibrate(&mut self, notes: Vec<String>, buttons: Vec<String>) {
+        if self.calibrate_notes != notes || self.calibrate != buttons {
+            self.calibrate_notes = notes;
+            self.calibrate = buttons;
             self.relayout();
         }
     }
@@ -133,6 +150,7 @@ impl OptionsUi {
                     Act::Push(Page::Online),
                 ));
                 let entries = [
+                    // Everywhere for the layers and Main Hand; `skin_page` adds the name and skin.
                     ("options.skinCustomisation", Some(Page::Skin)),
                     ("options.sounds", Some(Page::Sound)),
                     // Video Settings... opens Horizon's graphics screen, which holds every
@@ -153,7 +171,8 @@ impl OptionsUi {
                     // settings and its mods, as a mod adds its button here.
                     // Credits & Attribution (WinScreen's credits) follows them.
                     ("horizon.pages.open.horizon_settings", Some(Page::Horizon)),
-                    ("horizon.pages.open.mods", Some(Page::Mods)),
+                    // Starling's Mods page (`open_at`).
+                    ("horizon.pages.open.mods", Some(Page::NativeGame)),
                     ("options.credits_and_attribution", Some(Page::Credits)),
                 ];
                 // horizon-extras: without it, vanilla's last row instead of Horizon Settings and
@@ -172,6 +191,7 @@ impl OptionsUi {
                     .concat();
                     &plain
                 };
+                let entries = with_diagnostics(entries);
                 let rows = entries.len().div_ceil(2) as f32;
                 let gy = (61.0 + 30.0f32).min(h - 33.0 - rows * 24.0);
                 for (i, (key, page)) in entries.iter().enumerate() {
@@ -203,6 +223,27 @@ impl OptionsUi {
                 });
                 let y = (33.0 + 30.0f32).min(h - 33.0 - 76.0);
                 let x = cx - 105.0;
+                if ON_A_PHONE {
+                    // Starling's founders, then the game it is built on (THIRD_PARTY_NOTICES.md).
+                    for (i, key) in ["starling.credits.founders", "starling.credits.horizon"]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        out.push(Widget {
+                            x: 0.0,
+                            y: y - 26.0 + 12.0 * i as f32,
+                            w,
+                            h: 9.0,
+                            kind: WKind::Text {
+                                text: tr(key),
+                                color: u32::MAX,
+                                centered: true,
+                            },
+                            list: false,
+                            row: 0,
+                        });
+                    }
+                }
                 out.push(button(
                     x,
                     y,
@@ -256,18 +297,43 @@ impl OptionsUi {
                     list: false,
                     row: 0,
                 });
-                // Vanilla's mappings and Horizon's own (`emoteKey` in horizon-extras.txt).
-                let mut mappings: Vec<(&'static str, &'static str)> =
-                    keybinds::all_mappings().map(|(n, _, c)| (*n, *c)).collect();
+                let keypad = s.keypad.enabled;
+                if ON_A_PHONE || keypad {
+                    top = 64.0;
+                    out.push(button(
+                        cx - 150.0,
+                        39.0,
+                        300.0,
+                        Text::literal(if keypad {
+                            "Input profile: D-pad / keypad"
+                        } else {
+                            "Input profile: Keyboard"
+                        }),
+                        Act::KeyboardProfile,
+                    ));
+                }
+                let label = |name: &str| {
+                    crate::keypad::ACTIONS
+                        .iter()
+                        .find(|a| a.0 == name)
+                        .map_or_else(|| lang::get(name), |a| a.1.to_owned())
+                };
+                let mut mappings: Vec<(&str, &str)> = if keypad {
+                    crate::keypad::ACTIONS
+                        .iter()
+                        .map(|a| (a.0, "movement"))
+                        .collect()
+                } else {
+                    MAPPINGS.iter().map(|(n, _, c)| (*n, *c)).collect()
+                };
                 let query = self.settings_search.value.to_lowercase();
                 mappings.retain(|(name, _)| {
-                    query.is_empty() || lang::get(name).to_lowercase().contains(&query)
+                    query.is_empty() || label(name).to_lowercase().contains(&query)
                 });
                 mappings.sort_by(|a, b| {
                     let ca = CATEGORIES.iter().position(|c| *c == a.1).unwrap_or(99);
                     let cb = CATEGORIES.iter().position(|c| *c == b.1).unwrap_or(99);
-                    ca.cmp(&cb)
-                        .then_with(|| lang::get(a.0).cmp(&lang::get(b.0)))
+                    ca.cmp(&cb).then_with(|| label(a.0).cmp(&label(b.0)))
                 });
                 let row_left = cx - 170.0;
                 let scrollbar_x = row_left + 340.0 + 6.0 + 2.0;
@@ -301,17 +367,16 @@ impl OptionsUi {
                                     underlined: Some(true),
                                     ..Style::default()
                                 });
-                        // `KeyBindsList.CategoryEntry`: a FocusableTextWidget
-                        // bottom-aligned in its entry's content box
-                        // (`getContentBottom()` is entryY+18 for the 20-tall
-                        // entry), so the 17-tall widget sits at y+1 (text 4
-                        // down, at y+5).
                         out.push(Widget {
                             x: 0.0,
-                            y: y + 1.0,
+                            y: y + 7.0,
                             w,
-                            h: 17.0,
-                            kind: WKind::Header { text: label },
+                            h: 9.0,
+                            kind: WKind::Text {
+                                text: label,
+                                color: u32::MAX,
+                                centered: true,
+                            },
                             list: false,
                             row: 0,
                         });
@@ -325,24 +390,48 @@ impl OptionsUi {
                         w: 200.0,
                         h: 9.0,
                         kind: WKind::Text {
-                            text: tr(name),
+                            text: if keypad {
+                                Text::literal(label(name))
+                            } else {
+                                tr(name)
+                            },
                             color: u32::MAX,
                             centered: false,
                         },
                         list: false,
                         row: 0,
                     });
-                    let key = s.keys.get(name).to_owned();
+                    let key = if keypad {
+                        s.keypad
+                            .keys(name)
+                            .first()
+                            .cloned()
+                            .unwrap_or_else(|| "key.keyboard.unknown".into())
+                    } else {
+                        s.keys.get(name).to_owned()
+                    };
                     let mut message = keybinds::display_name(&key);
-                    let conflicts = key_conflicts(
-                        s,
-                        "",
-                        name,
-                        s.keys.get(name),
-                        0,
-                        crate::mod_list::KeyConflictContext::Universal,
-                        s.keys.is_default(name),
-                    );
+                    let conflicts: Vec<_> = if keypad {
+                        crate::keypad::ACTIONS
+                            .iter()
+                            .filter(|a| {
+                                a.0 != name
+                                    && s.keypad.keys(a.0).contains(&key)
+                                    && key != "key.keyboard.unknown"
+                            })
+                            .map(|a| a.0.to_owned())
+                            .collect()
+                    } else {
+                        key_conflicts(
+                            s,
+                            "",
+                            name,
+                            s.keys.get(name),
+                            0,
+                            crate::mod_list::KeyConflictContext::Universal,
+                            s.keys.is_default(name),
+                        )
+                    };
                     if !conflicts.is_empty() {
                         message = Text::literal("[ ")
                             .append(message.with_color(text::WHITE))
@@ -361,7 +450,15 @@ impl OptionsUi {
                     }
                     let reset_x = scrollbar_x - 50.0 - 10.0;
                     let change_x = reset_x - 5.0 - 75.0;
-                    out.push(button(change_x, y, 75.0, message, Act::Key(name)));
+                    let name_static = if keypad {
+                        crate::keypad::ACTIONS
+                            .iter()
+                            .find(|a| a.0 == name)
+                            .map_or("", |a| a.0)
+                    } else {
+                        MAPPINGS.iter().find(|m| m.0 == name).map_or("", |m| m.0)
+                    };
+                    out.push(button(change_x, y, 75.0, message, Act::Key(name_static)));
                     if !conflicts.is_empty() {
                         out.push(Widget {
                             x: change_x - 6.0,
@@ -377,12 +474,22 @@ impl OptionsUi {
                             row: 0,
                         });
                     }
-                    let reset = button(reset_x, y, 50.0, tr("controls.reset"), Act::ResetKey(name));
-                    out.push(if s.keys.is_default(name) {
-                        inactive(reset)
-                    } else {
-                        reset
-                    });
+                    let reset = button(
+                        reset_x,
+                        y,
+                        50.0,
+                        tr("controls.reset"),
+                        Act::ResetKey(name_static),
+                    );
+                    out.push(
+                        if (keypad && !s.keypad.bindings.contains_key(name))
+                            || (!keypad && s.keys.is_default(name))
+                        {
+                            inactive(reset)
+                        } else {
+                            reset
+                        },
+                    );
                     y += 20.0;
                     rows.end(&mut out, y);
                 }
@@ -411,9 +518,39 @@ impl OptionsUi {
                             y += 20.0;
                             rows.end(&mut out, y);
                         }
-                        let Some((label, mut change, mut reset)) = self.mod_key_row(s, i, k) else {
-                            continue;
-                        };
+                        let (key, modifiers) = s.mods.binding(
+                            &m.id,
+                            &mapping.id,
+                            (mapping.key.as_str(), mapping.modifiers),
+                        );
+                        let at_default = key == mapping.key && modifiers == mapping.modifiers;
+                        let mut message = binding_text(&key, modifiers);
+                        if !key_conflicts(
+                            s,
+                            &m.id,
+                            &mapping.id,
+                            &key,
+                            modifiers,
+                            mapping.context,
+                            at_default,
+                        )
+                        .is_empty()
+                        {
+                            message = Text::literal("[ ")
+                                .append(message.with_color(text::WHITE))
+                                .append(" ]")
+                                .with_color(text::YELLOW);
+                        }
+                        if self.selected_mod_key == Some((i, k)) {
+                            message = Text::literal("> ")
+                                .append(message.with_style(&Style {
+                                    color: Some(text::WHITE),
+                                    underlined: Some(true),
+                                    ..Style::default()
+                                }))
+                                .append(" <")
+                                .with_color(text::YELLOW);
+                        }
                         rows.begin(&out, y);
                         out.push(Widget {
                             x: row_left + 2.0,
@@ -421,7 +558,7 @@ impl OptionsUi {
                             w: 200.0,
                             h: 9.0,
                             kind: WKind::Text {
-                                text: label,
+                                text: tr(&mapping.label),
                                 color: u32::MAX,
                                 centered: false,
                             },
@@ -430,55 +567,28 @@ impl OptionsUi {
                         });
                         let reset_x = scrollbar_x - 50.0 - 10.0;
                         let change_x = reset_x - 5.0 - 75.0;
-                        change.x = change_x;
-                        change.y = y;
-                        out.push(change);
-                        reset.x = reset_x;
-                        reset.y = y;
-                        out.push(reset);
+                        out.push(button(change_x, y, 75.0, message, Act::ModKey(i, k)));
+                        let reset = button(
+                            reset_x,
+                            y,
+                            50.0,
+                            tr("controls.reset"),
+                            Act::ResetModKey(i, k),
+                        );
+                        out.push(if at_default { inactive(reset) } else { reset });
                         y += 20.0;
                         rows.end(&mut out, y);
                     }
                 }
                 content = y + self.scroll - top + 2.0;
                 out[list_start..].iter_mut().for_each(|w| w.list = true);
-                // `KeyBindsScreen.extractRenderState`/`addFooter`: Reset All is
-                // active only while some mapping differs from its default.
-                // Its handler also clears the native mods' bindings, so an
-                // effective mod binding (key or modifiers) differing from its
-                // registered default counts too — the same comparison each
-                // mod row's own Reset uses.
-                let mut any_changed = s.keys.changed_from_defaults();
-                if !any_changed {
-                    'outer: for m in &s.mods.installed {
-                        let Some(page) = m.native.as_ref() else {
-                            continue;
-                        };
-                        for mapping in &page.mappings {
-                            let (key, modifiers) = s.mods.binding(
-                                &m.id,
-                                &mapping.id,
-                                (mapping.key.as_str(), mapping.modifiers),
-                            );
-                            if key != mapping.key || modifiers != mapping.modifiers {
-                                any_changed = true;
-                                break 'outer;
-                            }
-                        }
-                    }
-                }
-                let reset_all = button(
+                out.push(button(
                     cx - 154.0,
                     h - 27.0,
                     150.0,
                     tr("controls.resetAll"),
                     Act::ResetKeys,
-                );
-                out.push(if any_changed {
-                    reset_all
-                } else {
-                    inactive(reset_all)
-                });
+                ));
                 out.push(button(cx + 4.0, h - 27.0, 150.0, tr("gui.done"), Act::Done));
             }
             Page::Language => {
@@ -563,6 +673,12 @@ impl OptionsUi {
             // Drawn by `pack_screen` and `mods_screen`.
             Page::Packs | Page::Mods => {}
             _ => {
+                let wardrobe = self.wardrobe_columns(w);
+                let (list_left, list_w) = wardrobe
+                    .map_or((cx - 155.0, 310.0), |(x, preview, list)| {
+                        (x + preview + 12.0, list)
+                    });
+                let pair_w = (list_w - 10.0) / 2.0;
                 if matches!(page, Page::Video | Page::Controls | Page::ModBrowser) {
                     top = 38.0;
                 }
@@ -583,6 +699,63 @@ impl OptionsUi {
                     list: false,
                     row: 0,
                 });
+                if wardrobe.is_some() && self.wardrobe_saving() {
+                    top = 33.0;
+                    let center = (top + bottom) * 0.5;
+                    for (key, y) in [
+                        ("starling.wardrobe.syncing", center - 23.0),
+                        (self.wardrobe_sync_stage(), center - 8.0),
+                    ] {
+                        out.push(Widget {
+                            x: list_left,
+                            y,
+                            w: list_w,
+                            h: 9.0,
+                            kind: WKind::Text {
+                                text: tr(key),
+                                color: u32::MAX,
+                                centered: true,
+                            },
+                            list: false,
+                            row: 0,
+                        });
+                    }
+                } else if let Some((left, preview, _)) = wardrobe {
+                    top = 58.0;
+                    for (i, key) in ["starling.wardrobe.skins_tab", "starling.wardrobe.capes_tab"]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let capes = i == 1;
+                        let label = if self.skin.capes == capes {
+                            tr(key).with_color(0x55_FF_55)
+                        } else {
+                            tr(key)
+                        };
+                        out.push(button(
+                            list_left + i as f32 * (pair_w + 10.0),
+                            33.0,
+                            pair_w,
+                            label,
+                            Act::WardrobeTab(capes),
+                        ));
+                    }
+                    out.push(button(
+                        left,
+                        h - 55.0,
+                        preview,
+                        generic(
+                            "starling.wardrobe.rotate",
+                            on_off(self.skin.auto_rotate_since.is_some()),
+                        ),
+                        Act::AutoRotateWardrobe,
+                    ));
+                }
+                let (text_left, text_w) = if wardrobe.is_some() {
+                    (list_left, list_w)
+                } else {
+                    (0.0, w)
+                };
                 let list_start = out.len();
                 let mut y = top + 2.0 - self.scroll;
                 for row in self.list_rows(s) {
@@ -598,9 +771,9 @@ impl OptionsUi {
                         }
                         Row::Note(text) => {
                             out.push(Widget {
-                                x: 0.0,
+                                x: text_left,
                                 y: y + 4.0,
-                                w,
+                                w: text_w,
                                 h: 9.0,
                                 kind: WKind::Text {
                                     text: Text::literal(text),
@@ -612,71 +785,147 @@ impl OptionsUi {
                             });
                             y += 16.0;
                         }
+                        Row::Paragraph(text) => {
+                            // Minecraft's font draws nearly every glyph at most 6 pixels wide.
+                            let chars = (((text_w - 20.0) / 6.0).floor() as usize).max(16);
+                            for line in wrap_words(&text, chars) {
+                                out.push(Widget {
+                                    x: text_left,
+                                    y: y + 4.0,
+                                    w: text_w,
+                                    h: 9.0,
+                                    kind: WKind::Text {
+                                        text: Text::literal(line),
+                                        color: 0xFFA0A0A0,
+                                        centered: true,
+                                    },
+                                    list: false,
+                                    row: 0,
+                                });
+                                y += 11.0;
+                            }
+                            y += 5.0;
+                        }
                         Row::Big(opt) => {
-                            let at = (cx - 155.0, y + 2.0);
-                            out.push(if self.split_guest && opt == Opt::SoundDevice {
-                                // The output is P1's, whatever this player's profile keeps.
-                                let mut shown = s.clone();
-                                shown.sound_device.clone_from(&self.split_output);
-                                inactive(option_widget(&shown, opt, at.0, at.1, 310.0))
-                            } else {
-                                option_widget(s, opt, at.0, at.1, 310.0)
-                            });
+                            out.push(option_widget(s, opt, list_left, y + 2.0, list_w));
                             y += 25.0;
                         }
                         Row::Pair(a, b) => {
-                            out.push(option_widget(s, a, cx - 155.0, y + 2.0, 150.0));
+                            out.push(option_widget(s, a, list_left, y + 2.0, pair_w));
                             if let Some(b) = b {
-                                let at = (cx + 5.0, y + 2.0);
-                                out.push(if self.split_guest && b == Opt::DirectionalAudio {
-                                    let label =
-                                        generic(b.caption(), on_off(self.split_directional));
-                                    inactive(button(at.0, at.1, 150.0, label, Act::Cycle(b)))
-                                } else {
-                                    option_widget(s, b, at.0, at.1, 150.0)
-                                });
+                                out.push(option_widget(
+                                    s,
+                                    b,
+                                    list_left + pair_w + 10.0,
+                                    y + 2.0,
+                                    pair_w,
+                                ));
                             }
                             y += 25.0;
                         }
                         Row::Buttons(mut a, b) => {
-                            a.x = cx - 155.0;
+                            a.x = list_left;
                             a.y = y + 2.0;
+                            if wardrobe.is_some() {
+                                a.w = if b.is_none() && a.w > 150.0 {
+                                    list_w
+                                } else {
+                                    pair_w
+                                };
+                            }
+                            let after = a.x + a.w + 10.0;
                             out.push(a);
                             if let Some(mut b) = b {
-                                b.x = cx + 5.0;
+                                b.x = after;
                                 b.y = y + 2.0;
+                                if wardrobe.is_some() {
+                                    b.w = pair_w;
+                                }
                                 out.push(b);
                             }
                             y += 25.0;
                         }
-                        Row::Key {
-                            label,
-                            mut change,
-                            mut reset,
-                        } => {
-                            let row_left = cx - 155.0;
-                            let reset_x = cx + 155.0 - reset.w;
-                            let change_x = reset_x - 5.0 - change.w;
+                        Row::Field => {
                             out.push(Widget {
-                                x: row_left + 2.0,
+                                x: list_left,
                                 y: y + 8.0,
-                                w: (change_x - row_left - 6.0).max(0.0),
+                                w: 40.0,
                                 h: 9.0,
                                 kind: WKind::Text {
-                                    text: label,
-                                    color: u32::MAX,
+                                    text: Text::literal("Name"),
+                                    color: 0xFFA0_A0A0,
                                     centered: false,
                                 },
                                 list: false,
                                 row: 0,
                             });
-                            change.x = change_x;
-                            change.y = y + 2.0;
-                            out.push(change);
-                            reset.x = reset_x;
-                            reset.y = y + 2.0;
-                            out.push(reset);
+                            // Drawn and edited by the page itself (`skin.name`).
+                            let field = &mut self.skin.name;
+                            (field.x, field.y) = (list_left + 40.0, y + 2.0);
+                            (field.width, field.height) = (list_w - 40.0, 20.0);
                             y += 25.0;
+                        }
+                        Row::SendField => {
+                            // Drawn and edited by the page itself.
+                            let field = &mut self.custom_send;
+                            (field.x, field.y) = (cx - 155.0, y + 2.0);
+                            (field.width, field.height) = (310.0, 20.0);
+                            y += 25.0;
+                        }
+                        Row::Icons(icons) => {
+                            let mut x = cx - 155.0;
+                            for mut icon in icons {
+                                (icon.x, icon.y) = (x, y + 2.0);
+                                icon.list = true;
+                                x += 44.0;
+                                out.push(icon);
+                            }
+                            y += 42.0;
+                        }
+                        Row::Canvas(id) => {
+                            // As big as the page has room for, its tools beside it.
+                            let side = own_buttons::SIZE as f32;
+                            let cell = ((h - 72.0) / side).floor().clamp(3.0, 8.0);
+                            let x = cx - 155.0;
+                            self.painter.at = [x, y + 2.0, cell];
+                            let tools = x + side * cell + 46.0;
+                            for (i, (label, act)) in [
+                                ("Clear", Act::CanvasClear),
+                                ("Plate", Act::CanvasPlate),
+                                ("Import PNG", Act::CanvasImport(id)),
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            {
+                                let mut tool = button(
+                                    tools,
+                                    y + 2.0 + i as f32 * 24.0,
+                                    80.0,
+                                    Text::literal(label),
+                                    act,
+                                );
+                                tool.list = true;
+                                out.push(tool);
+                            }
+                            y += side * cell + 6.0;
+                        }
+                        Row::Warning(text) => {
+                            for line in wrap_words(&text, ((text_w / 6.0) as usize).max(16)) {
+                                out.push(Widget {
+                                    x: text_left,
+                                    y: y + 4.0,
+                                    w: text_w,
+                                    h: 9.0,
+                                    kind: WKind::Text {
+                                        text: Text::literal(line),
+                                        color: rgba(255, 85, 85, 255),
+                                        centered: true,
+                                    },
+                                    list: false,
+                                    row: 0,
+                                });
+                                y += 16.0;
+                            }
                         }
                     }
                     rows.end(&mut out, y);
@@ -687,11 +936,52 @@ impl OptionsUi {
                     Page::Accessibility => {
                         Some(("options.accessibility.link", Act::AccessibilityHelp))
                     }
+                    // Starling's Mods page.
+                    Page::NativeGame => Some(("horizon.mods.open_folder", Act::OpenModFolder)),
+                    Page::Skin if self.viewing_wardrobe_capes() => {
+                        Some(("starling.wardrobe.open_folder", Act::OpenWardrobeFolder))
+                    }
+                    Page::Skin if self.skin_page => Some(("Open Skin Folder", Act::OpenSkinFolder)),
                     _ => None,
                 };
-                if let Some((label, act)) = folder {
-                    out.push(button(cx - 154.0, h - 27.0, 150.0, tr(label), act));
+                let wardrobe_pending = wardrobe.is_some() && self.wardrobe_sync_pending();
+                let done_label = if wardrobe_pending && !self.wardrobe_sync_failed {
+                    "starling.wardrobe.sync_and_done"
+                } else {
+                    "gui.done"
+                };
+                if page == Page::Skin && self.wardrobe_saving() {
+                    out.push(inactive(done(h - 27.0)));
+                } else if wardrobe_pending && self.wardrobe_sync_failed {
+                    out.push(button(
+                        cx - 154.0,
+                        h - 27.0,
+                        150.0,
+                        tr("starling.wardrobe.retry_sync"),
+                        Act::RetryWardrobeSync,
+                    ));
                     out.push(button(cx + 4.0, h - 27.0, 150.0, tr("gui.done"), Act::Done));
+                } else if let Some((label, act)) = folder {
+                    // Android's way to find mods, resource packs and shader packs.
+                    let shelf = catalog_shelf(page).filter(|_| self.catalog_buttons);
+                    let (open_w, catalog) =
+                        crate::pack_screen::open_folder_slot(cx - 154.0, shelf.is_some());
+                    if let (Some(shelf), Some((x, width))) = (shelf, catalog) {
+                        out.push(button(
+                            x,
+                            h - 27.0,
+                            width,
+                            tr("Catalog"),
+                            Act::OpenCatalog(shelf),
+                        ));
+                    }
+                    let label = if catalog.is_some() {
+                        crate::pack_screen::SHORT_OPEN_FOLDER
+                    } else {
+                        label
+                    };
+                    out.push(button(cx - 154.0, h - 27.0, open_w, tr(label), act));
+                    out.push(button(cx + 4.0, h - 27.0, 150.0, tr(done_label), Act::Done));
                 } else {
                     out.push(done(h - 27.0));
                 }
@@ -714,42 +1004,14 @@ impl OptionsUi {
                 *active = self.in_world && self.minecart_improvements;
             }
         }
+        if page == Page::Skin && self.skin_page {
+            self.skin.name.y += previous_scroll - self.scroll;
+        }
         self.row_bands = rows
             .bands
             .into_iter()
             .map(|band| band.map(|y| y + previous_scroll - self.scroll))
             .collect();
-        // Drop stale focus or slider drag targeting a native mod setting that is no longer in
-        // this layout (for example, hidden by a visibility rule), while leaving unrelated focus
-        // (such as the separately drawn search box) intact.
-        if let Some(focus) = &self.focus
-            && matches!(
-                focus,
-                FocusId::Act(Act::NativeSetting(..)) | FocusId::Slider(Opt::ModSetting(..))
-            )
-            && !out
-                .iter()
-                .enumerate()
-                .any(|(idx, wd)| matches_focus(focus, idx, wd))
-        {
-            self.focus = None;
-            self.focus_from_keyboard = false;
-            self.can_change_value = false;
-        }
-        if let Some(opt @ Opt::ModSetting(..)) = self.dragging
-            && !out
-                .iter()
-                .any(|wd| matches!(wd.kind, WKind::Slider { opt: o, .. } if o == opt))
-        {
-            self.dragging = None;
-        }
-        if let Some((opt @ Opt::ModSetting(..), _, _)) = self.slider_value
-            && !out
-                .iter()
-                .any(|wd| matches!(wd.kind, WKind::Slider { opt: o, .. } if o == opt))
-        {
-            self.slider_value = None;
-        }
         (out, top, bottom, content)
     }
 }

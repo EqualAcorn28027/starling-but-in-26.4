@@ -81,10 +81,14 @@ impl Stage<'_> {
             p.push_str(&trinary(name));
         }
         if self.gbuffers {
-            // Set by our `main` from the frame's matrices (gbuffers.rs).
+            // Set by our `main` from the frame's matrices (gbuffers.rs). The texture matrices
+            // never change (the lightmap's scales its 0..240 coordinates): constants, not stored
+            // again by every vertex and fragment.
             p.push_str(
                 "mat4 hz_ModelViewMatrix; mat4 hz_ProjectionMatrix; mat4 hz_ModelViewProjectionMatrix;\n\
-                 mat4 hz_ModelViewMatrixInverse; mat4 hz_ProjectionMatrixInverse; mat3 hz_NormalMatrix; mat4 hz_TextureMatrix[8];\n",
+                 mat4 hz_ModelViewMatrixInverse; mat4 hz_ProjectionMatrixInverse; mat3 hz_NormalMatrix;\n\
+                 const mat4 hz_light = mat4(vec4(1.0 / 256.0, 0.0, 0.0, 0.0), vec4(0.0, 1.0 / 256.0, 0.0, 0.0), vec4(0.0, 0.0, 1.0, 0.0), vec4(1.0 / 32.0, 1.0 / 32.0, 0.0, 1.0));\n\
+                 const mat4 hz_TextureMatrix[8] = mat4[8](mat4(1.0), hz_light, hz_light, mat4(1.0), mat4(1.0), mat4(1.0), mat4(1.0), mat4(1.0));\n",
             );
         } else {
             p.push_str(
@@ -110,7 +114,13 @@ impl Stage<'_> {
             for (_, decl) in &self.frag_outs {
                 writeln!(p, "{decl}").unwrap();
             }
-            p.push_str("vec4 hz_FragCoord;\n");
+            p.push_str(
+                "vec4 hz_FragCoord;\n\
+                 float hz_finite(float x) { return isnan(x) || isinf(x) ? 0.0 : x; }\n\
+                 vec2 hz_finite(vec2 v) { return vec2(hz_finite(v.x), hz_finite(v.y)); }\n\
+                 vec3 hz_finite(vec3 v) { return vec3(hz_finite(v.x), hz_finite(v.y), hz_finite(v.z)); }\n\
+                 vec4 hz_finite(vec4 v) { return vec4(hz_finite(v.x), hz_finite(v.y), hz_finite(v.z), hz_finite(v.w)); }\n",
+            );
         }
         p
     }
@@ -463,10 +473,11 @@ impl Stage<'_> {
             }
             // `float specular`: a variable of the same name as a sampler or a sampler parameter,
             // from the end of its initializer to the function's end; `.specular` a member.
+            let core_matrix = self.core_matrix(t);
             if sampler_ty.contains_key(t)
                 || params.contains_key(t)
                 || uniforms.get(t).is_some_and(|ty| ty == "bool")
-                || self.core_matrix(t).is_some()
+                || core_matrix.is_some()
                 || ((depth > 0 || !calls.is_empty()) && self.runtime_array_lengths.contains_key(t))
             {
                 let before = prev(i).map(|j| self.tokens[j]);
@@ -517,11 +528,9 @@ impl Stage<'_> {
                 continue;
             }
             if sampler.is_some()
-                && calls.last().is_some_and(|&(callee, _, arg)| {
-                    arg == 0
-                        && paged_call(callee).is_some()
-                        && (callee != "textureSize2D" || !own_size.contains(&callee))
-                })
+                && calls
+                    .last()
+                    .is_some_and(|&(callee, _, arg)| arg == 0 && paged_call(callee).is_some())
                 && prev(i).is_some_and(|j| self.tokens[j] == "(")
                 && next(i).is_some_and(|j| self.tokens[j] == ",")
                 && paged(i, &params, &hidden)
@@ -610,7 +619,6 @@ impl Stage<'_> {
             }
             if called
                 && let Some(helper) = paged_call(t)
-                && (t != "textureSize2D" || legacy_size_call)
                 && let Some(a) = next(i).and_then(next)
                 && next(a).is_some_and(|j| self.tokens[j] == ",")
                 && paged(a, &params, &hidden)
@@ -633,6 +641,10 @@ impl Stage<'_> {
                     .is_some()
             {
                 out.push_str(helper);
+                continue;
+            }
+            if let Some(matrix) = core_matrix {
+                out.push_str(matrix);
                 continue;
             }
             let replaced: Option<String> = match t {
@@ -1070,13 +1082,18 @@ const PAGED_NAMES: [&str; 2] = ["normals", "specular"];
 /// The helper standing for a texture call on a paged map (`PAGED_READ`): a plain read, with a
 /// bias, at a level or with gradients.
 fn paged_call(callee: &str) -> Option<&'static str> {
-    match callee {
-        "texture2D" | "texture" | "texture2DLod" | "texture2DLodARB" | "textureLod"
-        | "texture2DGrad" | "texture2DGradARB" | "textureGrad" => Some("hz_pagedTexture"),
-        "texelFetch" | "texelFetch2D" => Some("hz_pagedFetch"),
-        "textureSize" | "textureSize2D" => Some("hz_pagedSize"),
-        _ => None,
-    }
+    matches!(
+        callee,
+        "texture2D"
+            | "texture"
+            | "texture2DLod"
+            | "texture2DLodARB"
+            | "textureLod"
+            | "texture2DGrad"
+            | "texture2DGradARB"
+            | "textureGrad"
+    )
+    .then_some("hz_pagedTexture")
 }
 
 /// A read of a paged map (`horizon-client-render`'s `paged_maps.rs`): texel 0 holds the atlas's
@@ -1085,16 +1102,12 @@ fn paged_call(callee: &str) -> Option<&'static str> {
 /// whose pages follow the table's rows (rounded up to a page) in rows of the map's width. The
 /// nearest texel of the point, at the one level the map has: a bias, level or gradients change
 /// nothing. A 1x1 texture (no maps bound) is read as it is.
-const PAGED_READ: &str = "ivec2 hz_pagedSize(texture2D t, sampler s, int level) {\n\
-    \x20   ivec2 backing = textureSize(sampler2D(t, s), 0);\n\
-    \x20   if (backing.x < 16) return backing;\n\
-    \x20   ivec4 h = ivec4(round(texelFetch(sampler2D(t, s), ivec2(0), 0) * 255.0));\n\
-    \x20   return max(ivec2(h.x | h.y << 8, h.z | h.w << 8), ivec2(1));\n\
-}\n\
-vec4 hz_pagedTexel(texture2D t, sampler s, ivec2 p, ivec2 size) {\n\
+const PAGED_READ: &str = "vec4 hz_pagedRead(texture2D t, sampler s, vec2 p) {\n\
     \x20   int w = textureSize(sampler2D(t, s), 0).x;\n\
     \x20   if (w < 16) return texelFetch(sampler2D(t, s), ivec2(0), 0);\n\
-    \x20   ivec2 texel = clamp(p, ivec2(0), size - 1);\n\
+    \x20   ivec4 h = ivec4(round(texelFetch(sampler2D(t, s), ivec2(0), 0) * 255.0));\n\
+    \x20   ivec2 size = max(ivec2(h.x | h.y << 8, h.z | h.w << 8), ivec2(1));\n\
+    \x20   ivec2 texel = clamp(ivec2(floor(p * vec2(size))), ivec2(0), size - 1);\n\
     \x20   ivec2 pages = (size + 15) >> 4;\n\
     \x20   int entry = 2 + (texel.y >> 4) * pages.x + (texel.x >> 4);\n\
     \x20   ivec4 e = ivec4(round(texelFetch(sampler2D(t, s), ivec2(entry % w, entry / w), 0) * 255.0));\n\
@@ -1103,15 +1116,7 @@ vec4 hz_pagedTexel(texture2D t, sampler s, ivec2 p, ivec2 size) {\n\
     \x20   int rows = ((2 + pages.x * pages.y + w - 1) / w + 15) & ~15;\n\
     \x20   int perRow = w >> 4;\n\
     \x20   ivec2 at = ivec2((k - 1) % perRow, (k - 1) / perRow) * 16 + ivec2(0, rows) + (texel & 15);\n\
-    \x20   return texelFetch(sampler2D(t, s), at, 0);\n\
-}\n\
-vec4 hz_pagedFetch(texture2D t, sampler s, ivec2 p, int level) {\n\
-    \x20   return hz_pagedTexel(t, s, p, hz_pagedSize(t, s, level));\n\
-}\n\
-vec4 hz_pagedRead(texture2D t, sampler s, vec2 p) {\n\
-    \x20   ivec2 size = hz_pagedSize(t, s, 0);\n\
-    \x20   return hz_pagedTexel(t, s, ivec2(floor(p * vec2(size))), size);\n\
-}\n\
+    \x20   return texelFetch(sampler2D(t, s), at, 0);\n}\n\
     vec4 hz_pagedTexture(texture2D t, sampler s, vec2 p) { return hz_pagedRead(t, s, p); }\n\
     vec4 hz_pagedTexture(texture2D t, sampler s, vec2 p, float b) { return hz_pagedRead(t, s, p); }\n\
     vec4 hz_pagedTexture(texture2D t, sampler s, vec2 p, vec2 dx, vec2 dy) { return hz_pagedRead(t, s, p); }\n";

@@ -79,8 +79,8 @@ fn a_withers_nether_star_lives_12000_ticks() {
         assert_eq!(age, -6000, "ItemEntity.setExtendedLifetime");
         assert_eq!(
             [position.x, position.y, position.z],
-            [wither_at.x, wither_at.y, wither_at.z],
-            "spawnAtLocation at the death drop's position, with no offset"
+            [wither_at.x, wither_at.y + 0.5, wither_at.z],
+            "spawnAtLocation at the death drop's position"
         );
         let ordinary = |game: &Game<'_>| {
             game.dropped
@@ -130,7 +130,7 @@ fn a_stars_negative_age_survives_item_nbt() {
 
 /// Stack-only loot edits must not inherit a custom item entity's initial age.
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn loot_stack_edits_leave_custom_drop_age_attached() {
     use crate::game::api_values::TryIntoApi;
     use std::sync::Mutex;

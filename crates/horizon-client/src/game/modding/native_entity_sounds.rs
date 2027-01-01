@@ -12,7 +12,16 @@ use mod_api::{EntityRef, SoundSource};
 /// `Monster`s: `Hoglin`, `Ghast`, `Phantom`, `Shulker` and the slimes
 /// (`AbstractCubeMob`).
 pub(super) fn hostile_species(species: Species) -> bool {
-    horizon_client::mobs::ai::hostile_species(species)
+    horizon_client::mobs::ai::is_monster(species)
+        || matches!(
+            species,
+            Species::Hoglin
+                | Species::Ghast
+                | Species::Phantom
+                | Species::Shulker
+                | Species::Slime
+                | Species::MagmaCube
+        )
 }
 
 impl Game<'_> {
@@ -81,19 +90,8 @@ impl Game<'_> {
                 None
             }
         };
-        self.native_queue_sound(
-            level,
-            sound,
-            at,
-            source,
-            volume,
-            pitch,
-            super::native_level_effects::SoundBinding {
-                except,
-                entity: None,
-            },
-            None,
-        )
+        self.native_queue_sound(level, sound, at, source, volume, pitch, except)
+            .is_some()
     }
     /// `Entity.gameEvent(event)`: game event `event` (`minecraft:step`...)
     /// at the entity's position with the entity as its source, which sculk
@@ -136,14 +134,10 @@ impl Game<'_> {
         if !self.native_entity_here(entity) {
             return false;
         }
-        let entity_id = super::entity_id_to_wire(entity.id());
-        self.emit_level_effect(
-            super::native_level_effects::PendingLevelEffect::EntityEvent {
-                entity_id,
-                event: id as i8,
-                at,
-            },
-        );
+        let Ok(entity_id) = i32::try_from(entity.id()) else {
+            return false;
+        };
+        self.lan_entity_event(entity_id, id as i8, at);
         true
     }
     /// `Entity.isSpectator`: true for a player in spectator mode, false for
@@ -180,7 +174,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn sound_sources_follow_the_entity_class() {
         with_game(|game| {
             let cow = spawn(game, 10, "minecraft:cow");
@@ -212,7 +206,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn play_sound_queues_at_the_entity_in_its_source() {
         super::super::native_guest_turn_tests::with_guests(|game| {
             let cow = spawn(game, 10, "minecraft:cow");
@@ -244,7 +238,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn game_and_entity_events_come_from_the_entity() {
         with_game(|game| {
             let cow = spawn(game, 10, "minecraft:cow");
@@ -266,7 +260,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn only_a_spectator_player_is_a_spectator() {
         with_game(|game| {
             let cow = spawn(game, 10, "minecraft:cow");

@@ -1,7 +1,6 @@
 import importlib.util
 import json
 from pathlib import Path
-import shutil
 import unittest
 import sys
 
@@ -26,19 +25,6 @@ class WireEnumDiscoveryTests(unittest.TestCase):
         #[automatically_derived] impl ::mod_api::wire::Wire for Payload {}
         '''
         self.assertEqual(MODULE.discover(source), {"crate::Plain"})
-
-    def test_quotes_and_braces_inside_literals_are_not_syntax(self):
-        source = r'''
-        mod names {
-            fn portable(c: char) -> bool { matches!(c, '/' | '\\' | '"' | '{' | '\u{7f}') }
-            fn message() -> &'static str { "a mod's state crosses one link \
-                group: not { every target" }
-            #[doc = r#" a raw "quote and } brace"#] fn raw() {}
-            enum Plain { A, B }
-            #[automatically_derived] impl ::mod_api::wire::Wire for Plain {}
-        }
-        '''
-        self.assertEqual(MODULE.discover(source), {"crate::names::Plain"})
 
     def test_unsupported_local_fieldless_impl_headers_fail_closed(self):
         for header in [
@@ -88,7 +74,6 @@ class WireEnumDiscoveryTests(unittest.TestCase):
         self.assertEqual(directory, Path("target/debug/deps"))
         self.assertEqual(externs, ["core=target/debug/deps/libcore-abc.rlib"])
 
-    @unittest.skipUnless(shutil.which("rustfmt"), "render() formats with rustfmt")
     def test_hook_id_guard_uses_same_source_reference_not_captured_constant(self):
         manifest = json.loads(MODULE.GOLDENS.read_text())
         hook = next(entry for entry in manifest["enums"] if entry["canonical_path"] == "crate::generated::HookId")

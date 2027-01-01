@@ -392,7 +392,7 @@ mod tests {
     /// dispenser's and a pickup's prepared stack; nor does an item no part listens to. Each
     /// answer is the part's.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn warmed_can_equip_questions_allocate_nothing() {
         with_cobbler(|game, asked| {
             let (helmet, other) = (
@@ -436,7 +436,7 @@ mod tests {
     /// helmet inside off the head, and the bundle, the armour and the inventory stay as they were;
     /// it lets it onto the feet, and the bundle is empty after.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn a_guests_bundle_puts_on_what_the_part_allows() {
         use horizon_client::bundle::Contents;
         use horizon_protocol::packets::play::{ContainerClick, Serverbound};
@@ -446,7 +446,7 @@ mod tests {
                 let mut bundle = ItemStack::new("minecraft:bundle", 1);
                 let mut contents = Contents::of(game.items(), &bundle).unwrap();
                 let mut helmet = ItemStack::new("minecraft:iron_helmet", 1);
-                assert_eq!(contents.try_insert(game.items(), &mut helmet, true), 1);
+                assert_eq!(contents.try_insert(game.items(), &mut helmet), 1);
                 contents.store(&mut bundle);
                 let held = |game: &Game<'_>| {
                     let guest = &game.lan.as_ref().unwrap().hub.guests[0];

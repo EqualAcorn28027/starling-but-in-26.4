@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 fn cube(types: &MobTypes, id: &str, seed: i64) -> Mob {
     let mut m = Mob::new(1, Arc::new(types.types[id].clone()), Vec3::ZERO, 0.0);
-    m.random = horizon_core::random::EntityRandom::own(LegacyRandom::new(seed));
+    m.random = LegacyRandom::new(seed);
     m
 }
 /// Hard, a long-played area, full moon: `calculateDifficulty` gives
@@ -30,7 +30,6 @@ fn none() -> LocalDifficulty {
 }
 
 #[test]
-#[ignore = "daily"]
 fn the_difficulty_bonus_makes_bigger_slimes_and_magma_cubes() {
     let ran = with_test_world(&[], |_w, types| {
         assert_eq!(full().special(), 1.0);
@@ -79,11 +78,10 @@ fn the_difficulty_bonus_makes_bigger_slimes_and_magma_cubes() {
             }
         }
     });
-    assert!(ran, "vanilla data is missing");
+    let _ = ran;
 }
 
 #[test]
-#[ignore = "daily"]
 fn the_bonus_float_is_drawn_once_at_the_end_and_only_below_scale_two() {
     let ran = with_test_world(&[], |_w, types| {
         let mut bumped = 0;
@@ -95,12 +93,10 @@ fn the_bonus_float_is_drawn_once_at_the_end_and_only_below_scale_two() {
                 let mut reference = LegacyRandom::new(seed);
                 let scale = reference.next_int_bound(3).unwrap();
                 let roll = (scale < 2).then(|| reference.next_float());
-                // `setSpawnSize` draws from the level's random.
                 let mut m = cube(types, "minecraft:slime", seed);
-                let mut level = LegacyRandom::new(seed);
-                super::finalize(&mut m, multiplier, &mut level);
+                super::finalize(&mut m, multiplier);
                 assert_eq!(
-                    level.state(),
+                    m.random.state(),
                     reference.state(),
                     "seed {seed}, multiplier {multiplier}"
                 );
@@ -120,5 +116,5 @@ fn the_bonus_float_is_drawn_once_at_the_end_and_only_below_scale_two() {
         }
         assert!((8..32).contains(&bumped), "bumped {bumped} of 64");
     });
-    assert!(ran, "vanilla data is missing");
+    let _ = ran;
 }

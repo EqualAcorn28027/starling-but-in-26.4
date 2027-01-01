@@ -154,7 +154,16 @@ pub fn installed() -> Vec<Runtime> {
     if let Some(path) = var("PATH") {
         homes.extend(homes_from_path(&path));
     }
-    homes.extend(parent_homes(&parents()));
+    for parent in parents() {
+        for entry in fs::read_dir(parent).into_iter().flatten().flatten() {
+            let bundle = entry.path().join("Contents/Home");
+            homes.push(if bundle.is_dir() {
+                bundle
+            } else {
+                entry.path()
+            });
+        }
+    }
     let mut found: Vec<Runtime> = Vec::new();
     for home in homes {
         let home = fs::canonicalize(&home).unwrap_or(home);
@@ -168,30 +177,6 @@ pub fn installed() -> Vec<Runtime> {
 /// The Java homes a `PATH` names: each entry that is a `bin` folder holding the `java` program,
 /// taken as the home above it. Windows spells that program `java.exe`, so a plain `java` finds
 /// nothing there and the runtime would be missed.
-/// The homes one level below the installer `parents` (a macOS bundle's home
-/// is its `Contents/Home`), newest name first and deduped — like
-/// `horizon-prepare`'s discovery, so same-major patch releases resolve to
-/// the newest folder instead of whichever `read_dir` yields first.
-fn parent_homes(parents: &[PathBuf]) -> Vec<PathBuf> {
-    let mut homes: Vec<PathBuf> = parents
-        .iter()
-        .filter_map(|parent| fs::read_dir(parent).ok())
-        .flatten()
-        .flatten()
-        .map(|entry| {
-            let bundle = entry.path().join("Contents/Home");
-            if bundle.is_dir() {
-                bundle
-            } else {
-                entry.path()
-            }
-        })
-        .collect();
-    homes.sort_by(|a, b| b.cmp(a));
-    homes.dedup();
-    homes
-}
-
 fn homes_from_path(path: &OsStr) -> Vec<PathBuf> {
     std::env::split_paths(path)
         .filter(|dir| dir.file_name().is_some_and(|n| n == "bin"))
@@ -278,11 +263,16 @@ pub fn install(need: &Need, log: &dyn Fn(String)) -> Result<Runtime, String> {
             need.major
         ));
     }
-    let fetch = crate::downloads::install_metadata;
-    let home = mojang::java_runtime_http(
+    let fetch = |url: &str| -> Result<Vec<u8>, String> {
+        let mut body = Vec::new();
+        std::io::Read::read_to_end(&mut backend::get(url)?.into_reader(), &mut body)
+            .map_err(|e| e.to_string())?;
+        Ok(body)
+    };
+    let home = mojang::java_runtime(
         &need.component,
         &runtimes_dir(),
-        mojang::JOBS,
+        8,
         &fetch,
         &mojang::CANCEL,
         log,

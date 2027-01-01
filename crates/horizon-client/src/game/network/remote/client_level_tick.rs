@@ -47,6 +47,10 @@ impl Game<'_> {
     fn tick_remote_level_body(&mut self) -> Result<()> {
         self.fire_pending_block_entity_loads();
         self.ticks += 1;
+        // Last tick's hits and uses held back for its move (Free Direction): first in this one,
+        // before its move, as a hit one tick later would be (an anticheat's Post check wants no
+        // hit after the move of its tick).
+        self.send_held_back();
         self.repro_tick();
         // Hud.tick ends with ChatComponent.tick.
         let chat_ticks = self.visual_ticks();
@@ -81,8 +85,6 @@ impl Game<'_> {
         }
         if running {
             self.world.game_time += 1;
-            // `ClientLevel.tickTime` then `removeBlockBreakingProgress`, same tick.
-            self.expire_client_cracks();
             self.remote_clock_tick();
         }
         // Weather levels drift toward their targets between server updates.
@@ -96,9 +98,6 @@ impl Game<'_> {
         // Window callbacks only queue clicks, so an interaction cannot leak
         // between CLIENT_TICK_END and a later pong.
         self.remote_handle_input();
-        // GameRenderer.tick, before ClientLevel.tickEntities: Camera.tick eases the eye height and
-        // field of view toward the player as its last tick left it (#16178).
-        self.tick_fov();
         self.tick_remote_player(running, hold)
     }
 }

@@ -48,24 +48,15 @@ mod general_handle_tests {
             previous: Vec3::new(0.5, 64.0, 0.5),
             velocity: Vec3::ZERO,
             rotation: [0.0, 0.0],
-            previous_rotation: [0.0, 0.0],
-            age: 0,
-            dimensions_override: None,
-            render_bounds_override: None,
             fall_distance: fall,
             payload_version: 1,
             payload_bytes: Vec::new(),
-            custom_name: None,
-            custom_name_visible: false,
             mount: None,
-            vehicle_order: 0,
-            boarding_cooldown: 0,
             attachment_lifetime: Default::default(),
-            base: Default::default(),
         }
     }
 
-    /// arismoko/horizon#792's stale-handle row, as the id counter really behaves: a removed
+    /// #792's stale-handle row, as the id counter really behaves: a removed
     /// row's handle refuses, and the next row never reuses the id — ids come
     /// from the game's one monotonic counter (`take_entity_id`,
     /// game/network/lan_entities.rs:25: `next_entity += 1`, never decreased,
@@ -73,7 +64,7 @@ mod general_handle_tests {
     /// is open), so the old handle has nothing to latch onto. Red without
     /// the resident lookup refusing a gone id: the old handle would resolve.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn removed_general_row_refuses_its_handle_and_the_next_row_takes_a_new_id() {
         with_game(|game| {
             let uuid = [21, 22, 23, 24];
@@ -118,7 +109,7 @@ mod general_handle_tests {
     /// of the same UUID leaves in a mod's hands — refuses by the epoch check
     /// alone, before any row is consulted.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn general_handle_of_an_earlier_epoch_refuses_by_the_epoch_check() {
         with_game(|game| {
             game.resident_entities

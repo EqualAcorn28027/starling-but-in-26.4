@@ -1,5 +1,5 @@
 //! `player_changed_dimension` is heard on every logical server: the integrated server that runs
-//! single player and the LAN world opened from it, and a dedicated server (arismoko/horizon#3250).
+//! single player and the LAN world opened from it, and a dedicated server (#3250).
 //! All three tests are daily resource tests registered in `daily-horizon-client.txt`.
 use super::Dim;
 use crate::game::{
@@ -38,11 +38,12 @@ impl Hooks for Recorder {
     }
 }
 
-/// A server of `role` with one survival player at (3.5, 64, 5.5) in the Overworld. No dedicated
-/// launch arguments: portal progression and pending arrivals run on the lan host alone.
+/// A server of `role` with one survival player at (3.5, 64, 5.5) in the Overworld, its options as
+/// `integrated.rs`'s server Game and a dedicated server set them.
 fn with_server(role: ExecutionRole, test: impl FnOnce(&mut Game<'_>)) {
     let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
     with_game_role(root, role, |game| {
+        game.options.dedicated = Some(Vec::new());
         let config = HubConfig {
             default_game_mode: 0,
             guest_commands: true,
@@ -56,7 +57,6 @@ fn with_server(role: ExecutionRole, test: impl FnOnce(&mut Game<'_>)) {
             max_players: 2,
             integrated: role == ExecutionRole::IntegratedServer,
             levels: game.level_shapes,
-            level_seeds: game.levels.runtime.seeds(),
         };
         game.lan_host(
             LanSettings {

@@ -7,20 +7,6 @@ fn worldgen_entry_reads_the_feature_folder() {
         worldgen_entry("data/zinc/worldgen/feature/ore_zinc.json"),
         Some(("worldgen/features.json", "zinc:ore_zinc".to_owned()))
     );
-    assert_eq!(
-        worldgen_entry("data/zinc/worldgen/biome/foo.json"),
-        Some(("worldgen/biomes.json", "zinc:foo".to_owned()))
-    );
-    // Vanilla's biomes are not read from mods.
-    assert_eq!(
-        worldgen_entry("data/minecraft/worldgen/biome/plains.json"),
-        None
-    );
-    // A NeoForge data map on biomes is not a biome.
-    assert_eq!(
-        worldgen_entry("data/zinc/data_maps/worldgen/biome/map_color.json"),
-        None
-    );
     for folder in ["configured_feature", "nope"] {
         assert_eq!(
             worldgen_entry(&format!("data/zinc/worldgen/{folder}/ore_zinc.json")),
@@ -53,7 +39,8 @@ fn registered_conditions_select_content_root_tags_and_structure_modifiers() {
         ],
     );
     let mut previous: Option<PathBuf> = None;
-    for enabled in [true, false] {
+    // The third start's handlers answer as the second's did: its root is reused.
+    for (start, enabled) in [true, false, false].into_iter().enumerate() {
         let conditions = LoadConditions::new(["testmod"]).with_lookup(
             BTreeMap::from([("testmod".into(), "testmod".into())]),
             move |name, args| {
@@ -89,7 +76,10 @@ fn registered_conditions_select_content_root_tags_and_structure_modifiers() {
         assert_eq!(rabbits, enabled);
         assert_eq!(conditions.check_errors(), Ok(()));
         if let Some(old) = &previous {
-            assert_ne!(old, &out);
+            match start {
+                2 => assert_eq!(old, &out, "the same answers built a new root"),
+                _ => assert_ne!(old, &out),
+            }
             assert!(
                 old.join("data/testmod/tags/block/flag.json").exists(),
                 "old usable root was overwritten"
@@ -99,34 +89,47 @@ fn registered_conditions_select_content_root_tags_and_structure_modifiers() {
     }
 }
 
+/// A root built with registered handlers is reused at the next start while they give every
+/// answer it was built with (a start used to build a fresh one every time, 6 s on a phone with
+/// 22 mods and a new root on disk each start), and a changed answer builds a new root beside
+/// the old one, which stays whole.
 #[test]
-fn code_only_mods_with_registered_conditions_reuse_their_root() {
+fn a_root_built_with_handlers_is_reused_while_they_answer_the_same() {
+    use std::sync::atomic::{AtomicBool, Ordering};
     let scratch = tempfile::tempdir().unwrap();
     let base = scratch.path().join("base");
-    fs::create_dir_all(base.join("assets")).unwrap();
+    fs::create_dir_all(&base).unwrap();
     fs::write(base.join("horizon-resources.json"), b"{}").unwrap();
+    let cache = scratch.path().join("cache");
     let inventory =
-        horizon_mod_package::enabled::EnabledMods::new([("codeonly".into(), mod_api::Side::Both)]);
-    let roots: Vec<PathBuf> = (0..2)
-        .map(|_| {
-            let conditions = LoadConditions::new(["codeonly"]).with_lookup(
-                BTreeMap::from([("codeonly".into(), "codeonly".into())]),
-                |_, _| Some(Ok(true)),
-            );
-            assert!(conditions.has_registered());
-            super::super::resource_root_with_conditions(
-                &base,
-                Path::new(""),
-                &[],
-                &scratch.path().join("cache"),
-                &inventory,
-                &conditions,
-            )
-            .unwrap()
-        })
-        .collect();
-    assert_ne!(roots[0], base);
-    assert_eq!(roots[0], roots[1]);
+        horizon_mod_package::enabled::EnabledMods::new([("testmod".into(), mod_api::Side::Both)]);
+    let flag = std::sync::Arc::new(AtomicBool::new(true));
+    // One start: fresh handlers (a new table each start), asked about one file during the load.
+    let start = || {
+        let flag = flag.clone();
+        let conditions = LoadConditions::new(["testmod"]).with_lookup(
+            BTreeMap::from([("testmod".into(), "testmod".into())]),
+            move |name, _| (name == "testmod:flag").then(|| Ok(flag.load(Ordering::Relaxed))),
+        );
+        let file = serde_json::json!({"neoforge:conditions": [{"type": "testmod:flag"}]});
+        conditions.allows_file(&file, "data/testmod/recipe/gated.json");
+        super::super::resource_root_with_conditions(
+            &base,
+            Path::new(""),
+            &[],
+            &cache,
+            &inventory,
+            &conditions,
+        )
+        .unwrap()
+    };
+    let first = start();
+    assert_eq!(start(), first, "the same answers built a new root");
+    flag.store(false, Ordering::Relaxed);
+    let second = start();
+    assert_ne!(second, first, "a changed answer reused the old root");
+    assert!(first.join(STAMP).exists(), "the old root was overwritten");
+    assert_eq!(start(), second);
 }
 
 #[test]
@@ -141,7 +144,6 @@ fn conditional_base_tag_does_not_gate_later_accepted_layers() {
                     values: more.as_slice(),
                     remove: &[],
                 }],
-                false,
                 "conditional",
                 &horizon_world::conditions::LoadConditions::new(if enabled {
                     vec!["code_only"]
@@ -174,7 +176,6 @@ fn tags_merge_without_repeats() {
                 values: more.as_slice(),
                 remove: &[],
             }],
-            false,
             "t",
             &horizon_world::conditions::LoadConditions::vanilla(),
         )
@@ -239,7 +240,6 @@ fn removals_follow_the_tag_file_and_a_replace_drops_them() {
                 values: &ids(&["test:ruby"]),
                 remove: &ids(&["minecraft:dirt"]),
             }],
-            false,
             "t",
             &LoadConditions::vanilla(),
         )
@@ -264,30 +264,6 @@ fn removals_follow_the_tag_file_and_a_replace_drops_them() {
     }
     merge.add("b", file, true, true, &ids(&["b:y"]));
     assert!(merge.layers.iter().all(|(_, remove)| remove.is_empty()));
-}
-
-#[test]
-fn replacing_a_content_tag_keeps_replace_for_lower_layers() {
-    let file = "data/c/tags/item/ingots/iron.json";
-    let values = [J::Str("minecraft:gold_ingot".into())];
-    let mut merge = TagMerge::default();
-    merge.add("fixture", file, true, true, &values);
-    let merged: serde_json::Value = serde_json::from_str(
-        &merge_tag(
-            None,
-            &merge.layers(),
-            merge.replaced,
-            file,
-            &LoadConditions::vanilla(),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-
-    let seed = serde_json::json!({"values": ["minecraft:iron_ingot"]});
-    let mut layers = horizon_world::tag_layers::TagLayers::from_file(&seed);
-    layers.push(&merged);
-    assert_eq!(layers.build(|_| Vec::new()), ["minecraft:gold_ingot"]);
 }
 
 /// The order the mods' layers keep: a lower mod's removal, then a higher
@@ -316,7 +292,6 @@ fn a_higher_mod_adds_back_what_a_lower_one_removed() {
         &merge_tag(
             Some(r#"{"values": ["minecraft:stone", "minecraft:sand"]}"#),
             &merge.layers(),
-            false,
             "t",
             &LoadConditions::vanilla(),
         )

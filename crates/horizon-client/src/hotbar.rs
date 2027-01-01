@@ -56,11 +56,10 @@ fn stack(tag: &Tag, known: &dyn Fn(&str) -> bool) -> Option<ItemStack> {
 
 /// `HotbarManager.load` on the file's tag.
 pub fn from_tag(mut tag: Tag, known: &dyn Fn(&str) -> bool) -> Vec<Hotbar> {
-    // `NbtUtils.getDataVersion(tag, 1343)`: `getIntOr` takes any numeric tag.
-    let version = tag
-        .get("DataVersion")
-        .and_then(crate::nbt_path::int_value)
-        .unwrap_or(1343);
+    let version = match tag.get("DataVersion") {
+        Some(Tag::Int(v)) => *v,
+        _ => 1343,
+    };
     // Until the last fixer that rewrites item stacks (`UnfilledBuriedTreasureMapFix`,
     // 5016) the fixers read each row as a list of stacks: an entry that is
     // none is dropped from its row (a bare item id is a stack from 3818.5 on)

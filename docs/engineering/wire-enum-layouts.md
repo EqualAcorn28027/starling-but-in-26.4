@@ -11,7 +11,7 @@ matching entries from both fixture files in the SAME PR as the source change and
 record the identity in the manifest's `retired_identities`. Retiring an enum that
 still derives fieldless Wire is rejected. The retirement list is not a type
 registry and is never extended for new enums. The two keyframe animation enums
-intentionally became non-Wire in arismoko/horizon#2983; their obsolete pins are now retired.
+intentionally became non-Wire in #2983; their obsolete pins are now retired.
 There are 148 absolute hash pins plus a same-source equivalence guard for HookId.
 HookId is the only fieldless enum among these 151 defined in generator output;
 the other generated provider/host enums have payloads and are not in this set.
@@ -98,7 +98,7 @@ guard against mechanically captured implementation mistakes.
 
 ## Intentional ingredient-shape contract change
 
-Issue arismoko/horizon#3737 adds `Shape::CustomDisplay` at ordinal 3. Compound, intersection and
+Issue #3737 adds `Shape::CustomDisplay` at ordinal 3. Compound, intersection and
 difference retain ordinals 0, 1 and 2; `ingredient_shape_contract_keeps_existing_tags_and_adds_custom_display_at_three`
 checks their literal bytes. The Shape pin records the approved four-variant
 contract, independently mixing the literal variant names with the original
@@ -107,26 +107,9 @@ The other frozen pins and the identity inventory remain unchanged.
 
 ## Intentional explosion-interaction contract change
 
-Issue arismoko/horizon#3929 gives `ExplosionInteraction` vanilla's five values in vanilla's
+Issue #3929 gives `ExplosionInteraction` vanilla's five values in vanilla's
 order: `None` 0, `Block` 1, `Mob` 2, `Tnt` 3 (was 2) and `Trigger` 4, a clean
 break with the host call that takes it. `explosion_interactions_cross_in_vanillas_order`
 checks their literal bytes. The pin records the five-variant contract,
 independently mixing the literal variant names with the original FNV layout
 algorithm; the captured hash remains in `baseline_hash`.
-
-## Intentional command-argument-kind contract change
-
-`Quotable` takes ordinal 2 and issue horizon-rust/horizon#22691 appends `CommandArgumentKind::Id`
-at ordinal 3; `Word` (0) and `Greedy` (1) retain their ordinals.
-`command_argument_kind_contract_keeps_existing_tags_and_adds_id_at_three` checks their literal
-bytes. The pin records the four-variant contract, independently mixing the literal variant names
-with the original FNV layout algorithm; the captured hash remains in `baseline_hash`.
-
-## Intentional visual-block-shape contract change
-
-Issue horizon-rust/horizon#22357 adds `BlockShapeKind::Visual` at ordinal 2 (`Outline` 0,
-`Collision` 1 remain unchanged) and `ClipBlock::Visual` at ordinal 2 (`Collider` 0,
-`Outline` 1 remain unchanged). `visual_shape_enums_keep_existing_tags_and_add_visual_at_two`
-checks their literal bytes. Both pins record their three-variant contracts,
-independently mixing the literal variant names with the original FNV layout
-algorithm; their captured hashes remain in `baseline_hash`.

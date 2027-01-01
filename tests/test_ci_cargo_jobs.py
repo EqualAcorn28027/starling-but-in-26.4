@@ -1,14 +1,17 @@
-"""Build parallelism: a self-hosted runner's CPU quota within its memory, fixed elsewhere."""
+"""Build parallelism: a Dyna runner's CPU quota within its memory, fixed elsewhere."""
 import importlib.util
 import os
+import re
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
-from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools/ci/vendor/pyyaml-6.0.3.zip"))
+import yaml
 
 spec = importlib.util.spec_from_file_location("cargo_jobs", ROOT / "tools/ci/cargo_jobs.py")
 cargo_jobs = importlib.util.module_from_spec(spec)
@@ -16,10 +19,15 @@ spec.loader.exec_module(cargo_jobs)
 GIB = 1 << 30
 
 
+def steps(workflow: str, job: str) -> dict:
+    loaded = yaml.load((ROOT / ".github/workflows" / workflow).read_text(), Loader=yaml.BaseLoader)
+    return {step.get("name"): step for step in loaded["jobs"][job]["steps"]}
+
+
 class CargoJobsTests(unittest.TestCase):
     def test_cpu_quota_bounded_by_memory_with_a_floor_of_four(self):
         cases = [
-            ((8, 16 * GIB, 3072), 5),  # an 8-CPU, 16 GiB runner: memory, not its CPUs, binds
+            ((8, 16 * GIB, 3072), 5),  # dyna-large: memory, not its 8 CPUs, binds
             ((8, 16 * GIB, 4096), 4),
             ((16, 64 * GIB, 3072), 16),  # CPUs bind
             ((2, 4 * GIB, 3072), 4),  # never below the old fixed cap
@@ -29,25 +37,8 @@ class CargoJobsTests(unittest.TestCase):
                 self.assertEqual(cargo_jobs.jobs(*args), expected)
 
     def test_limits_read_the_runner_cgroup(self):
-        # The host expectations are computed here, not by the helpers under test: a helper
-        # returning 0 or a wrong count must fail these cases, not move the goalposts with it.
-        affinity = getattr(os, "sched_getaffinity", None)
-        machine_cpus = len(affinity(0)) if affinity is not None else os.cpu_count() or 1
-        sysconf = getattr(os, "sysconf", None)
-        if sysconf is not None:
-            machine_memory = sysconf("SC_PHYS_PAGES") * sysconf("SC_PAGE_SIZE")
-        else:
-            import ctypes
-
-            class Status(ctypes.Structure):  # MEMORYSTATUSEX, read independently of cargo_jobs
-                _fields_ = [("dwLength", ctypes.c_uint32), ("dwMemoryLoad", ctypes.c_uint32)] + [
-                    (name, ctypes.c_uint64) for name in ("ullTotalPhys", "ullAvailPhys", "ullTotalPageFile",
-                                                         "ullAvailPageFile", "ullTotalVirtual", "ullAvailVirtual",
-                                                         "ullAvailExtendedVirtual")]
-
-            status = Status(dwLength=ctypes.sizeof(Status))
-            machine_memory = status.ullTotalPhys if ctypes.windll.kernel32.GlobalMemoryStatusEx(
-                ctypes.byref(status)) else 0
+        machine_cpus = len(os.sched_getaffinity(0))
+        machine_memory = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
         small = min(machine_memory, 16 * GIB)
         cases = [
             # (files under the cgroup root, expected (cpus, memory))
@@ -70,27 +61,6 @@ class CargoJobsTests(unittest.TestCase):
                                          "--cgroup", cgroup], capture_output=True, text=True, check=True)
                 self.assertEqual(int(result.stdout), cargo_jobs.jobs(*expected, 3072))
 
-    def test_machine_limits_without_affinity_or_sysconf(self):
-        # A host with neither (Windows): cpu_count and the Windows RAM readout stand in,
-        # so limits() answers off Linux runners too instead of raising AttributeError.
-        with mock.patch.object(os, "sched_getaffinity", None, create=True), \
-                mock.patch.object(os, "sysconf", None, create=True):
-            self.assertEqual(cargo_jobs.machine_cpus(), os.cpu_count() or 1)
-            memory = cargo_jobs.machine_memory()
-        if sys.platform == "win32":
-            self.assertGreater(memory, 0)
-        else:
-            self.assertEqual(memory, 0)
-        # limits() treats a 0 machine_memory as unknown: a numeric cgroup limit then stands
-        # alone; a known host total still caps it.
-        with tempfile.TemporaryDirectory() as directory:
-            cgroup = Path(directory)
-            (cgroup / "memory.max").write_text(f"{8 * GIB}\n")
-            with mock.patch.object(cargo_jobs, "machine_memory", return_value=0):
-                self.assertEqual(cargo_jobs.limits(cgroup)[1], 8 * GIB)
-            with mock.patch.object(cargo_jobs, "machine_memory", return_value=4 * GIB):
-                self.assertEqual(cargo_jobs.limits(cgroup)[1], 4 * GIB)
-
     def test_cap_bounds_every_cargo_run_and_test_harness_of_the_job(self):
         with tempfile.TemporaryDirectory() as directory:
             workspace = Path(directory) / "work/repo"
@@ -102,6 +72,22 @@ class CargoJobsTests(unittest.TestCase):
             self.assertIn("[build]\njobs = 5\n", config)
             self.assertEqual(env.read_text(), "RUST_TEST_THREADS=8\nCI_JOBS=5\nCI_CPUS=8\n")
 
+    def test_every_dyna_job_that_builds_caps_its_parallelism_first(self):
+        # A runner's nproc reports the whole host: an uncapped build there starts one compiler per
+        # host core inside the runner's CPU quota.
+        builds = re.compile(r"\bcargo (build|test|check|clippy|rustc|run|doc)\b|vanilla-data\.sh|"
+                            r"prebuilt_game\.py|ignored_tests\.py|run_test_binaries\.py|test_\w+_parity\.py")
+        for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            for name, job in (yaml.safe_load(path.read_text()).get("jobs") or {}).items():
+                if "dyna" not in str(job.get("runs-on", "")):
+                    continue
+                runs = [step.get("run") or "" for step in job.get("steps", [])]
+                first = next((i for i, run in enumerate(runs) if builds.search(run)), None)
+                if first is None:
+                    continue
+                with self.subTest(workflow=path.name, job=name):
+                    capped = [i for i, run in enumerate(runs) if "tools/ci/cargo_jobs.py" in run and "--cap" in run]
+                    self.assertTrue(capped and capped[0] < first, "cap parallelism before the first build step")
 
 if __name__ == "__main__":
     unittest.main()

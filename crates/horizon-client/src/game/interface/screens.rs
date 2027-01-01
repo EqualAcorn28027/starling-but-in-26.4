@@ -13,10 +13,6 @@ use horizon_client::{
 use horizon_core::nbt::Tag;
 use winit::keyboard::KeyCode;
 
-#[cfg(test)]
-#[path = "tests/player_score_tests.rs"]
-mod player_score_tests;
-
 impl Screen {
     /// The screens whose own `keyPressed` takes every press: the social
     /// screen, the command block and block editors, the debug options.
@@ -65,9 +61,9 @@ impl Screen {
             // SocialInteractionsScreen.isPauseScreen.
             | Self::Social
             // No screen over the world, and Horizon's own screens that
-            // draw over it (a registered overlay screen, a native mod's
-            // screen and Studio) leave it running as they always have.
-            | Self::Playing | Self::Overlay(_) | Self::Mod | Self::Studio
+            // draw over it (the emote wheel, a native mod's screen and
+            // Studio) leave it running as they always have.
+            | Self::Playing | Self::EmoteWheel | Self::Mod | Self::Studio
             // WinScreen.isPauseScreen is `!poem`: Game::win_screen_pauses.
             | Self::Win => false,
             // Every other screen, and the game-master block editors
@@ -82,19 +78,11 @@ impl Screen {
             | Self::ServerLinks
             | Self::ConfirmLink
             | Self::DialogWarning
-            | Self::DemoIntro
             | Self::CommandBlock
             | Self::BlockEditor
             | Self::DebugOptions
             | Self::HudEditor => true,
         }
-    }
-    /// `Screen.isAllowedInPortal`: `LocalPlayer.handlePortalTransitionEffect`
-    /// leaves a screen that allows it open. The class default is
-    /// `isPauseScreen`, and only `ChatScreen`, `DeathScreen` and `WinScreen`
-    /// override it true (the win screen whatever its poem says).
-    pub(super) fn allowed_in_portal(self) -> bool {
-        matches!(self, Self::Chat | Self::Dead | Self::Win) || self.is_pause_screen()
     }
     /// Screen.extractBackground for non-isInGameUi screens, and
     /// PauseScreen.extractBackground only when showPauseMenu is true.
@@ -110,7 +98,6 @@ impl Screen {
             | Self::ServerLinks
             | Self::ConfirmLink
             | Self::DialogWarning
-            | Self::DemoIntro
             | Self::DebugOptions => true,
             Self::Playing
             | Self::GameModeSwitcher
@@ -123,7 +110,7 @@ impl Screen {
             | Self::Mod
             // The HUD editor shows the HUD it moves.
             | Self::HudEditor
-            | Self::Studio | Self::Overlay(_) => false,
+            | Self::Studio | Self::EmoteWheel => false,
             // WinScreen.extractBackground: the poem fills the screen with the End portal, the
             // credits alone blur. Game::menu_blur knows which one rolls.
             Self::Win => false,
@@ -219,57 +206,31 @@ fn feedback_link() -> &'static str {
     }
 }
 /// `PauseScreen.createPauseMenu`'s icon tooltips (`SpriteIconButton.withTootip`).
-const ICON_IDS: [&str; 4] = ["report-bugs", "feedback", "friends", "player-reporting"];
 const ICON_LABELS: [&str; 4] = [
     "menu.reportBugs",
     "menu.sendFeedback",
     "gui.friends.open",
     "menu.playerReporting",
 ];
-/// `PauseScreen.createPauseMenu`'s `NO_PLAYERS_TO_REPORT_TOOLTIP`.
-const NO_PLAYERS_TO_REPORT: &str = "menu.playerReporting.no_players";
-/// `PauseScreen.createPauseMenu`'s player reporting icon.
-const PLAYER_REPORTING: usize = 3;
 /// Whether an icon button is active: `reportBugsButton.active =
 /// !dataVersion().isSideSeries()` (26.3 is the `main` series), the feedback
-/// button always, friends when the friends list is shown, and player
-/// reporting only when the integrated server has a player besides us.
-fn icon_active(icon: usize, friends: bool, reporting: bool) -> bool {
+/// button always, friends when the friends list is shown.
+fn icon_active(icon: usize, friends: bool) -> bool {
     match icon {
-        0 | 1 => true,
+        0 | 1 | 3 => true,
         FRIENDS_ICON => friends,
-        PLAYER_REPORTING => reporting,
         _ => false,
     }
 }
-/// The icon's tooltip: `NO_PLAYERS_TO_REPORT_TOOLTIP` while player reporting
-/// has nobody to report, the button's own label otherwise.
-fn icon_label(icon: usize, active: bool) -> &'static str {
-    if icon == PLAYER_REPORTING && !active {
-        NO_PLAYERS_TO_REPORT
-    } else {
-        ICON_LABELS[icon]
-    }
-}
-/// `PauseScreen.createPauseMenu`: the integrated server's `seenPlayers`
-/// without this player decide whether player reporting is offered. A remote
-/// server, or a screen built before the player exists, leaves it live.
-fn reporting_active(integrated: bool, has_player: bool, others: usize) -> bool {
-    !integrated || !has_player || others > 0
-}
-fn icon_id(i: usize) -> u8 {
-    if i == FRIENDS_ICON { 10 } else { 12 + i as u8 }
-}
-fn pause_icon_focus_ids(
-    friends: bool,
-    reporting: bool,
-    removed: &std::collections::HashSet<String>,
-) -> impl Iterator<Item = u8> {
-    (0..ICON_IDS.len())
-        .filter(move |&i| icon_active(i, friends, reporting) && !removed.contains(ICON_IDS[i]))
-        .map(icon_id)
+fn pause_icon_focus_ids(friends: bool) -> Vec<u8> {
+    (0..4)
+        .filter(|&i| icon_active(i, friends))
+        .map(|i| if i == FRIENDS_ICON { 10 } else { 12 + i as u8 })
+        .collect()
 }
 const SPLIT_SETTINGS: &str = "horizon.pages.split_settings";
+/// Starling on Android: the row back to the launcher (`ha_launcher`), the world saved first.
+const LAUNCHER: &str = "starling.launcher.button";
 /// The pause menu's first id for the pages crates registered there: id `ADDED_PAGES + i` opens
 /// registered page `i`.
 const ADDED_PAGES: u8 = 40;
@@ -380,15 +341,6 @@ impl Game<'_> {
     pub(super) fn external_server(&self) -> bool {
         self.remote.is_some() && self.integrated.is_none()
     }
-    /// `PauseScreen.createPauseMenu`: with no seen player besides ours, the
-    /// player reporting icon is inactive and says why on hover.
-    fn player_reporting_active(&self) -> bool {
-        let others = self
-            .remote
-            .as_ref()
-            .map_or(0, |r| r.seen_players_other_than_self());
-        reporting_active(self.integrated.is_some(), self.player.is_some(), others)
-    }
     /// What `PauseScreen.init` reads and this screen can see change while it
     /// is open: the connection, a server's links, the custom-additions dialog
     /// and the rows the registered pages add.
@@ -427,71 +379,8 @@ impl Game<'_> {
             icons: pause_icons(w, h, inputs.links, inputs.additions, &inputs.rows),
         }
     }
-
-    /// The pause screen's built controls in `PauseScreen.init` order, for
-    /// `screen_init_post` listeners.
-    pub(super) fn pause_init_children(&self, w: f32, h: f32) -> Vec<mod_api::ScreenChild> {
-        let fallback;
-        let layout = match self.built_pause(w, h) {
-            Some(layout) => layout,
-            None => {
-                fallback = self.pause_layout(w, h);
-                &fallback
-            }
-        };
-        let mut children = Vec::with_capacity(layout.buttons.len() + layout.icons.len());
-        let friends = self.friends_shown();
-        let reporting = self.player_reporting_active();
-        for &(x, y, width, key, id, active) in &layout.buttons {
-            let key = self.pause_button_key(key);
-            let label = if id == 14 {
-                self.pause_screen_additions()
-                    .map(|(title, _)| title.plain())
-            } else {
-                None
-            };
-            children.push(mod_api::ScreenChild::new(
-                pause_button_child_id(key, id),
-                label.as_deref().unwrap_or(key),
-                [x, y, width, 20.0],
-                active,
-            ));
-            // PauseScreen.createPauseMenu registers the icon row immediately after Statistics.
-            if id == 3 {
-                for (i, &(x, y, _)) in layout.icons.iter().enumerate() {
-                    children.push(mod_api::ScreenChild::new(
-                        ICON_IDS[i],
-                        ICON_LABELS[i],
-                        [x, y, 20.0, 20.0],
-                        icon_active(i, friends, reporting),
-                    ));
-                }
-            }
-        }
-        children
-    }
-
-    fn pause_button_removed(&self, key: &'static str, id: u8) -> bool {
-        let removed = &self.screen_state.removed_children;
-        !removed.is_empty()
-            && removed.contains(pause_button_child_id(self.pause_button_key(key), id).as_ref())
-    }
-
-    fn pause_icon_removed(&self, i: usize) -> bool {
-        self.screen_state.removed_children.contains(ICON_IDS[i])
-    }
-
-    fn pause_button_key(&self, key: &'static str) -> &'static str {
-        if self.options.split_guest && key == "menu.disconnect" {
-            "horizon.split.leave"
-        } else {
-            key
-        }
-    }
     pub(super) fn draw_pause_menu(&mut self, batch: &mut HudBatch) {
-        let cursor = self.cursor.pixel();
         let friends = self.friends_shown();
-        let reporting = self.player_reporting_active();
         let atlas = &self.gui.atlas;
         let (w, h) = (batch.width, batch.height);
         ui::menu_background(batch, atlas, 0.0, 0.0, w, h, true);
@@ -518,47 +407,36 @@ impl Game<'_> {
         };
         let mut tooltip = None;
         for &(x, y, bw, key, id, active) in &layout.buttons {
-            let key = self.pause_button_key(key);
-            if self.pause_button_removed(key, id) {
-                continue;
-            }
             let is_focused = self.pause_focus == Some(id);
-            let hover = active && (ui::hovered(cursor, x, y, bw, 20.0) || is_focused);
+            let hover = active && (ui::hovered(self.cursor, x, y, bw, 20.0) || is_focused);
             let label = match (id, &additions) {
                 (14, Some((label, _))) => label.clone(),
+                _ if self.options.split_guest && key == "menu.disconnect" => {
+                    Text::translate("horizon.split.leave", &[])
+                }
                 _ => Text::translate(key, &[]),
             };
-            let agent_id = pause_button_agent_id(key, id);
             let action = match id {
                 0 => Some(horizon_client::widgets::Action::Back),
                 1 => Some(horizon_client::widgets::Action::Options),
                 2 => Some(horizon_client::widgets::Action::Exit),
                 _ => None,
             };
-            ui::focused_button(
-                batch,
-                atlas,
-                [x, y, bw, 20.0],
-                &label,
-                active,
-                hover,
-                false,
-                action,
-                agent_id,
-            );
+            if let Some(action) = action {
+                ui::action_button(batch, atlas, action, x, y, bw, 20.0, &label, active, hover);
+            } else {
+                ui::button(batch, atlas, x, y, bw, 20.0, &label, active, hover);
+            }
             // PauseScreen's customAdditions button: CUSTOM_OPTIONS_TOOLTIP.
             if (id == 11 || id == 14) && hover {
                 tooltip = Some(Text::translate("menu.custom_options.tooltip", &[]));
             }
         }
         for (i, &(x, y, sprite)) in layout.icons.iter().enumerate() {
-            if self.pause_icon_removed(i) {
-                continue;
-            }
-            let active = icon_active(i, friends, reporting);
-            let is_focused = self.pause_focus == Some(icon_id(i));
-            let hovered = ui::hovered(cursor, x, y, 20.0, 20.0);
-            let hover = active && (hovered || is_focused);
+            let active = icon_active(i, friends);
+            let is_focused = (self.pause_focus == Some(10) && i == FRIENDS_ICON)
+                || (self.pause_focus == Some(12 + i as u8));
+            let hover = active && (ui::hovered(self.cursor, x, y, 20.0, 20.0) || is_focused);
             // The icon has no label: name it for controller focus and the
             // control socket's widget tree.
             if i == FRIENDS_ICON {
@@ -589,8 +467,7 @@ impl Game<'_> {
                     widgets::Narratable::named(t("gui.friends.open.narration"), n.rect, active)
                         .hint(t("gui.friends.open.tooltip"))
                 } else {
-                    widgets::Narratable::button(t(key), n.rect, active)
-                        .hint(t(icon_label(i, active)))
+                    widgets::Narratable::button(t(key), n.rect, active).hint(t(key))
                 }
                 .hovered(hover);
             });
@@ -598,13 +475,11 @@ impl Game<'_> {
             // x + width / 2 - 15 / 2 in integer pixels, untinted even
             // when the button is inactive.
             batch.sprite_scaled(atlas, sprite, x + 3.0, y + 3.0, 15.0, 15.0, u32::MAX);
-            // A disabled widget still shows its tooltip in vanilla; the
-            // reporting icon then says there is nobody to report.
-            if (hovered && (active || i == PLAYER_REPORTING)) || (is_focused && active) {
+            if hover {
                 tooltip = Some(if i == FRIENDS_ICON {
                     Text::literal(super::friends::title())
                 } else {
-                    Text::translate(icon_label(i, active), &[])
+                    Text::translate(ICON_LABELS[i], &[])
                 });
             }
         }
@@ -617,7 +492,7 @@ impl Game<'_> {
                 .into_iter()
                 .map(|(line, _)| line)
                 .collect();
-            ui::tooltip(batch, atlas, &lines, cursor);
+            ui::tooltip(batch, atlas, &lines, self.cursor);
         }
     }
     pub(super) fn execute_pause_action(&mut self, hit: u8) -> Result<()> {
@@ -640,14 +515,16 @@ impl Game<'_> {
             // ConfirmLinkScreen.confirmLink(this, CommonLinks...) on the pause screen.
             12 => self.confirm_trusted_link(BUGS_LINK, Screen::Paused),
             13 => self.confirm_trusted_link(feedback_link(), Screen::Paused),
-            // PauseScreen: `new SocialInteractionsScreen(this)`. A stale
-            // focus does not press it once the seen players are gone.
-            15 => {
-                if self.player_reporting_active() {
-                    self.open_social(true);
-                }
-            }
+            // PauseScreen: `new SocialInteractionsScreen(this)`.
+            15 => self.open_social(true),
             30 => self.open_split_settings(),
+            // The world saves and the game ends as Quit does; the app starts again in the
+            // launcher (android::finish_and_exit).
+            31 => {
+                #[cfg(target_os = "android")]
+                crate::ha_launcher::back_to_launcher();
+                self.begin_closing_save(true)?;
+            }
             id @ ADDED_PAGES.. => {
                 let page = usize::from(id - ADDED_PAGES);
                 self.open_options_at(false, horizon_client::options_ui::Page::Added(page));
@@ -682,15 +559,18 @@ impl Game<'_> {
             .then_some((SPLIT_SETTINGS, 30))
             .into_iter()
             .chain(added)
+            .chain(
+                (cfg!(target_os = "android") && !self.options.split_guest)
+                    .then_some((LAUNCHER, 31)),
+            )
     }
     pub(super) fn pause_click(&mut self) -> Result<()> {
-        let cursor = self.cursor.input();
         let (w, h) = {
             let size = self
                 .renderer
                 .as_ref()
                 .map_or([1, 1], |r| [r.config.width, r.config.height]);
-            let b = HudBatch::new(size, self.settings.gui_scale_inputs());
+            let b = self.interface_batch(size);
             (b.width, b.height)
         };
         let fallback;
@@ -701,25 +581,30 @@ impl Game<'_> {
                 &fallback
             }
         };
-        let reporting = self.player_reporting_active();
-        let friends_shown = self.friends_shown();
         let icons = layout.icons;
         let hit = layout
             .buttons
             .iter()
             .copied()
-            .find(|b| {
-                b.5 && !self.pause_button_removed(b.3, b.4)
-                    && ui::hovered(cursor, b.0, b.1, b.2, 20.0)
-            })
+            .find(|b| b.5 && ui::hovered(self.cursor, b.0, b.1, b.2, 20.0))
             .map(|b| b.4)
             .or_else(|| {
-                (0..icons.len())
-                    .filter(|&i| {
-                        !self.pause_icon_removed(i) && icon_active(i, friends_shown, reporting)
-                    })
-                    .find(|&i| ui::hovered(cursor, icons[i].0, icons[i].1, 20.0, 20.0))
-                    .map(icon_id)
+                // The report bugs, feedback and player reporting icons (ids 12, 13 and 15).
+                [0, 1, 3]
+                    .into_iter()
+                    .find(|&i| ui::hovered(self.cursor, icons[i].0, icons[i].1, 20.0, 20.0))
+                    .map(|i| 12 + i as u8)
+            })
+            .or_else(|| {
+                (self.friends_shown()
+                    && ui::hovered(
+                        self.cursor,
+                        icons[FRIENDS_ICON].0,
+                        icons[FRIENDS_ICON].1,
+                        20.0,
+                        20.0,
+                    ))
+                .then_some(10)
             });
         if let Some(id) = hit {
             self.pause_focus = Some(id);
@@ -734,7 +619,7 @@ impl Game<'_> {
                 .renderer
                 .as_ref()
                 .map_or([1, 1], |r| [r.config.width, r.config.height]);
-            let b = HudBatch::new(size, self.settings.gui_scale_inputs());
+            let b = self.interface_batch(size);
             (b.width, b.height)
         };
         let fallback;
@@ -752,16 +637,11 @@ impl Game<'_> {
         let mut active_ids: Vec<u8> = buttons
             .iter()
             .copied()
-            .filter(|b| b.5 && !self.pause_button_removed(b.3, b.4))
+            .filter(|b| b.5)
             .map(|b| b.4)
             .collect();
         let friends = self.friends_shown();
-        let reporting = self.player_reporting_active();
-        active_ids.extend(pause_icon_focus_ids(
-            friends,
-            reporting,
-            &self.screen_state.removed_children,
-        ));
+        active_ids.extend(pause_icon_focus_ids(friends));
         if active_ids.is_empty() {
             return Ok(());
         }
@@ -802,12 +682,13 @@ impl Game<'_> {
                 let mut rects: Vec<(u8, f32, f32, f32)> = buttons
                     .iter()
                     .copied()
-                    .filter(|b| active_ids.contains(&b.4))
+                    .filter(|b| b.5)
                     .map(|b| (b.4, b.0, b.1, b.2))
                     .collect();
+                let friends = self.friends_shown();
                 for (i, &(x, y, _)) in icons.iter().enumerate() {
-                    let id = icon_id(i);
-                    if active_ids.contains(&id) {
+                    if icon_active(i, friends) {
+                        let id = if i == FRIENDS_ICON { 10 } else { 12 + i as u8 };
                         rects.push((id, x, y, 20.0));
                     }
                 }
@@ -848,7 +729,7 @@ impl Game<'_> {
                 }
             }
             KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space => {
-                if let Some(hit) = self.pause_focus.filter(|id| active_ids.contains(id)) {
+                if let Some(hit) = self.pause_focus {
                     self.audio.play_button_click();
                     self.execute_pause_action(hit)?;
                 }
@@ -859,7 +740,6 @@ impl Game<'_> {
     }
     /// DeathScreen: gradient, the title at double size, the cause and score.
     pub(super) fn draw_death_screen(&mut self, batch: &mut HudBatch) {
-        let cursor = self.cursor.pixel();
         let atlas = &self.gui.atlas;
         let (w, h) = (batch.width, batch.height);
         // fillGradient(0x60500000 -> 0xA0803030).
@@ -900,7 +780,7 @@ impl Game<'_> {
             confirm.draw_active(
                 batch,
                 atlas,
-                cursor,
+                self.cursor,
                 [&labels[0], &labels[1]],
                 opened.elapsed().as_millis() >= 1000,
             );
@@ -931,7 +811,7 @@ impl Game<'_> {
         let score = Text::translate(
             "deathScreen.score.value",
             &[Text::colored(
-                self.experience.score.to_string(),
+                self.experience.total.to_string(),
                 text::YELLOW,
             )],
         );
@@ -950,7 +830,7 @@ impl Game<'_> {
             .is_none_or(|t| t.elapsed().as_millis() >= 1000);
         for (x, y, key, id) in death_buttons(w, h, self.level.hardcore) {
             let is_focused = self.death_focus == Some(id);
-            let hover = active && (ui::hovered(cursor, x, y, 200.0, 20.0) || is_focused);
+            let hover = active && (ui::hovered(self.cursor, x, y, 200.0, 20.0) || is_focused);
             ui::button(
                 batch,
                 atlas,
@@ -968,11 +848,15 @@ impl Game<'_> {
         // styled cause shows its hover tooltip, and a clickable one asks for
         // the hand.
         if let Some(cause) = &self.ui.death_text
-            && let Some(style) =
-                death_style_at(&|c, style| atlas.font.advance(c, style), cause, w, cursor)
+            && let Some(style) = death_style_at(
+                &|c, style| atlas.font.advance(c, style),
+                cause,
+                w,
+                self.cursor,
+            )
         {
             if let Some(hover) = &style.hover {
-                ui::tooltip(batch, atlas, &[(**hover).clone()], cursor);
+                ui::tooltip(batch, atlas, &[(**hover).clone()], self.cursor);
             }
             if style.click.is_some() {
                 widgets::request_cursor(widgets::Cursor::PointingHand);
@@ -990,7 +874,6 @@ impl Game<'_> {
         Ok(())
     }
     pub(super) fn death_click(&mut self) -> Result<()> {
-        let cursor = self.cursor.input();
         if self
             .ui
             .died_at
@@ -1010,7 +893,7 @@ impl Game<'_> {
                 &title,
                 &Text::literal(""),
             );
-            if let Some(yes) = confirm.answer_at(cursor) {
+            if let Some(yes) = confirm.answer_at(self.cursor) {
                 self.death_focus = Some(if yes { 0 } else { 1 });
                 self.death_confirm_answer(yes)?;
             }
@@ -1024,8 +907,12 @@ impl Game<'_> {
             if let Some(text::Style {
                 click: Some(ClickEvent::OpenUrl(url)),
                 ..
-            }) = death_style_at(&|c, style| atlas.font.advance(c, style), cause, mid, cursor)
-            {
+            }) = death_style_at(
+                &|c, style| atlas.font.advance(c, style),
+                cause,
+                mid,
+                self.cursor,
+            ) {
                 self.click_url(url);
                 return Ok(());
             }
@@ -1034,10 +921,10 @@ impl Game<'_> {
             .renderer
             .as_ref()
             .map_or([1, 1], |r| [r.config.width, r.config.height]);
-        let b = HudBatch::new(size, self.settings.gui_scale_inputs());
+        let b = self.interface_batch(size);
         let hit = death_buttons(b.width, b.height, self.level.hardcore)
             .into_iter()
-            .find(|d| ui::hovered(cursor, d.0, d.1, 200.0, 20.0))
+            .find(|d| ui::hovered(self.cursor, d.0, d.1, 200.0, 20.0))
             .map(|d| d.3);
         if let Some(id) = hit {
             self.death_focus = Some(id);
@@ -1150,34 +1037,11 @@ impl Game<'_> {
     }
 }
 
-fn pause_button_agent_id(key: &'static str, id: u8) -> Option<&'static str> {
-    match id {
-        0 => Some("back-to-game"),
-        1 => Some("options"),
-        2 => Some(match key {
-            "menu.disconnect" => "disconnect",
-            "horizon.split.leave" => "leave",
-            _ => "save-and-quit-to-title",
-        }),
-        3 => Some("statistics"),
-        4 => Some("advancements"),
-        9 => Some("world-options"),
-        11 => Some("server-links"),
-        14 => Some("custom-additions"),
-        30 => Some("splitscreen-settings"),
-        _ => None,
-    }
-}
-
-fn pause_button_child_id(key: &'static str, id: u8) -> std::borrow::Cow<'static, str> {
-    pause_button_agent_id(key, id).map_or_else(|| format!("pause-button-{id}").into(), Into::into)
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        ADDED_PAGES, PLAYER_REPORTING, SPLIT_SETTINGS, Screen, death_buttons, icon_label,
-        pause_buttons, pause_icon_focus_ids, pause_icons, reporting_active,
+        ADDED_PAGES, SPLIT_SETTINGS, Screen, death_buttons, pause_buttons, pause_icon_focus_ids,
+        pause_icons,
     };
 
     #[test]
@@ -1232,7 +1096,7 @@ mod tests {
             Screen::GameModeSwitcher,
             Screen::Social,
             Screen::Playing,
-            Screen::Overlay("emote_wheel"),
+            Screen::EmoteWheel,
             Screen::Mod,
             Screen::Studio,
             Screen::Win,
@@ -1249,7 +1113,6 @@ mod tests {
             Screen::ServerLinks,
             Screen::ConfirmLink,
             Screen::DialogWarning,
-            Screen::DemoIntro,
             Screen::CommandBlock,
             Screen::BlockEditor,
             Screen::DebugOptions,
@@ -1274,43 +1137,15 @@ mod tests {
     fn pause_icons_report_bugs_and_feedback_are_active_like_vanilla() {
         use super::{FRIENDS_ICON, icon_active};
         // PauseScreen.createPauseMenu: the bug and feedback buttons are live,
-        // friends follows its list, player reporting follows the seen players.
-        assert!(icon_active(0, false, true) && icon_active(1, false, true));
-        assert!(icon_active(FRIENDS_ICON, true, false) && !icon_active(FRIENDS_ICON, false, false));
-        assert!(icon_active(PLAYER_REPORTING, false, true));
-        assert!(!icon_active(PLAYER_REPORTING, true, false));
+        // friends follows its list, player reporting opens the social screen.
+        assert!(icon_active(0, false) && icon_active(1, false) && icon_active(3, false));
+        assert!(icon_active(FRIENDS_ICON, true) && !icon_active(FRIENDS_ICON, false));
     }
 
     #[test]
     fn pause_keyboard_focus_includes_the_active_icon_buttons() {
-        let removed = Default::default();
-        assert!(pause_icon_focus_ids(false, true, &removed).eq([12, 13, 15]));
-        assert!(pause_icon_focus_ids(true, true, &removed).eq([12, 13, 10, 15]));
-        assert!(pause_icon_focus_ids(true, false, &removed).eq([12, 13, 10]));
-        let removed = ["friends".to_owned(), "report-bugs".to_owned()].into();
-        assert!(pause_icon_focus_ids(true, true, &removed).eq([13, 15]));
-        assert_ne!(
-            super::pause_button_child_id("menu.options", super::ADDED_PAGES),
-            super::pause_button_child_id("menu.options", 1)
-        );
-    }
-
-    /// `PauseScreen.createPauseMenu`: player reporting is inactive when the
-    /// integrated server has seen nobody but this player, and its tooltip then
-    /// says `menu.playerReporting.no_players`.
-    #[test]
-    fn player_reporting_follows_the_seen_players() {
-        assert!(!reporting_active(true, true, 0));
-        assert!(reporting_active(true, true, 1));
-        // No player yet: createPauseMenu skips the check.
-        assert!(reporting_active(true, false, 0));
-        // A remote server: the seen players are not the integrated server's.
-        assert!(reporting_active(false, true, 0));
-        assert_eq!(
-            icon_label(PLAYER_REPORTING, false),
-            "menu.playerReporting.no_players"
-        );
-        assert_eq!(icon_label(PLAYER_REPORTING, true), "menu.playerReporting");
+        assert_eq!(pause_icon_focus_ids(false), [12, 13, 15]);
+        assert_eq!(pause_icon_focus_ids(true), [12, 13, 10, 15]);
     }
 
     #[test]

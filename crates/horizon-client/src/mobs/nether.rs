@@ -47,7 +47,7 @@ impl Goal for BlazeAttack {
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
         m.ai.target
             .and_then(|t| cx.w.target_info(t))
-            .is_some_and(|t| t.alive && !(t.is_player && (t.creative || !t.can_be_seen_as_enemy)))
+            .is_some_and(|t| t.alive && !(t.is_player && t.creative))
     }
     fn start(&mut self, _: &mut Mob, _: &mut Cx) {
         self.step = 0;
@@ -122,15 +122,12 @@ impl Goal for BlazeAttack {
                         triangle(m, zd, 2.297 * sqd),
                     ];
                     let start = Vec3::new(m.position.x, m.position.y + half + 0.5, m.position.z);
-                    cx.events.push(MobEvent::Projectile(
-                        Projectile::fireball(
-                            ProjectileKind::SmallFireball,
-                            start,
-                            Some(Who::Mob(m.id)),
-                            dir,
-                        )
-                        .shot_by(m.yaw, m.head_pitch),
-                    ));
+                    cx.events.push(MobEvent::Projectile(Projectile::fireball(
+                        ProjectileKind::SmallFireball,
+                        start,
+                        Some(Who::Mob(m.id)),
+                        dir,
+                    )));
                 }
             }
             m.look_at_speed([t.position.x, t.eye_y, t.position.z], 10.0, 10.0);
@@ -156,7 +153,7 @@ pub fn blaze_server_ai_step(m: &mut Mob, cx: &mut Cx) {
     }
     if let Some(t) = m.ai.target.and_then(|t| cx.w.target_info(t))
         && t.alive
-        && !(t.is_player && (t.creative || !t.can_be_seen_as_enemy))
+        && !(t.is_player && t.creative)
         && t.eye_y > m.eye_y() + m.extra.vector[0]
     {
         // (0.3F - y) * 0.3F: the floats widened.
@@ -166,14 +163,10 @@ pub fn blaze_server_ai_step(m: &mut Mob, cx: &mut Cx) {
 }
 /// `BlazeModel.setupAnim`: three rings of rods circling and bobbing.
 pub fn blaze_anim(s: &State, p: &mut Poses) {
-    const PARTS: [&str; 12] = [
-        "part0", "part1", "part2", "part3", "part4", "part5", "part6", "part7", "part8", "part9",
-        "part10", "part11",
-    ];
     let age = s.age;
     let mut angle = age * PI * -0.1;
     for i in 0..4 {
-        let part = p.get(PARTS[i]);
+        let part = p.get(&format!("part{i}"));
         part[1] = -2.0 + ((i * 2) as f32 + age).mul_add(0.25, 0.0).mcos();
         part[0] = angle.mcos() * 9.0;
         part[2] = angle.msin() * 9.0;
@@ -181,7 +174,7 @@ pub fn blaze_anim(s: &State, p: &mut Poses) {
     }
     angle = PI / 4.0 + age * PI * 0.03;
     for i in 4..8 {
-        let part = p.get(PARTS[i]);
+        let part = p.get(&format!("part{i}"));
         part[1] = 2.0 + (((i * 2) as f32 + age) * 0.25).mcos();
         part[0] = angle.mcos() * 7.0;
         part[2] = angle.msin() * 7.0;
@@ -189,7 +182,7 @@ pub fn blaze_anim(s: &State, p: &mut Poses) {
     }
     angle = 0.471_238_94 + age * PI * -0.05;
     for i in 8..12 {
-        let part = p.get(PARTS[i]);
+        let part = p.get(&format!("part{i}"));
         part[1] = 11.0 + ((i as f32 * 1.5 + age) * 0.5).mcos();
         part[0] = angle.mcos() * 5.0;
         part[2] = angle.msin() * 5.0;
@@ -199,7 +192,8 @@ pub fn blaze_anim(s: &State, p: &mut Poses) {
     p.xrot("head", s.x_rot.to_radians());
 }
 
-/// `Ghast.explosionPower`'s `Extra::ints` slot.
+/// `Ghast.explosionPower`'s `Extra::ints` slot (a named field would grow
+/// `mobs.rs`, which is over the file-size limit).
 const EXPLOSION_POWER: usize = 0;
 
 pub fn register_ghast(m: &mut Mob) {
@@ -404,17 +398,14 @@ impl Goal for GhastShoot {
                     m.position.y + half + 0.5,
                     m.position.z + view[1] * 4.0,
                 );
-                cx.events.push(MobEvent::Projectile(
-                    Projectile::fireball(
-                        ProjectileKind::LargeFireball {
-                            power: m.extra.ints[EXPLOSION_POWER],
-                        },
-                        start,
-                        Some(Who::Mob(m.id)),
-                        dir,
-                    )
-                    .shot_by(m.yaw, m.head_pitch),
-                ));
+                cx.events.push(MobEvent::Projectile(Projectile::fireball(
+                    ProjectileKind::LargeFireball {
+                        power: m.extra.ints[EXPLOSION_POWER],
+                    },
+                    start,
+                    Some(Who::Mob(m.id)),
+                    dir,
+                )));
                 self.charge = -40;
             }
         } else if self.charge > 0 {
@@ -425,20 +416,10 @@ impl Goal for GhastShoot {
 }
 /// `GhastModel.animateTentacles`.
 pub fn ghast_anim(s: &State, p: &mut Poses) {
-    const TENTACLES: [&str; 9] = [
-        "tentacle0",
-        "tentacle1",
-        "tentacle2",
-        "tentacle3",
-        "tentacle4",
-        "tentacle5",
-        "tentacle6",
-        "tentacle7",
-        "tentacle8",
-    ];
-    for (i, name) in TENTACLES.into_iter().enumerate() {
-        if p.has(name) {
-            p.xrot(name, 0.2 * (s.age * 0.3 + i as f32).msin() + 0.4);
+    for i in 0..9 {
+        let name = format!("tentacle{i}");
+        if p.has(&name) {
+            p.xrot(&name, 0.2 * (s.age * 0.3 + i as f32).msin() + 0.4);
         }
     }
 }

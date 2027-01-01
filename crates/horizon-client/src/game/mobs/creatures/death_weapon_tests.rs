@@ -160,7 +160,7 @@ fn weapon_case(item: &str, enchantment: &str, level: u32, projectile: bool, swap
             if projectile {
                 let trident = item == "minecraft:trident";
                 let kind = if trident {
-                    ProjectileKind::Trident { critical: false }
+                    ProjectileKind::Trident
                 } else {
                     ProjectileKind::Arrow {
                         base_damage: 2.0,
@@ -198,28 +198,28 @@ fn weapon_case(item: &str, enchantment: &str, level: u32, projectile: bool, swap
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn death_weapon_a_longbow_power_ii_survives_hand_change() {
     crate::game::native_entity_refs::tests::run_on_guest_stack(|| {
         weapon_case("minecraft:bow", "minecraft:power", 2, true, false);
     });
 }
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn death_weapon_b_crossbow_piercing_i() {
     crate::game::native_entity_refs::tests::run_on_guest_stack(|| {
         weapon_case("minecraft:crossbow", "minecraft:piercing", 1, true, false);
     });
 }
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn death_weapon_c_trident_loyalty_ii() {
     crate::game::native_entity_refs::tests::run_on_guest_stack(|| {
         weapon_case("minecraft:trident", "minecraft:loyalty", 2, true, false);
     });
 }
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn death_weapon_d_sharpness_v_sword_reads_live_axe() {
     crate::game::native_entity_refs::tests::run_on_guest_stack(|| {
         weapon_case(
@@ -232,7 +232,7 @@ fn death_weapon_d_sharpness_v_sword_reads_live_axe() {
     });
 }
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn death_weapon_e_fall_has_no_weapon() {
     if isolated() {
         return;
@@ -323,9 +323,8 @@ fn wasm_weapon_dispatch(
             answer_len = answer.bytes().len()
         )
     };
-    let bytes = wat::parse_str(horizon_mod_wasm::fixture::by_name(
-        &format!(
-            r#"(module
+    let bytes = wat::parse_str(format!(
+        r#"(module
       (@custom "dylink.0" "\01\04\00\00\00\00")
       (import "env" "memory" (memory 1))
       (import "env" "__indirect_function_table" (table 1 funcref))
@@ -353,12 +352,10 @@ fn wasm_weapon_dispatch(
         i32.const 49152 i32.const 0 i32.store
         i64.const 211106232532996)
     )"#,
-            layout = *mod_api::wire::LAYOUT,
-            request = escape(request.bytes()),
-            answer = escape(answer.bytes()),
-            answer_len = answer.bytes().len()
-        ),
-        &[("Backend", "living_weapon_item")],
+        layout = *mod_api::wire::LAYOUT,
+        request = escape(request.bytes()),
+        answer = escape(answer.bytes()),
+        answer_len = answer.bytes().len()
     ))
     .unwrap();
     let module = horizon_mod_wasm::fixture::module(&bytes).unwrap();

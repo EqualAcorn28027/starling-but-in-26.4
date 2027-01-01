@@ -81,7 +81,6 @@ fn setup(game: &mut Game<'_>) -> &'static ModMenuType {
             max_players: 2,
             integrated: false,
             levels: Default::default(),
-            level_seeds: Default::default(),
         },
     )
     .unwrap();
@@ -90,7 +89,6 @@ fn setup(game: &mut Game<'_>) -> &'static ModMenuType {
         slots: 37,
         data_slots: 0,
         results: vec![],
-        inputs: vec![],
         links: Some(ModLinks {
             from: 10,
             count: 27,
@@ -100,7 +98,6 @@ fn setup(game: &mut Game<'_>) -> &'static ModMenuType {
             size: 3,
             result: 0,
         }),
-        player_equipment: false,
     });
     let t = &*MENU_TYPE;
     game.world.block_entities.insert(
@@ -153,14 +150,13 @@ fn setup(game: &mut Game<'_>) -> &'static ModMenuType {
         craft: None,
         links: vec![],
         asks_still_valid: false,
-        block_entity_generation: None,
     });
     game.lan.as_mut().unwrap().hub.guests.push(guest);
     t
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn lent_chest_supplies_transfer_and_placement_and_is_written_back() {
     crate::game::native_entity_refs::tests::with_game(|game| {
         setup(game);
@@ -212,7 +208,7 @@ fn lent_chest_supplies_transfer_and_placement_and_is_written_back() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn sources_skip_invalid_answers_and_keep_exactly_first_sixty_four() {
     crate::game::native_entity_refs::tests::with_game(|game| {
         let t = setup(game);
@@ -258,7 +254,7 @@ fn sources_skip_invalid_answers_and_keep_exactly_first_sixty_four() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn inventory_menu_does_not_ask_recipe_sources() {
     crate::game::native_entity_refs::tests::with_game(|game| {
         setup(game);
@@ -274,7 +270,7 @@ fn inventory_menu_does_not_ask_recipe_sources() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn menu_links_expose_chest_contents_in_the_answering_tick() {
     crate::game::native_entity_refs::tests::with_game(|game| {
         setup(game);
@@ -327,7 +323,7 @@ fn menu_links_expose_chest_contents_in_the_answering_tick() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn menu_links_skip_a_furnace_the_mod_names() {
     crate::game::native_entity_refs::tests::with_game(|game| {
         setup(game);

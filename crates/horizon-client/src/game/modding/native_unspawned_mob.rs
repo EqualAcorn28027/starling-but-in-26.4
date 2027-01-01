@@ -14,7 +14,7 @@ use super::Game;
 use super::api_values::TryIntoEngine;
 use super::living_attributes::{AttributeWrite, collect_equipment, write_unspawned_attribute};
 use horizon_client::mobs::finalize::{Ageable, Group};
-use horizon_client::mobs::{Mob, Species, equine, llama, render};
+use horizon_client::mobs::{Mob, equine, llama, render, tame};
 use horizon_client::text::Text;
 use horizon_world::attribute_map::ValueKind;
 use horizon_world::attributes::Operation;
@@ -251,19 +251,6 @@ impl Game<'_> {
         self.with_lent_mob(mob, |m| Ok(m.extra.spawn_tags.clone()))
     }
 
-    /// Whether the mob is a baby (`LivingEntity.isBaby`). The dragon, lent without a mob, is
-    /// never one; another lend without its mob can't tell.
-    pub(super) fn unspawned_mob_baby(
-        &self,
-        mob: UnspawnedMobRef,
-    ) -> Result<bool, UnspawnedMobError> {
-        self.with_lent(mob, |l| match &l.mob {
-            Some(m) => Ok(m.is_baby()),
-            None if l.kind == "minecraft:ender_dragon" => Ok(false),
-            None => Err(UnspawnedMobError::Unsupported),
-        })
-    }
-
     /// The mob's custom name, if it has one.
     pub(super) fn unspawned_mob_custom_name(
         &self,
@@ -337,10 +324,7 @@ pub(in crate::game) fn native_spawn_group(group: &Group, epoch: WorldEpoch) -> O
         },
         Group::Wolf(a, v) => SpawnGroup::Wolf {
             ageable: native_ageable(a),
-            variant: Identifier::parse(&horizon_client::mobs::pack_variants::qualified(
-                horizon_client::mobs::finalize::variant_name(Species::Wolf, *v),
-            ))
-            .ok()?,
+            variant: Identifier::parse(tame::WOLF_VARIANTS.get(usize::from(*v))?.0).ok()?,
         },
         Group::School(leader, look) => SpawnGroup::School {
             leader: EntityRef::new(epoch, *leader),
@@ -411,9 +395,12 @@ pub(in crate::game) fn spawn_group(group: &SpawnGroup) -> Option<Group> {
             ageable: a,
             variant,
         } => {
-            let name = format!("{}:{}", variant.namespace(), variant.path());
-            let i = horizon_client::mobs::finalize::find_variant_index(Species::Wolf, &name)?;
-            Group::Wolf(ageable(a), i)
+            if variant.namespace() != "minecraft" {
+                return None;
+            }
+            let name = variant.path();
+            let i = tame::WOLF_VARIANTS.iter().position(|(n, _)| *n == name)?;
+            Group::Wolf(ageable(a), i as u8)
         }
         SpawnGroup::School { leader, tropical } => Group::School(
             leader.id(),
@@ -474,12 +461,7 @@ impl UnspawnedMobEdits for Edits<'_, '_> {
             if !m.set_equipment_stack(slot as usize, stack) {
                 return Err(UnspawnedMobError::Unsupported);
             }
-            collect_equipment(
-                &game.motion.attributes,
-                world_items!(game),
-                &world_stations!(game).enchantments,
-                m,
-            );
+            collect_equipment(&game.motion.attributes, world_items!(game), m);
             Ok(())
         })
     }
@@ -585,7 +567,6 @@ impl Edits<'_, '_> {
             write_unspawned_attribute(
                 &game.motion.attributes,
                 world_items!(game),
-                &world_stations!(game).enchantments,
                 m,
                 &attribute.to_string(),
                 write,
@@ -648,7 +629,7 @@ mod tests {
     /// What a listener edits through the editor is on the mob that joins the
     /// level, and the handle reads the edits back inside the call.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES and an isolated process for native mods"]
     fn edits_through_the_editor_are_on_the_mob_that_joins() {
         type Seen = (
             Result<Identifier, UnspawnedMobError>,
@@ -715,7 +696,7 @@ mod tests {
     /// A handle kept past its hook reads `Expired`, and the next call's
     /// editor refuses it the same way: it reaches only its own lend.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES and an isolated process for native mods"]
     fn a_handle_kept_past_its_hook_is_expired() {
         let kept: Arc<Mutex<Vec<UnspawnedMobRef>>> = Arc::default();
         let refused = Arc::new(Mutex::new(Vec::new()));
@@ -748,45 +729,10 @@ mod tests {
         assert_ne!(kept[0], kept[1], "each call lends anew");
     }
 
-    /// `baby` is `LivingEntity.isBaby` on the lent mob: a negative age on a type that can be
-    /// one, so a frog with one is still an adult. The dragon, lent without a mob, never is a
-    /// baby, another lend without its mob is `Unsupported`, and a handle kept past its lend is
-    /// expired.
-    #[test]
-    #[ignore = "daily"]
-    fn an_unspawned_mobs_baby_reads_its_age_and_type() {
-        with_game(|game| {
-            let baby = |game: &Game<'_>, kind: &str, mob: Option<&mut Mob>| {
-                game.lend_unspawned(kind, AT, mob, |handle, _| handle.baby(game))
-            };
-            let lent = |game: &mut Game<'_>, kind: &str| {
-                let id = game
-                    .spawn_mob(kind, AT, false, SpawnSite::Finalizing(Reason::Natural))
-                    .unwrap();
-                game.mobs.iter().find(|m| m.id == id).unwrap().clone()
-            };
-            let mut pig = lent(game, "minecraft:pig");
-            assert_eq!(baby(game, "minecraft:pig", Some(&mut pig)), Ok(false));
-            pig.extra.age = -24000;
-            assert_eq!(baby(game, "minecraft:pig", Some(&mut pig)), Ok(true));
-            let mut frog = lent(game, "minecraft:frog");
-            frog.extra.age = -24000;
-            assert_eq!(baby(game, "minecraft:frog", Some(&mut frog)), Ok(false));
-            assert_eq!(baby(game, "minecraft:ender_dragon", None), Ok(false));
-            assert_eq!(
-                baby(game, "minecraft:pig", None),
-                Err(UnspawnedMobError::Unsupported),
-                "a lend without its mob"
-            );
-            let kept = game.lend_unspawned("minecraft:pig", AT, Some(&mut pig), |handle, _| handle);
-            assert_eq!(kept.baby(game), Err(UnspawnedMobError::Expired));
-        });
-    }
-
     /// `Flow::Cancel` skips finalization and keeps the listener's edits on
     /// the mob that still joins; `spawn_cancelled` adds no mob at all.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES and an isolated process for native mods"]
     fn both_cancels_keep_their_contract_with_edits() {
         let max_health = id("minecraft:max_health");
         listening(
@@ -833,7 +779,7 @@ mod tests {
     /// leaves there is what finalization reads: an ageable group whose later
     /// members are all babies makes this pig one.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES and an isolated process for native mods"]
     fn the_group_a_listener_leaves_is_what_finalization_reads() {
         with_game(|game| {
             let alone = spawn_pig(game).unwrap();
@@ -894,7 +840,7 @@ mod tests {
     /// and the mob in the caller's slot is the one that was lent, mod goal
     /// and all, not a copy (whose mod goal would have no goal) or a default.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn a_panicking_listener_still_ends_the_lend() {
         let installed = || vec![mod_api::ModEntry::new("kept-goal", Box::new(KeptGoalMod))];
         mod_platform::testing::with_mods(installed().into(), || {

@@ -15,7 +15,7 @@ use horizon_world::{
         FluidSections, FluidTagId,
     },
     fluid::{FluidHeightWorld, FluidKind, FluidState},
-    fluid_flow::FluidFlowWorld,
+    fluid_flow::{FluidFlowWorld, flow_at},
     registry::BlockStateId,
 };
 type Error = std::convert::Infallible;
@@ -99,25 +99,6 @@ pub fn update_entity_fluids(
     fluids: &FluidResources,
     context: &LoopContext,
 ) -> (f64, f64, bool) {
-    update_entity_fluids_with_budget(
-        bounds, position, eye_y, velocity, world, fluids, context, 4096,
-    )
-}
-/// [`update_entity_fluids`] with a caller-sized scan budget: an entity whose
-/// box spans more cells than the default budget (an area effect cloud at the
-/// maximum radius 32 spans 65x65 cells in one layer, more when its 0.5-high
-/// box straddles a Y boundary) needs room for every cell visit plus the
-/// chunk and section checks, or the scan gives up and reports no fluid.
-pub fn update_entity_fluids_with_budget(
-    bounds: Aabb,
-    position: Vec3,
-    eye_y: f64,
-    velocity: &mut Vec3,
-    world: &World,
-    fluids: &FluidResources,
-    context: &LoopContext,
-    budget: usize,
-) -> (f64, f64, bool) {
     let mut interaction = EntityFluidInteraction::new([WATER, LAVA]);
     let mut scene = EntityFluidWorld {
         bounds,
@@ -128,7 +109,7 @@ pub fn update_entity_fluids_with_budget(
         fluids,
         context,
     };
-    if interaction.update(&mut scene, false, budget).is_err() {
+    if interaction.update(&mut scene, false, 4096).is_err() {
         return (0.0, 0.0, false);
     }
     let water_height = interaction.fluid_height(&scene, WATER);
@@ -148,41 +129,11 @@ pub fn update_entity_fluids_with_budget(
     );
     (water_height, lava_height, eye_in_water)
 }
-/// [`update_entity_fluids`] for water alone (`updateInWaterStateAndDoWaterCurrentPushing`):
-/// the water height, and the water's current added to `velocity`. The shared scan still
-/// reads every fluid's state and height, but only water's current is asked for (and so only
-/// water reaches the `fluid_flow` hook) or pushes.
-pub fn update_entity_water(
-    bounds: Aabb,
-    position: Vec3,
-    eye_y: f64,
-    velocity: &mut Vec3,
-    world: &World,
-    fluids: &FluidResources,
-    context: &LoopContext,
-) -> f64 {
-    let mut interaction = EntityFluidInteraction::new([WATER]);
-    let mut scene = EntityFluidWorld {
-        bounds,
-        position,
-        eye_y,
-        velocity,
-        world,
-        fluids,
-        context,
-    };
-    if interaction.update(&mut scene, false, 4096).is_err() {
-        return 0.0;
-    }
-    let water_height = interaction.fluid_height(&scene, WATER);
-    let _ = interaction.apply_current(&mut scene, WATER, 0.014);
-    water_height
-}
 impl ItemEntity {
     /// `Entity.getEyeY` of an item (eye height 0.2125), where
     /// `updateFluidHeightAndDoFluidPushing` reads the fluid.
     pub fn fluid_eye_y(&self) -> f64 {
-        self.position.y + Self::EYE_HEIGHT
+        self.position.y + f64::from(0.2125f32)
     }
     /// The fluid push as the game runs it, for the unit tests.
     #[cfg(test)]
@@ -203,19 +154,18 @@ impl ExperienceOrb {
     /// orb's box and pushes its velocity by any water or lava current; water
     /// resets its fall, and `Entity.baseTick` halves it in lava (`isInLava`
     /// is false on the orb's first tick, `Entity.firstTick`). Answers
-    /// `isEyeInFluid(FluidTags.WATER)` for the effective eye, normally `0.425`
-    /// above the orb's feet, `isInWater`, and `isInLava` (before
-    /// `Entity.firstTick` is taken into account).
+    /// `isEyeInFluid(FluidTags.WATER)` for the eye the scan reads, `0.425`
+    /// above the orb's feet, and `isInWater`.
     pub fn update_fluids(
         &mut self,
         world: &World,
         fluids: &FluidResources,
         context: &LoopContext,
-    ) -> (bool, bool, bool) {
+    ) -> (bool, bool) {
         let (water, lava, eye) = update_entity_fluids(
             self.bounds(),
             self.position,
-            self.position.y + self.eye_height(),
+            self.position.y + f64::from(0.425f32),
             &mut self.velocity,
             world,
             fluids,
@@ -228,7 +178,7 @@ impl ExperienceOrb {
         if lava > 0.0 && self.ticks > 1 {
             self.fall_distance *= 0.5;
         }
-        (eye, water > 0.0, lava > 0.0)
+        (eye, water > 0.0)
     }
 }
 impl ArmorStand {
@@ -382,6 +332,43 @@ impl FluidFlowWorld for FlowLevel<'_> {
     }
 }
 
+/// `FluidState.getFlow` at `p`: the way the water or lava there flows (nothing when still or
+/// none). Create's water wheels turn by it.
+pub fn flow_vector(world: &World, fluids: &FluidResources, p: [i32; 3]) -> Vec3 {
+    struct Scene<'a> {
+        world: &'a World,
+        fluids: &'a FluidResources,
+    }
+    impl FluidFlowWorld for Scene<'_> {
+        type Error = Error;
+        type Block = BlockStateId;
+        fn fluid(&mut self, p: BlockPos) -> Result<FluidState, Error> {
+            Ok(self.fluids.fluid(self.world.block(p.x, p.y, p.z)))
+        }
+        fn block(&mut self, p: BlockPos) -> Result<BlockStateId, Error> {
+            Ok(self.world.block(p.x, p.y, p.z))
+        }
+        fn blocks_fluid_flow(&self, s: BlockStateId) -> bool {
+            self.fluids.blocks_flow(s)
+        }
+        fn is_ice_class(&self, s: BlockStateId) -> bool {
+            self.fluids.ice(s)
+        }
+        fn is_face_sturdy(
+            &mut self,
+            s: BlockStateId,
+            _: BlockPos,
+            d: Direction,
+        ) -> Result<bool, Error> {
+            Ok(self.fluids.sturdy(s, d))
+        }
+    }
+    let mut scene = Scene { world, fluids };
+    let state = fluids.fluid(world.block(p[0], p[1], p[2]));
+    let Ok(flow) = flow_at(&mut scene, state, BlockPos::new(p[0], p[1], p[2]));
+    flow
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -389,7 +376,6 @@ mod tests {
     /// while the pool itself, its edge on a solid floor and the air beside it
     /// have no current.
     #[test]
-    #[ignore = "daily"]
     fn fluid_flow_runs_away_from_a_pool_and_is_zero_in_still_water() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../.local/horizon-client")
@@ -439,7 +425,6 @@ mod tests {
         }
     }
     #[test]
-    #[ignore = "daily"]
     fn items_follow_flowing_water_but_still_water_has_no_horizontal_push() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../.local/horizon-client")
@@ -473,18 +458,14 @@ mod tests {
         let item = ItemEntity {
             attachment_lifetime: Default::default(),
             fall_distance: 0.0,
-            random: horizon_core::random::EntityRandom::own(
-                horizon_core::random::LegacyRandom::new(0),
-            ),
+            random: horizon_core::random::LegacyRandom::new(0),
             rotation: [0.0, 0.0],
             join: Default::default(),
-            section_order: 0,
             no_gravity: false,
             id: 1,
             health: 5,
             fire_ticks: 0,
             stack: crate::items::ItemStack {
-                stack_id: horizon_core::provenance::StackId::NONE,
                 item: "minecraft:sugar_cane".into(),
                 count: 1,
                 damage: 0,
@@ -496,7 +477,6 @@ mod tests {
             previous: at,
             velocity: Vec3::ZERO,
             on_ground: false,
-            support: Default::default(),
             vertical_collision: false,
             horizontal_collision: false,
             age: 0,
@@ -506,7 +486,6 @@ mod tests {
             needs_sync: false,
             stuck: Vec3::ZERO,
             was_touching_water: false,
-            size_answer: None,
         };
         let mut still = item.clone();
         assert!(still.tick(
@@ -560,7 +539,6 @@ mod tests {
     /// orb in flowing water gains velocity along the flow and moves, while an orb
     /// in still source water does not gain horizontal velocity (#7442).
     #[test]
-    #[ignore = "daily"]
     fn experience_orbs_follow_flowing_water_but_still_water_has_no_horizontal_push() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../.local/horizon-client")
@@ -596,7 +574,6 @@ mod tests {
             fall_distance: 0.0,
             rotation: [0.0, 0.0],
             join: Default::default(),
-            section_order: 0,
             no_gravity: false,
             id: 1,
             position: at,
@@ -605,15 +582,11 @@ mod tests {
             value: 1,
             age: 0,
             on_ground: false,
-            support: Default::default(),
             count: 1,
             ticks: 0,
             health: 5,
             air: 300,
             following: None,
-            first_tick: false,
-            fire_ticks: 0,
-            size_answer: None,
         };
         let mut still = orb.clone();
         assert!(still.tick(
@@ -672,7 +645,6 @@ mod tests {
     /// surface, with its eye in the water, floats (`setUnderwaterMovement`)
     /// instead of falling.
     #[test]
-    #[ignore = "daily"]
     fn an_orb_whose_eye_dips_into_water_floats_with_its_feet_in_air() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../.local/horizon-client")
@@ -703,7 +675,6 @@ mod tests {
             fall_distance: 0.0,
             rotation: [0.0, 0.0],
             join: Default::default(),
-            section_order: 0,
             no_gravity: false,
             id: 1,
             position: at,
@@ -712,15 +683,11 @@ mod tests {
             value: 1,
             age: 0,
             on_ground: false,
-            support: Default::default(),
             count: 1,
             ticks: 0,
             health: 5,
             air: 300,
             following: None,
-            first_tick: false,
-            fire_ticks: 0,
-            size_answer: None,
         };
         assert!(orb.tick(
             &world,
@@ -746,7 +713,6 @@ mod tests {
     /// still source water does not. Vanilla's boat tick runs this before
     /// `floatBoat` scales the velocity, which is what `game::boats` does.
     #[test]
-    #[ignore = "daily"]
     fn a_boat_box_is_pushed_by_the_current_it_sits_in() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../.local/horizon-client")
@@ -812,7 +778,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
     fn armor_stands_follow_flowing_water_but_markers_and_still_water_stay_in_place() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../.local/horizon-client")

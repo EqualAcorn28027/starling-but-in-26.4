@@ -19,11 +19,7 @@ use horizon_client::{
     text::Text,
 };
 use horizon_core::nbt::Tag;
-use horizon_protocol::packets::play::Clientbound;
-use std::collections::HashSet;
-
-#[cfg(test)]
-mod tab_latency_tests;
+use std::collections::{HashMap, HashSet};
 
 /// What `ServerPlayer` last recorded for the criteria that follow the player.
 #[derive(Default)]
@@ -64,46 +60,6 @@ impl Recorded {
     }
 }
 #[derive(Default)]
-struct EntityHolderCache {
-    /// The score holders followed by the team members from the last lookup.
-    /// Keeping the names makes direct edits to the public scoreboard fields visible.
-    names: Vec<String>,
-    uuids: HashSet<[i32; 4]>,
-}
-
-impl EntityHolderCache {
-    fn uuids(&mut self, board: &Scoreboard) -> &HashSet<[i32; 4]> {
-        let current = board
-            .scores
-            .keys()
-            .map(String::as_str)
-            .chain(board.team_members());
-        if self
-            .names
-            .iter()
-            .map(String::as_str)
-            .eq(current)
-        {
-            return &self.uuids;
-        }
-
-        self.names = board
-            .scores
-            .keys()
-            .cloned()
-            .chain(board.team_members().map(str::to_owned))
-            .collect();
-        self.uuids = self
-            .names
-            .iter()
-            .filter(|holder| holder.len() == 36)
-            .filter_map(|holder| uuid_from_text(holder))
-            .collect();
-        &self.uuids
-    }
-}
-
-#[derive(Default)]
 pub(super) struct ScoreState {
     pub board: Scoreboard,
     /// `/data ... storage`.
@@ -111,13 +67,6 @@ pub(super) struct ScoreState {
     pub stopwatches: horizon_client::stopwatches::Stopwatches,
     loaded: bool,
     recorded: Recorded,
-    entity_holders: EntityHolderCache,
-}
-
-impl ScoreState {
-    pub(in crate::game) fn entity_holder_uuids(&mut self) -> &HashSet<[i32; 4]> {
-        self.entity_holders.uuids(&self.board)
-    }
 }
 
 fn in_range(v: i32, (lo, hi): IntRange) -> bool {
@@ -135,24 +84,18 @@ fn pet_team<'a>(board: &'a Scoreboard, own: &str, owner: Option<&str>) -> Option
 fn tame_owner(m: &horizon_client::mobs::Mob) -> Option<[i32; 4]> {
     m.extra.tame.then_some(m.extra.owner).flatten()
 }
-/// `OwnableEntity.getRootOwner`: the owner, or that owner's own root owner
-/// while it is a tamed pet itself, following owners until one is no tamed
-/// pet. `pet_owner` is the owner of the tamed pet with a UUID, if it has
-/// one. Vanilla walks with a seen-set of UUIDs and answers no owner when the
-/// walk revisits one (only `/data` can make such a loop).
-fn root_owner(
-    owner: [i32; 4],
-    pet_owner: impl Fn([i32; 4]) -> Option<[i32; 4]>,
-) -> Option<[i32; 4]> {
-    let mut seen = HashSet::from([owner]);
-    let mut owner = owner;
-    loop {
+/// `TamableAnimal.getRootOwner`: the owner, or that owner's own root owner
+/// while it is a tamed pet itself. `pet_owner` is the owner of the tamed pet
+/// with a UUID, if it has one.
+fn root_owner(mut owner: [i32; 4], pet_owner: impl Fn([i32; 4]) -> Option<[i32; 4]>) -> [i32; 4] {
+    // shortcut: vanilla has no cycle check, this bound stops a hand-made loop.
+    for _ in 0..64 {
         match pet_owner(owner) {
-            Some(next) if seen.insert(next) => owner = next,
-            Some(_) => return None,
-            None => return Some(owner),
+            Some(next) => owner = next,
+            None => break,
         }
     }
+    owner
 }
 
 impl Game<'_> {
@@ -167,37 +110,23 @@ impl Game<'_> {
     /// The border `dim`'s level saved. The Overworld also reads the root file older Horizon
     /// builds wrote for their one shared border; the other levels start from the default.
     pub(super) fn load_border(&self, dim: super::Dim) -> horizon_client::worldborder::WorldBorder {
-        let mut root = save::read_saved_dat(&self.border_path(dim));
+        let mut root = save::read_dat(&self.border_path(dim));
         if root.is_none() && dim == super::Dim::Overworld {
-            root = save::read_saved_dat(&self.world_root.join("data/minecraft/world_border.dat"));
+            root = save::read_dat(&self.world_root.join("data/minecraft/world_border.dat"));
         }
-        let border = root
-            .as_ref()
+        root.as_ref()
             .and_then(|root| root.get("data"))
             .map(horizon_client::worldborder::WorldBorder::unpack)
-            .unwrap_or_default();
-        self.levels.limit_border(border)
+            .unwrap_or_default()
     }
-    /// Save the border of the level in place (`SavedData`, one per level). `WorldBorder`'s
-    /// listeners `setDirty` on every change, a change back to the default included, so a level
-    /// with a saved border writes it again whatever it holds; a default border with no file yet
-    /// writes nothing, as vanilla's new, clean `WorldBorder` does.
+    /// Save the border of the level in place (`SavedData`, one per level).
     pub(super) fn save_border(&self) {
         if !self.score.loaded || self.remote.is_some() {
             return;
         }
-        let path = self.border_path(self.dim);
-        // The Overworld also loads the root file older builds wrote: a reset must replace it.
-        let saved = path.exists()
-            || (self.dim == super::Dim::Overworld
-                && self
-                    .world_root
-                    .join("data/minecraft/world_border.dat")
-                    .exists());
-        // Not `!= WorldBorder::default()`: that counts `max-world-size`, which is never saved.
-        if (saved || !self.border.is_default_when_saved())
+        if self.border != horizon_client::worldborder::WorldBorder::default()
             && let Err(e) = save::write_dat(
-                &path,
+                &self.border_path(self.dim),
                 Tag::compound([
                     ("data", self.border.pack()),
                     ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
@@ -213,7 +142,7 @@ impl Game<'_> {
             return;
         }
         self.score.loaded = true;
-        if let Some(root) = save::read_saved_dat(&self.scoreboard_path())
+        if let Some(root) = save::read_dat(&self.scoreboard_path())
             && let Some(data) = root.get("data")
         {
             self.score.board = Scoreboard::unpack(data);
@@ -222,52 +151,6 @@ impl Game<'_> {
             horizon_client::command_storage::CommandStorage::load(&self.world_root);
         self.score.stopwatches = horizon_client::stopwatches::Stopwatches::load(&self.world_root);
         self.sync_score_registries();
-    }
-    /// A region game's board and storage are the server's as lent; from its next tick on it reads the global
-    /// tick's snapshot of them (global_scores.rs).
-    pub(super) fn lend_scoreboard_from(&mut self, from: &Game<'_>) {
-        if from.score.loaded {
-            self.adopt_shared_scores(Some(&from.score.board), Some(&from.score.storage));
-        } else {
-            self.load_scoreboard();
-        }
-        self.regions.scores.forget_snapshot();
-    }
-    /// The board and storage a region reads: the global tick's (with this region's own changes the snapshot does
-    /// not hold yet, which the caller applies after). Never read from disk afterwards.
-    pub(super) fn adopt_shared_scores(
-        &mut self,
-        board: Option<&Scoreboard>,
-        storage: Option<&horizon_client::command_storage::CommandStorage>,
-    ) {
-        self.score.loaded = true;
-        if let Some(b) = board
-            && self.score.board != *b
-        {
-            self.score.board.clone_from(b);
-            self.sync_hub_teams();
-        }
-        if let Some(s) = storage
-            && !self.score.storage.same_contents(s)
-        {
-            self.score.storage.clone_from(s);
-        }
-    }
-    /// The teams this game's players' names are shown with (chat, the tab list, death messages): the board's.
-    /// The server's game sets them as it sends the board ([`Game::lan_sync_scoreboard`]); a region, when its copy
-    /// of the board changes.
-    pub(super) fn sync_hub_teams(&mut self) {
-        if let Some(host) = self.lan.as_mut()
-            && host.hub.teams != self.score.board.teams
-        {
-            host.hub.teams.clone_from(&self.score.board.teams);
-        }
-    }
-    /// What region game `w` changed of the board, the storage and the boss bars and the global tick has not taken
-    /// in yet is the server's now: its region comes home.
-    pub(super) fn merge_region_scores(&mut self, w: &mut Game<'_>) {
-        w.send_score_changes();
-        self.take_in_score_changes();
     }
     pub(super) fn save_scoreboard(&mut self) {
         if !self.score.loaded || self.remote.is_some() {
@@ -312,7 +195,7 @@ impl Game<'_> {
             .filter(|(_, locks)| locks.get(PLAYER_NAME) == Some(&false))
             .map(|(o, _)| o.clone())
             .collect();
-        reg.teams = board.teams_streamed().iter().map(|t| t.name.clone()).collect();
+        reg.teams = board.teams.iter().map(|t| t.name.clone()).collect();
         reg.tracked = board.tracked();
         reg.storages = self.score.storage.keys();
         reg.stopwatches = self.score.stopwatches.ids();
@@ -321,7 +204,7 @@ impl Game<'_> {
     // ---- score holders ---------------------------------------------------
 
     /// `ScoreHolder.getScoreboardName`: the player's name, an entity's UUID.
-    pub(in crate::game) fn holder_name(&mut self, t: Target) -> Option<String> {
+    pub(super) fn holder_name(&mut self, t: Target) -> Option<String> {
         match t {
             Target::Player => Some(self.acting_player_name().to_owned()),
             Target::Guest(conn) => self.command_guest(conn).map(|g| g.name.clone()),
@@ -357,7 +240,7 @@ impl Game<'_> {
             Target::Knot(id) => self.persist.uuids.get(&id).map(|&u| uuid_text(u)),
         }
     }
-    pub(in crate::game) fn holder_for(&mut self, t: Target) -> Option<Holder> {
+    fn holder_for(&mut self, t: Target) -> Option<Holder> {
         let name = self.holder_name(t)?;
         let shown = feedback_name(self.target_name(t), &name);
         Some(Holder {
@@ -381,10 +264,9 @@ impl Game<'_> {
         let uuid = uuid_from_text(name).filter(|_| name.len() == 36)?;
         self.target_with_uuid(uuid)
     }
-    /// The saved compound an entity's components and command tags are read
-    /// from (`Entity.saveWithoutId`); `None` without one.
-    fn saved_entity(&self, t: Target) -> Option<&Tag> {
-        match t {
+    /// `Entity.getTags` (the `Tags` list of the saved entity).
+    pub(super) fn tags_of(&self, t: Target) -> Vec<String> {
+        let raw = match t {
             Target::Mob(id)
             | Target::Item(id)
             | Target::Stand(id)
@@ -419,13 +301,9 @@ impl Game<'_> {
                 .iter()
                 .find(|f| f.id == id)
                 .and_then(|f| f.saved.as_ref().map(|s| &s.1)),
-            // A natural knot keeps no saved compound.
+            // A natural knot keeps no saved compound: it has no tags.
             Target::Knot(_) => None,
-        }
-    }
-    /// `Entity.getTags` (the `Tags` list of the saved entity).
-    pub(super) fn tags_of(&self, t: Target) -> Vec<String> {
-        let raw = self.saved_entity(t);
+        };
         match raw.and_then(|r| r.get("Tags")) {
             Some(Tag::List(l)) => l
                 .iter()
@@ -436,16 +314,6 @@ impl Game<'_> {
                 .collect(),
             _ => Vec::new(),
         }
-    }
-    /// `Entity.get(CUSTOM_DATA)`: the `data` compound of the saved entity.
-    /// An entity with no saved compound, or no `data` key, still has the empty
-    /// component (`CustomData.EMPTY`), so that is what it answers.
-    pub(super) fn custom_data_of(&self, t: Target) -> Option<Tag> {
-        let data = self.saved_entity(t).and_then(|raw| match raw.get("data") {
-            Some(Tag::Compound(data)) => Some(data.clone()),
-            _ => None,
-        });
-        Some(Tag::Compound(data.unwrap_or_default()))
     }
     /// The selector options that need the scoreboard or entity data: which
     /// of `candidates` pass `scores=`, `team=` and `tag=`.
@@ -516,18 +384,9 @@ impl Game<'_> {
                 }
             }
             if ok && !s.predicates.is_empty() {
-                // `EntitySelectorOptions`' `predicate` option: the datapack
-                // predicate with the entity as `this` and the entity's
-                // position as origin. A player's `PlayerPredicate` reads that
-                // player's food, level, stats, recipes and advancements, as
-                // `/execute if predicate` does: fill what the predicates ask.
-                let asked = (s.predicates.iter())
-                    .filter_map(|(id, _)| self.fns.store.predicates.get(id))
-                    .fold(
-                        horizon_client::advancements::FactsAsked::default(),
-                        |all, json| all.or(horizon_client::advancements::facts_asked_in(json)),
-                    );
-                let view = self.entity_view_asking(t, asked);
+                // EntityPredicates: the datapack predicate with the entity as
+                // `this` and the entity's position as origin.
+                let view = self.entity_view_of(t);
                 let origin = self.target_position(t).unwrap_or_default();
                 for (id, negated) in &s.predicates {
                     // EntitySelectorOptions rejects a missing registry entry
@@ -607,13 +466,11 @@ impl Game<'_> {
     /// what changed on the board since it was last sent it (all of it on
     /// joining), lan/scoreboard.rs.
     pub(super) fn lan_sync_scoreboard(&mut self) {
-        // The region has a snapshot; the server sends scoreboard updates.
-        if self.regions.worker {
-            return;
-        }
-        if self.lan.as_ref().is_none_or(|host| {
-            host.hub.guests.iter().all(|g| !g.placed) && !host.hub.has_roster_others()
-        }) {
+        if self
+            .lan
+            .as_ref()
+            .is_none_or(|host| host.hub.guests.iter().all(|g| !g.placed))
+        {
             return;
         }
         self.load_scoreboard();
@@ -622,35 +479,12 @@ impl Game<'_> {
         };
         host.hub.teams.clone_from(&self.score.board.teams);
         let view = horizon_client::lan::scoreboard::View::of(&self.score.board);
-        host.hub.sync_scoreboard_others(&view);
-        host.hub.guests.update_where(
-            // The rows the closure below would leave as they are are not edited.
-            |g| g.placed && (!g.scoreboard_synced || g.scoreboard != view),
-            |g| {
-                if !g.placed {
-                    return;
-                }
-                let packets = if !g.scoreboard_synced {
-                    g.scoreboard_synced = true;
-                    view.initial_packets()
-                } else if g.scoreboard != view {
-                    g.scoreboard.changes(&view)
-                } else {
-                    return;
-                };
-                if g.sent_sidebar_claims_slot
-                    && packets.iter().any(
-                        |packet| matches!(packet, Clientbound::SetDisplayObjective(d) if d.slot == 1),
-                    )
-                {
-                    g.sent_sidebar_claims_slot = false;
-                }
-                if !packets.is_empty() {
-                    g.send_all(&packets);
-                }
+        host.hub.guests.update_all(|g| {
+            if g.placed && g.scoreboard != view {
+                g.send_all(&g.scoreboard.changes(&view));
                 g.scoreboard = view.clone();
-            },
-        );
+            }
+        });
     }
     /// `ServerPlayer.doTick` score updates and the statistic criteria.
     pub(super) fn tick_scoreboard(&mut self) {
@@ -812,7 +646,7 @@ impl Game<'_> {
                 .iter()
                 .find(|mob| mob.id == id)
                 .and_then(tame_owner)
-        })?;
+        });
         let owner_name = if let Some(mob) = loaned(root) {
             self.scoreboard_name(mob.id, root)
         } else {
@@ -852,7 +686,7 @@ impl Game<'_> {
                 .extra
                 .owner
         };
-        let root = root_owner(owner, pet_owner)?;
+        let root = root_owner(owner, pet_owner);
         Some(match self.target_by_uuid(ints_uuid(root))? {
             Target::Player => self.acting_player_name().to_owned(),
             Target::Guest(conn) => self.command_guest(conn)?.name.clone(),
@@ -868,31 +702,12 @@ impl Game<'_> {
         if self.score.board.teams.is_empty() {
             return Default::default();
         }
-        // No holder is on a team: no mob is, and neither is a pet's owner, so the pass below, which
-        // formats the scoreboard name of every entity of the level every tick, finds nothing.
-        if self.score.board.team_members().next().is_none() {
-            return horizon_client::mobs::Teams {
-                player: self.player_team(),
-                mobs: Default::default(),
-            };
-        }
         // One pass over the mobs, not one per mob.
-        // Keyed by ids and names: the fast hasher (these sets were the server's SipHash hot spot).
-        let tame_owners: horizon_client::fast_hash::FxHashMap<u32, [i32; 4]> = self
+        let tame_owners: HashMap<u32, [i32; 4]> = self
             .mobs
             .iter()
             .filter_map(|m| Some((m.id, tame_owner(m)?)))
             .collect();
-        // A mob is on a team through its own name (a holder of the team) or, tamed, through its
-        // owner's. Its name is its UUID's text (or a remote player's name), so the holders that
-        // are such texts are read once, and an entity none of them names, with no tame owner,
-        // has no team: the answer `team_with_owner` gives, without formatting its name.
-        let members: Vec<&str> = self.score.board.team_members().collect();
-        let uuids: horizon_client::fast_hash::FxHashSet<[i32; 4]> = members
-            .iter()
-            .filter_map(|m| uuid_from_text(m).filter(|u| uuid_text(*u) == *m))
-            .collect();
-        let names: horizon_client::fast_hash::FxHashSet<&str> = members.into_iter().collect();
         horizon_client::mobs::Teams {
             player: self.player_team(),
             mobs: self
@@ -900,19 +715,6 @@ impl Game<'_> {
                 .uuids
                 .keys()
                 .filter_map(|id| {
-                    if !tame_owners.contains_key(id) {
-                        let own = match self.remote_player_name(*id) {
-                            Some(name) => names.contains(name),
-                            None => self
-                                .persist
-                                .uuids
-                                .get(id)
-                                .is_some_and(|u| uuids.contains(u)),
-                        };
-                        if !own {
-                            return None;
-                        }
-                    }
                     let owner = || tame_owners.get(id).copied();
                     Some((*id, self.team_with_owner(*id, owner)?))
                 })
@@ -1030,17 +832,6 @@ impl Game<'_> {
                         o.insert(key.into(), Comp::Array(list));
                     }
                 }
-                // `ComponentUtils.resolveStyle`: a `show_text` hover's
-                // contents resolve with the component's own context.
-                if let Some(Comp::Object(hover)) = o.get_mut("hover_event")
-                    && hover.get("action").and_then(Comp::as_str) == Some("show_text")
-                {
-                    for key in ["value", "contents"] {
-                        if let Some(value) = hover.remove(key) {
-                            hover.insert(key.to_owned(), self.resolve_component(value));
-                        }
-                    }
-                }
                 Comp::Object(o)
             }
             Comp::Array(list) => Comp::Array(
@@ -1126,7 +917,7 @@ impl Game<'_> {
 impl Game<'_> {
     /// Advance the skin slots to a new frame with what the last one drew, and
     /// store any finished skin downloads into the atlas.
-    pub(super) fn flush_skin_atlas(&mut self) {
+    pub(super) fn flush_skin_slots(&mut self) {
         let (ready, drawn) = {
             let mut downloads = self.skin_downloads.borrow_mut();
             (downloads.take_ready(), downloads.take_drawn())
@@ -1135,18 +926,7 @@ impl Game<'_> {
         for (location, rgba) in ready {
             self.store_skin(location, rgba);
         }
-    }
-
-    pub(super) fn flush_skin_slots(&mut self) {
-        self.flush_skin_atlas();
         self.client_hooks_frame();
-    }
-    /// What `draw_tab_list` does for the world's skins, on a frame that
-    /// doesn't draw the tab list layer.
-    pub(super) fn skins_frame_without_tab_list(&mut self) {
-        self.flush_skin_slots();
-        self.update_remote_skins();
-        self.publish_tab_object_skins();
     }
     /// `Hud.extractTabList`: the player list while the player-list key is
     /// held. A local world shows it with a joined LAN guest or a `list`
@@ -1193,6 +973,16 @@ impl Game<'_> {
                 let mut me = TabPlayer::new(uuid, PLAYER_NAME);
                 me.game_mode = self.mode_id();
                 me.skin = "entity/player/wide/steve".into();
+                // The player's own skin (Skin Customization, else Ely.by's), on the model too:
+                // without a server's profiles nothing else gives it one.
+                let own = self.worn_skin();
+                if let Some(m) = self.player_model.as_mut() {
+                    m.skin = own.as_ref().map(|(skin, _)| skin.clone());
+                    m.slim = own.as_ref().is_some_and(|(_, slim)| *slim);
+                }
+                if let Some((skin, _)) = own {
+                    me.skin = skin;
+                }
                 let guests = self.lan.as_ref().map_or(&[][..], |h| &h.hub.guests);
                 let players = local_tab_players(me, guests);
                 let upside_down = players
@@ -1220,9 +1010,6 @@ impl Game<'_> {
         for p in players.iter_mut().filter(|p| faces.contains(&p.uuid)) {
             p.skin = self.face_skin(p.uuid, &p.skin);
         }
-        let mut latency_width = tab_list::LATENCY_WIDTH;
-        self.native_tab_list_latency_width(&mut latency_width);
-        let draw_latency = mod_api::__private::listened(mod_api::HookId::TabListLatencyDraw);
         let board = &self.score.board;
         let objective = board.display_objective(sb::SLOT_LIST);
         let up = |id: u128| upside_down.contains(&id);
@@ -1247,35 +1034,8 @@ impl Game<'_> {
             upside_down: &up,
             mark: &marked,
         };
-        let mut slots = Vec::new();
-        let draws = self.tab_list.layout_with_latency(
-            &inputs,
-            &self.gui.atlas.font,
-            latency_width,
-            draw_latency.then_some(&mut slots),
-        );
-        let atlas = &self.gui.atlas;
-        let mut start = 0;
-        for slot in slots {
-            let at = slot.sprite_at;
-            horizon_client::hud_layout::paint(batch, atlas, &draws[start..at]);
-            let mark = batch.vertices.len();
-            let mut canceled = false;
-            self.native_tab_list_latency_draw(
-                slot.player.uuid,
-                &slot.player.name,
-                slot.player.latency,
-                slot.bounds,
-                batch,
-                &mut canceled,
-            );
-            if batch.vertices.len() != mark {
-                let [x0, y0, x1, y1] = slot.bounds.map(|n| n as f32);
-                batch.clip_since(mark, x0, y0, x1, y1);
-            }
-            start = at + usize::from(canceled);
-        }
-        horizon_client::hud_layout::paint(batch, atlas, &draws[start..]);
+        let draws = self.tab_list.layout(&inputs, &self.gui.atlas.font);
+        horizon_client::hud_layout::paint(batch, &self.gui.atlas, &draws);
     }
 }
 
@@ -1350,10 +1110,6 @@ impl Env for GameEnv<'_, '_> {
         &mut self.g.score.board
     }
     fn select(&mut self, selector: &Selector) -> Vec<Holder> {
-        // Found where the command was typed, among every region's players too (region_scatter.rs, `holder_pins`).
-        if let Some(found) = self.g.pinned_holders(selector) {
-            return found;
-        }
         let found = self.g.select(selector);
         found
             .into_iter()
@@ -1566,22 +1322,16 @@ mod team_tests {
         // wolf answers the player's team, not the cat's.
         let pet_owner = |pet: [i32; 4]| (pet == CAT).then_some(STEVE);
         let root = root_owner(CAT, pet_owner);
-        assert_eq!(root, Some(STEVE));
-        let root_name = if root == Some(STEVE) {
-            "Steve"
-        } else {
-            "nobody"
-        };
+        assert_eq!(root, STEVE);
+        let root_name = if root == STEVE { "Steve" } else { "nobody" };
         assert_eq!(
             team_name(pet_team(&board, &uuid_text(WOLF), Some(root_name))),
             Some("red")
         );
-        // An owner loop (only `/data` can make one) revisits a UUID in the
-        // seen-set: no root owner, as vanilla answers.
+        // An owner loop (only `/data` can make one) stops instead of hanging.
         let looped = |uuid: [i32; 4]| Some(if uuid == WOLF { CAT } else { WOLF });
-        assert_eq!(root_owner(WOLF, looped), None);
-        // So does a pet that owns itself.
-        assert_eq!(root_owner(WOLF, Some), None);
+        let root = root_owner(WOLF, looped);
+        assert!(root == WOLF || root == CAT);
     }
 
     #[test]
@@ -1608,8 +1358,6 @@ mod criterion_tests;
 mod empty_tag_tests;
 #[cfg(test)]
 mod guest_advancement_tests;
-#[cfg(test)]
-mod team_without_members_tests;
 
 #[cfg(test)]
 mod source_holder_tests;

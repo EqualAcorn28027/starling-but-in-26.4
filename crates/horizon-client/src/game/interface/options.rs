@@ -3,10 +3,11 @@
 use super::{Game, ResizeState, Screen};
 use horizon_client::{
     Result,
+    graphics::Graphics,
     hdr_calibration::WindowState,
     hud::HudBatch,
     lang,
-    options_ui::{Event, Page},
+    options_ui::{Event, Page, SkinAction},
     window::{FrameContext, InactivityFpsLimit, framerate_limit},
 };
 use serde_json::{Value, json};
@@ -17,99 +18,49 @@ pub(super) const ACCESSIBILITY_HELP_LINK: &str = "https://aka.ms/MinecraftJavaAc
 
 pub(super) const CONTROL_HELP: &[&str] = &[
     "options-get [KEY...]           options.txt values by key, with their type, range or choices",
-    "options-set KEY VALUE          set an option (enums by name, keys as key.keyboard.w, lists as JSON; pickedShaderPack: a pack file or id; horizon-graphics.txt keys as that file writes them), apply and save it",
+    "options-set KEY VALUE          set an option (enums by name, keys as key.keyboard.w, lists as JSON), apply and save it",
+    "graphics-get [KEY...]          Horizon's graphics settings (graphics.txt) by key",
+    "graphics-set KEY VALUE         set a Horizon graphics setting (resolutionScale 25..200, presentMode, workers...), apply and save it",
 ];
 
-#[derive(Clone, Copy)]
-pub(in crate::game) struct FrameLimit {
-    pub(super) value: i32,
-    #[cfg(feature = "horizon-extras")]
-    cap: Option<frame_cap::Source>,
-}
-
-impl FrameLimit {
-    pub(super) const UNLIMITED: Self = Self::plain(260);
-
-    pub(in crate::game) const fn plain(value: i32) -> Self {
-        Self {
-            value,
-            #[cfg(feature = "horizon-extras")]
-            cap: None,
-        }
+/// The catalog's shelf for a page's Catalog button.
+#[cfg(target_os = "android")]
+fn catalog_shelf(shelf: horizon_client::options_ui::CatalogShelf) -> starling_catalog::Shelf {
+    use horizon_client::options_ui::CatalogShelf;
+    match shelf {
+        CatalogShelf::Mods => starling_catalog::Shelf::Mods,
+        CatalogShelf::ResourcePacks => starling_catalog::Shelf::ResourcePacks,
+        CatalogShelf::ShaderPacks => starling_catalog::Shelf::ShaderPacks,
     }
 }
 
-/// `DebugEntryFps.display`: 260 means unlimited.
-impl std::fmt::Display for FrameLimit {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.value == 260 {
-            return f.write_str("inf");
-        }
-        write!(f, "{}", self.value)?;
-        #[cfg(feature = "horizon-extras")]
-        if let Some(cap) = self.cap {
-            write!(f, " ({cap})")?;
-        }
-        Ok(())
-    }
-}
-
-#[cfg(feature = "horizon-extras")]
-mod frame_cap {
-    #[derive(Clone, Copy)]
-    pub(super) enum Source {
-        Battery,
-        Mod,
-    }
-
-    /// The last override wins: a mod changing the limit shows `Mod`; otherwise a strict
-    /// battery-mode reduction shows `Battery`. Temporary graphics tuning stays plain.
-    pub(super) fn source(vanilla: i32, battery: i32, tuned: i32, effective: i32) -> Option<Source> {
-        if effective != tuned {
-            Some(Source::Mod)
-        } else if tuned == battery && battery < vanilla {
-            Some(Source::Battery)
-        } else {
-            None
-        }
-    }
-
-    impl std::fmt::Display for Source {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            let key = match self {
-                Self::Battery => "Battery Mode",
-                Self::Mod => "horizon.mods.browse.project",
-            };
-            f.write_str(&horizon_client::lang::get(key))
-        }
-    }
-}
-
-/// Apply battery mode, title-screen graphics tuning and the native hook in order.
-fn resolve_framerate_limit(
-    vanilla: i32,
-    battery_limit: impl FnOnce(i32) -> i32,
-    tuning_active: bool,
-    apply_mod: impl FnOnce(&mut i32),
-) -> FrameLimit {
-    let battery = battery_limit(vanilla);
-    let tuned = if tuning_active {
-        battery.min(8)
+/// Starling: on a phone a menu over the world (pause, inventory, ...) draws at most 60 frames a
+/// second. A paused game's menu draws its kept backdrop (`menu_blur_cache`) so cheaply that it
+/// ran at 300+ FPS, warming the phone for nothing. A computer keeps its limit.
+fn menu_frame_cap(limit: i32, has_screen: bool) -> i32 {
+    if cfg!(target_os = "android") && has_screen {
+        limit.min(60)
     } else {
-        battery
-    };
-    // A native mod may replace it: lower, raise up to 260 (unlimited), or 0 to skip rendering.
-    let mut hooked = tuned;
-    apply_mod(&mut hooked);
-    let value = if hooked >= 0 { hooked.min(260) } else { tuned };
-    FrameLimit {
-        value,
-        #[cfg(feature = "horizon-extras")]
-        cap: frame_cap::source(vanilla, battery, tuned, value),
+        limit
     }
 }
 
 impl Game<'_> {
+    /// One of the game's folders (packs, shader packs, mods) in the file manager. On a phone the
+    /// Files app shows it through Starling's own provider, wherever the game keeps it. A folder it
+    /// can't show from the app's private files gets the offer of the Starling folder instead.
+    fn open_game_folder(&mut self, dir: &std::path::Path) {
+        let _ = std::fs::create_dir_all(dir);
+        #[cfg(target_os = "android")]
+        if horizon_client::platform::open_folder(dir) != Some(true)
+            && horizon_client::logging::game_home() == horizon_client::logging::private_home()
+        {
+            self.ask_files_offer();
+        }
+        #[cfg(not(target_os = "android"))]
+        super::packs::open_folder(dir);
+    }
+
     pub(super) fn save_title_options(&mut self) {
         if let Some(title) = &self.title
             && (title.last_server != self.settings.file.string("lastServer")
@@ -127,7 +78,7 @@ impl Game<'_> {
             self.settings.save(&Self::options_path());
         }
     }
-    /// `options-get` and `options-set`; None for other commands.
+    /// `options-get`, `options-set`, `graphics-get` and `graphics-set`; None for other commands.
     pub(super) fn options_control(&mut self, words: &[&str], line: &str) -> Result<Option<Value>> {
         match words[0] {
             "options-get" => {
@@ -146,31 +97,6 @@ impl Game<'_> {
                 }
                 Ok(Some(json!({ "options": options })))
             }
-            // The picked shader pack is horizon-graphics.txt's, not options.txt's: set it through
-            // the Shader Packs screen's path (a file in shaderpacks/, a pack id, or empty for none).
-            "options-set" if words.get(1) == Some(&"pickedShaderPack") => {
-                // From the line, as the value below: a file's name keeps its spaces.
-                let picked = line
-                    .trim_start()
-                    .strip_prefix("options-set")
-                    .and_then(|rest| rest.trim_start().strip_prefix("pickedShaderPack"))
-                    .map_or("", str::trim)
-                    .to_owned();
-                let (key, _) =
-                    horizon_client::shader_pack_list::resolve(&Self::shader_packs_dir(), &picked);
-                let events = self
-                    .ui
-                    .options
-                    .pick_shader_pack(&mut self.settings, key.clone());
-                self.handle_option_events(events)?;
-                self.ui_wait.clicked();
-                Ok(Some(json!({
-                    "ok": true,
-                    "key": "pickedShaderPack",
-                    "option": key,
-                    "file": horizon_client::graphics::FILE,
-                })))
-            }
             "options-set" => {
                 let key = words.get(1).ok_or("options-set KEY VALUE")?;
                 // The value runs to the end of the line (lists, server names).
@@ -181,70 +107,82 @@ impl Game<'_> {
                     .map(str::trim)
                     .filter(|v| !v.is_empty())
                     .ok_or("options-set KEY VALUE: missing the value")?;
-                if !horizon_client::options_file::keys().contains(key) {
-                    return self.set_graphics_option(key, value).map(Some);
+                let narrator = self.settings.narrator();
+                let reduced = self.settings.reduced_debug_info;
+                self.settings = self.settings.with_option(key, value)?;
+                if self.settings.reduced_debug_info != reduced {
+                    self.debug_entries.invalidate();
                 }
-                self.apply_client_option(key, value)?;
+                // As the options screen applies a change (OptionInstance.set
+                // runs the narrator's onValueUpdate for a new value only).
+                let mut events = vec![Event::Changed];
+                if self.settings.narrator() != narrator {
+                    events.push(Event::Narrator);
+                }
+                self.handle_option_events(events)?;
+                match *key {
+                    "lang" => self.load_language(&self.settings.language.clone()),
+                    "resourcePacks" | "incompatibleResourcePacks" => self.reload_packs(),
+                    _ => {}
+                }
+                // Labels change (a language, a value): `ui` reads the redrawn screen.
+                self.ui_wait.clicked();
                 let now = self.settings.to_file().describe(key);
                 Ok(Some(json!({ "ok": true, "key": key, "option": now })))
             }
+            "graphics-get" => {
+                let text = self.settings.horizon.serialize();
+                let all: Vec<(&str, &str)> =
+                    text.lines().filter_map(|l| l.split_once(':')).collect();
+                if let Some(key) = words[1..]
+                    .iter()
+                    .find(|k| !all.iter().any(|(a, _)| a == *k))
+                {
+                    return Err(
+                        format!("unknown graphics key {key}; graphics-get lists them all").into(),
+                    );
+                }
+                let graphics: serde_json::Map<String, Value> = all
+                    .into_iter()
+                    .filter(|(k, _)| words.len() == 1 || words[1..].contains(k))
+                    .map(|(k, v)| (k.to_owned(), v.into()))
+                    .collect();
+                Ok(Some(json!({ "graphics": graphics })))
+            }
+            "graphics-set" => {
+                let (Some(key), Some(_)) = (words.get(1), words.get(2)) else {
+                    return Err("graphics-set KEY VALUE".into());
+                };
+                let value = words[2..].join(" ");
+                // graphics.txt's own reading, with the new line last.
+                let text = self.settings.horizon.serialize();
+                let line = |text: &str| {
+                    text.lines()
+                        .find(|l| l.split_once(':').is_some_and(|(k, _)| k == *key))
+                        .map(str::to_owned)
+                };
+                let before = line(&text).ok_or_else(|| {
+                    format!("unknown graphics key {key}; graphics-get lists them all")
+                })?;
+                let graphics = Graphics::parse(&format!(
+                    "{text}{key}:{value}
+"
+                ));
+                let after = line(&graphics.serialize()).unwrap_or_default();
+                if after == before && after != format!("{key}:{value}") {
+                    return Err(format!("{key} does not take {value}; it stays {before}").into());
+                }
+                self.settings.horizon = graphics;
+                self.handle_option_events(vec![Event::Changed])?;
+                let now = after.split_once(':').map_or("", |(_, v)| v).to_owned();
+                // The worker pool and the graphics API are made once, at start.
+                let restart = matches!(*key, "workers" | "graphicsApi");
+                Ok(Some(
+                    json!({ "ok": true, "key": key, "value": now, "restart": restart }),
+                ))
+            }
             _ => Ok(None),
         }
-    }
-    /// Applies one `options.txt` value as `options-set` does: validate it, save
-    /// it, and run the Options screen's live side effects for a changed value.
-    pub(in crate::game) fn apply_client_option(&mut self, key: &str, value: &str) -> Result<()> {
-        let next = self.settings.with_option(key, value)?;
-        self.apply_client_settings(key, next)
-    }
-    /// Applies settings already validated for one option and runs the same side
-    /// effects as changing that option in the Options screen.
-    pub(in crate::game) fn apply_client_settings(
-        &mut self,
-        key: &str,
-        next: horizon_client::settings::Settings,
-    ) -> Result<()> {
-        let narrator = self.settings.narrator();
-        let reduced = self.settings.reduced_debug_info;
-        self.settings = next;
-        if self.settings.reduced_debug_info != reduced {
-            self.debug_entries.invalidate();
-        }
-        // As the options screen applies a change (OptionInstance.set runs the
-        // narrator's onValueUpdate for a new value only).
-        let mut events = Vec::new();
-        if key == "highContrast" && self.settings.sync_high_contrast_pack() {
-            self.ui.options.pack_selection = self.settings.resource_packs.clone();
-            self.ui.options.pack_screen = None;
-            events.push(Event::Packs(self.settings.resource_packs.clone()));
-        }
-        events.push(Event::Changed);
-        if self.settings.narrator() != narrator {
-            events.push(Event::Narrator);
-        }
-        self.handle_option_events(events)?;
-        match key {
-            "lang" => self.load_language(&self.settings.language.clone()),
-            "resourcePacks" | "incompatibleResourcePacks" => self.reload_packs(),
-            _ => {}
-        }
-        // Labels change (a language, a value): `ui` reads the redrawn screen.
-        self.ui_wait.clicked();
-        Ok(())
-    }
-    /// `options-set` for a key options.txt doesn't have: Horizon's own graphics settings
-    /// (`horizon-graphics.txt`), routed through the Graphics settings screen's side effects
-    /// (`graphics_ui::set_key`) and `Event::Changed`.
-    fn set_graphics_option(&mut self, key: &str, value: &str) -> Result<Value> {
-        horizon_client::graphics_ui::set_key(&mut self.settings, key, value)?;
-        self.handle_option_events(vec![Event::Changed])?;
-        self.ui_wait.clicked();
-        Ok(json!({
-            "ok": true,
-            "key": key,
-            "option": value,
-            "file": horizon_client::graphics::FILE,
-        }))
     }
     /// This player's `options.txt`: in the game folder, or in `--player-dir` when several
     /// players share one (`logging::set_player_dir`).
@@ -254,10 +192,6 @@ impl Game<'_> {
             return path;
         }
         horizon_client::logging::player_dir().join("options.txt")
-    }
-    /// This player's `horizon-touch.json`: beside `options.txt`.
-    pub(super) fn touch_settings_path() -> std::path::PathBuf {
-        Self::options_path().with_file_name("horizon-touch.json")
     }
     /// The game folder (the working directory): what its players share, saves, packs, mods.
     pub(super) fn game_dir() -> std::path::PathBuf {
@@ -272,7 +206,7 @@ impl Game<'_> {
             .renderer
             .as_ref()
             .map_or([1280, 720], |r| [r.config.width, r.config.height]);
-        let b = HudBatch::new(size, self.settings.gui_scale_inputs());
+        let b = self.interface_batch(size);
         (b.width, b.height)
     }
     /// Open the options screens (OptionsScreen) from the title or pause menu.
@@ -280,32 +214,28 @@ impl Game<'_> {
         self.open_options_at(from_title, Page::Main);
     }
     pub(super) fn open_options_at(&mut self, from_title: bool, page: Page) {
-        self.open_options_at_inner(from_title, page, false);
-    }
-    pub(super) fn open_options_at_direct(&mut self, from_title: bool, page: Page) {
-        self.open_options_at_inner(from_title, page, true);
-    }
-    fn open_options_at_inner(&mut self, from_title: bool, page: Page, direct: bool) {
+        #[cfg(target_os = "android")]
+        self.mobile_options_open();
         // Gameplay keys must not stay held behind the options screen, where
         // bindings can also change before the physical key is released.
         self.keys.clear();
-        if direct {
-            self.apply_screen_with_mod_book(Screen::Options, None);
-        } else {
-            self.set_screen(Screen::Options);
-        }
+        self.set_screen(Screen::Options);
         self.options_from_title = from_title;
         let minecart_improvements = self.minecart_improvements();
         // Restore fullbright when leaving another server.
         self.hold_fullbright();
         let ui = &mut self.ui.options;
+        // The game puts the skin on (game/own_skin.rs).
+        ui.skin_page = true;
+        ui.wardrobe_enabled = cfg!(target_os = "android");
+        ui.profile_name = horizon_client::accounts::player_name();
+        ui.profile_key = horizon_client::accounts::player_key();
+        ui.skin_cloud = horizon_client::accounts::skin_cloud();
+        ui.offer_catalog();
         ui.open_at(!from_title && self.title.is_none(), page);
         ui.minecart_improvements = minecart_improvements;
         ui.languages = lang::available(&[&self.pack.source]);
         self.refresh_pack_lists();
-        if direct {
-            self.capture(false);
-        }
     }
     /// While the resource pack screen is open, `resourcepacks/` is looked at once a second
     /// and the list found again when its packs changed (`PackSelectionScreen.tick`'s
@@ -349,26 +279,17 @@ impl Game<'_> {
         }
     }
     pub(super) fn draw_options(&mut self, batch: &mut HudBatch) {
-        let cursor = self.cursor.pixel();
         self.watch_pack_folder();
-        let tuning =
-            (self.title.is_some() && self.options.benchmark.is_none() && !self.options.offscreen)
-                .then(|| super::graphics_tuning::view(&self.settings))
-                .flatten();
-        self.ui.options.set_graphics_benchmark(tuning);
+        self.poll_diagnostics();
+        self.perf_calibrate_page();
         let context = self.controller_settings_context();
-        if self.ui.options.controller_open() {
-            self.ui.options.set_controller_context(context);
+        self.show_skin_cloud();
+        let mut ui = std::mem::take(&mut self.ui.options);
+        if ui.controller_open() {
+            ui.set_controller_context(context);
         }
-        let pack = (self.renderer.as_ref()).and_then(|r| r.native_pack_name());
-        if self.settings.running_pack.as_deref() != pack {
-            self.settings.running_pack = pack.map(str::to_owned);
-        }
-        self.ui.options.set_shader_pack_loading(
-            self.renderer
-                .as_ref()
-                .is_some_and(|r| r.shader_pack_loading()),
-        );
+        let cursor = self.options_pointer(&mut ui);
+        self.ui.options = ui;
         let output = self
             .renderer
             .as_ref()
@@ -380,6 +301,8 @@ impl Game<'_> {
         self.ui
             .options
             .draw_contents(&self.settings, batch, &self.gui.atlas, cursor);
+        #[cfg(target_os = "android")]
+        self.draw_wardrobe_preview(batch);
         self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Foreground);
         self.ui
             .options
@@ -443,7 +366,6 @@ impl Game<'_> {
         }
     }
     pub(super) fn options_mouse(&mut self, pressed: bool, right: bool) -> Result<()> {
-        let cursor = self.cursor.input();
         if !pressed {
             if right {
                 return Ok(());
@@ -464,8 +386,8 @@ impl Game<'_> {
         let events = ui.click(
             &mut self.settings,
             &self.gui.atlas,
-            cursor.0,
-            cursor.1,
+            self.cursor.0,
+            self.cursor.1,
             size,
             framebuffer,
             false,
@@ -475,7 +397,6 @@ impl Game<'_> {
         self.handle_option_events(events)
     }
     pub(super) fn options_drag(&mut self) -> Result<()> {
-        let cursor = self.cursor.input();
         let size = self.gui_size();
         let framebuffer = self.renderer.as_ref().map_or([1280, 720], |r| {
             [r.config.width as i32, r.config.height as i32]
@@ -484,8 +405,8 @@ impl Game<'_> {
         let events = ui.click(
             &mut self.settings,
             &self.gui.atlas,
-            cursor.0,
-            cursor.1,
+            self.cursor.0,
+            self.cursor.1,
             size,
             framebuffer,
             true,
@@ -517,18 +438,15 @@ impl Game<'_> {
             .options
             .shortcut(&self.gui.atlas, shortcut, &mut self.clipboard)
     }
-    pub(super) fn options_scroll(&mut self, amount: f32) -> Result<()> {
-        let cursor = self.cursor.input();
+    /// The wheel on the options. A finger's scroll (`finger`) only scrolls: a list moved by a
+    /// finger that landed on a cycle button must not cycle it at each step, as a mouse wheel over it
+    /// does (`CycleButton.mouseScrolled`).
+    pub(super) fn options_scroll(&mut self, amount: f32, finger: bool) -> Result<()> {
         if self.pad_stick_scroll() {
             let size = self.gui_size();
-            // The Mods screen scrolls what the pointer is over, and a controller's sits on the
-            // focused widget: the stick scrolls the list or the panel that widget goes with.
-            let options = &self.ui.options;
-            let at = match &options.mods_screen {
-                Some(mods) if options.page() == Page::Mods => mods.stick_scroll_point(cursor),
-                _ => cursor,
-            };
-            self.ui.options.scroll_at(&self.settings, size, at, amount);
+            self.ui
+                .options
+                .scroll_at(&self.settings, size, self.cursor, amount);
             return Ok(());
         }
         let framebuffer = self.renderer.as_ref().map_or([1280, 720], |r| {
@@ -542,10 +460,16 @@ impl Game<'_> {
             return self.handle_option_events(events);
         }
         let size = self.gui_size();
-        let events = self
-            .ui
-            .options
-            .wheel(&mut self.settings, size, cursor, framebuffer, amount);
+        if finger {
+            self.ui
+                .options
+                .scroll_at(&self.settings, size, self.cursor, amount);
+            return Ok(());
+        }
+        let events =
+            self.ui
+                .options
+                .wheel(&mut self.settings, size, self.cursor, framebuffer, amount);
         self.handle_option_events(events)
     }
     /// Mouse buttons pressed while a key is being bound.
@@ -560,28 +484,31 @@ impl Game<'_> {
     pub(super) fn handle_option_events(&mut self, events: Vec<Event>) -> Result<()> {
         for e in events {
             match e {
+                Event::DiagnosticsExport => self.export_diagnostics(),
+                Event::DiagnosticsOpen => self.open_diagnostics(),
+                Event::DiagnosticsRecord => self.toggle_diagnostic_recording(),
+                Event::DiagnosticsGpu => self.toggle_diagnostic_gpu(),
+                Event::PerfLab(i) => self.perf_lab_next(i),
+                Event::Calibrate(i) => self.perf_calibrate_button(i),
                 Event::ButtonClick => self.audio.play_button_click(),
-                Event::GraphicsBenchmark(action) => {
-                    // The title remains interactive after resource loading hands it off to Game.
-                    if self.title.is_some()
-                        && super::graphics_tuning::action(action, &mut self.settings)
-                    {
-                        self.settings.save(&Self::options_path());
-                        self.apply_settings();
-                    }
-                }
                 Event::DebugEntriesChanged => self.debug_entries.invalidate(),
                 Event::Changed => {
+                    #[cfg(target_os = "android")]
+                    self.mobile_options_apply(true);
                     self.settings.save(&Self::options_path());
                     self.settings.keys.sync_action_bindings();
                     self.apply_settings();
-                    self.switch_mods();
+                    self.switch_mods(false);
                     self.sync_native_switches();
                     self.sync_pregen_option();
                     self.sync_agent_control();
                     self.ui.options.agent_status = self.agent_status_lines();
                 }
+                // Every step of a drag: applied, and written once when the slider is let go
+                // (`Changed`).
                 Event::SliderDrag => {
+                    #[cfg(target_os = "android")]
+                    self.mobile_options_apply(false);
                     self.apply_settings();
                 }
                 // Options.createSoundSliderOptionInstance: the preview plays
@@ -603,7 +530,13 @@ impl Game<'_> {
                 Event::PlayMusicTrack(event, track) => self.play_music_track(&event, &track),
                 Event::Close if self.ui.options.resource_error.is_some() => {}
                 Event::Close => {
+                    // A drag that ended without a release (`Changed`) still has its touch settings
+                    // written.
+                    #[cfg(target_os = "android")]
+                    self.mobile_options_apply(true);
                     self.settings.save(&Self::options_path());
+                    // The mods switched on the Mods page, in one reload (`switch_mods`).
+                    self.switch_mods(true);
                     let to_game = self.options_from_title;
                     let back = if let Some(screen) = self.panel.recipes_settings_return.take() {
                         screen
@@ -615,7 +548,7 @@ impl Game<'_> {
                         Screen::Paused
                     };
                     self.set_screen(back);
-                    if (to_game || back == Screen::Playing) && self.screen == Screen::Playing {
+                    if to_game {
                         self.capture(true);
                     }
                     self.dragging = false;
@@ -634,10 +567,9 @@ impl Game<'_> {
                     self.ui.options.pack_configs = super::packs::pack_configs(&self.vanilla_root());
                     self.reload_packs();
                 }
-                Event::OpenPackFolder => {
-                    let dir = super::packs::packs_dir();
-                    let _ = std::fs::create_dir_all(&dir);
-                    super::packs::open_folder(&dir);
+                Event::OpenPackFolder => self.open_game_folder(&super::packs::packs_dir()),
+                Event::OpenModFolder => {
+                    self.open_game_folder(&Self::game_dir().join(horizon_client::mod_list::DIR))
                 }
                 Event::ImportPacks(paths) => {
                     let additional = self.discover_mod_packs(mod_api::PackType::ClientResources);
@@ -660,20 +592,24 @@ impl Game<'_> {
                         browser.download(i, &dir, horizon_core::VANILLA_VERSION);
                     }
                 }
+                #[cfg(target_os = "android")]
+                Event::OpenCatalog(shelf) => self.open_catalog_on(catalog_shelf(shelf)),
+                #[cfg(not(target_os = "android"))]
+                Event::OpenCatalog(_) => {}
                 Event::DataPacks(ids) => {
                     let resources = self.vanilla_root();
                     if let Some(title) = &mut self.title {
                         title.offer_data_packs(&resources, ids);
                     }
                 }
-                Event::OpenDataPackFolder(dir) => {
-                    let _ = std::fs::create_dir_all(&dir);
-                    super::packs::open_folder(&dir);
-                }
-                Event::OpenModFolder => {
-                    let dir = Self::game_dir().join(horizon_client::mod_list::DIR);
-                    let _ = std::fs::create_dir_all(&dir);
-                    super::packs::open_folder(&dir);
+                Event::OpenDataPackFolder(dir) => self.open_game_folder(&dir),
+                // The editor works over the world, or over the title before one: the menus
+                // close for it.
+                Event::TouchLayout => {
+                    self.settings.save(&Self::options_path());
+                    self.screen = Screen::Playing;
+                    self.dragging = false;
+                    self.open_touch_editor();
                 }
                 // The Mods screen's links go through ConfirmLinkScreen, back to the options.
                 Event::OpenLink(url) => self.confirm_untrusted_link(&url, Screen::Options),
@@ -699,26 +635,40 @@ impl Game<'_> {
                         &self.settings.horizon.shader_pack,
                     );
                     if key != self.settings.horizon.shader_pack {
-                        self.settings.set_shader_pick(key);
+                        self.settings.horizon.shader_pack = key;
                         self.settings.save(&Self::options_path());
                     }
                     self.settings.shader_packs =
                         horizon_client::shader_pack_list::scan(&Self::shader_packs_dir());
                 }
+                Event::ListMods => self.list_copied_native_mods(),
+                Event::ModToggled(i) => self.mod_toggled(i),
+                Event::NativeGame(act) => self.native_game_button(act),
                 // Saved; the next frame's `shader_pack_inputs` loads the pick.
                 Event::ShaderPack => self.settings.save(&Self::options_path()),
+                Event::OpenCustomButtons => self.open_custom_buttons(),
+                Event::CustomButtons => self.save_custom_buttons(),
+                Event::CustomImage(id, pixels) => {
+                    if let Err(e) = horizon_client::own_buttons::save(id, &pixels) {
+                        log::warn!("Horizon: the button image was not saved: {e}");
+                    }
+                    self.save_custom_buttons();
+                }
+                Event::ImportButtonImage(id) => self.pick_button_image(id),
                 Event::OpenShaderOptions => self.open_shader_options(),
                 Event::ShaderOptions => self.save_shader_options(),
                 Event::NativePackOptions(i) => {
                     if let Some(pack) = self.settings.shader_packs.get(i) {
                         pack.save_values(&Self::shader_packs_dir());
-                        self.native_shaders.check_now();
                     }
                 }
-                Event::OpenShaderPackFolder => {
-                    let dir = Self::shader_packs_dir();
-                    let _ = std::fs::create_dir_all(&dir);
-                    super::packs::open_folder(&dir);
+                Event::OpenShaderPackFolder => self.open_game_folder(&Self::shader_packs_dir()),
+                Event::ImportGpuDriver => {
+                    horizon_client::platform::pick_file();
+                }
+                Event::RestartGame => {
+                    #[cfg(target_os = "android")]
+                    crate::android::restart_app();
                 }
                 Event::NativeSettings(i) => self.native_settings_refresh(i),
                 Event::NativeSetting(i, j) => self.native_setting_event(i, j),
@@ -741,6 +691,48 @@ impl Game<'_> {
                     let _ = std::fs::create_dir_all(&dir);
                     super::packs::open_folder(&dir);
                 }
+            }
+        }
+        for action in self.ui.options.take_skin_actions() {
+            match action {
+                SkinAction::Name(name) => self.keep_player_name(&name),
+                SkinAction::Choice(choice) => self.choose_own_skin(choice),
+                SkinAction::Cape(choice) => {
+                    #[cfg(target_os = "android")]
+                    self.choose_own_cape(choice);
+                    #[cfg(not(target_os = "android"))]
+                    let _ = choice;
+                }
+                SkinAction::PickCape => {
+                    #[cfg(target_os = "android")]
+                    self.pick_wardrobe_png(crate::ha_launcher::skins::library::Kind::Cape);
+                }
+                SkinAction::LoadAccountCapes =>
+                {
+                    #[cfg(target_os = "android")]
+                    if let Err(error) = self.account_capes(None) {
+                        self.ui.options.skin_warning(error);
+                    }
+                }
+                SkinAction::SaveWardrobe { cape, skin } => {
+                    #[cfg(target_os = "android")]
+                    self.save_wardrobe(cape, skin);
+                    #[cfg(not(target_os = "android"))]
+                    let _ = (cape, skin);
+                }
+                SkinAction::OpenFolder => self.open_game_folder(&Self::skins_dir()),
+                SkinAction::OpenWardrobeFolder => {
+                    #[cfg(target_os = "android")]
+                    self.open_game_folder(&Self::wardrobe_root().join("images"));
+                }
+                SkinAction::PickFile => self.pick_skin_file(),
+                SkinAction::ElyBy(on) => self.keep_elyby(on),
+                SkinAction::Upload(choice) => {
+                    if let Err(error) = self.upload_own_skin(choice) {
+                        self.ui.options.skin_warning(error);
+                    }
+                }
+                SkinAction::ElySite => self.open_ely_skins(),
             }
         }
         Ok(())
@@ -787,12 +779,8 @@ impl Game<'_> {
     }
     /// Settings that Horizon applies beyond render distance, volume and GUI scale.
     pub(super) fn apply_ui_settings(&mut self) {
-        // A dedicated server has no window settings: its Parallel Tick is `server.toml`'s
-        // (`HORIZON_PARALLEL_TICK`), and the default Off here would undo its `auto` each time a
-        // level opens.
-        if self.options.dedicated.is_none() {
-            horizon_client::parallel::set_setting(self.settings.horizon.parallel_tick);
-        }
+        let scale = self.world_scale();
+        horizon_client::parallel::set_setting(self.settings.horizon.parallel_tick);
         if horizon_client_render::mipmap::set_dither_cutouts(
             self.settings.horizon.dither_cutout_mips,
         ) {
@@ -810,7 +798,6 @@ impl Game<'_> {
         self.hold_fullbright();
         let s = &self.settings;
         if let Some(r) = self.renderer.as_mut() {
-            r.set_msaa4x(s.horizon.msaa4x);
             r.gamma = s.gamma;
             r.improved_transparency = s.improved_transparency;
             r.set_present_mode(s.vsync, s.horizon.present_mode);
@@ -821,16 +808,21 @@ impl Game<'_> {
                 s.file.int("textureFiltering"),
                 s.file.int("maxAnisotropyBit"),
             );
-            // Dynamic Resolution's scale where it is on; turned off, it starts over at the floor.
+            // Dynamic Resolution turned off starts over at the floor.
             if !s.horizon.dynamic_resolution {
                 self.dynamic_resolution.reset();
             }
-            let scale = super::frame_autotune::world_scale(&s.horizon, &self.dynamic_resolution);
-            super::frame_autotune::apply_world_post(r, &s.horizon, scale);
+            r.set_world_post(
+                scale,
+                s.horizon.fxaa,
+                s.horizon.taa,
+                s.horizon.upscaling.ratio(),
+                s.horizon.upscaling_sharpness as f32 / 100.0,
+            );
             r.set_frame_generation(
                 s.horizon.frame_generation != horizon_client::graphics::FrameGeneration::Off,
             );
-            r.set_hdr_lighting(s.horizon.hdr_look == horizon_client::graphics::HdrLook::Horizon);
+            r.set_hdr_lighting(s.horizon.hdr_lighting);
             // Where it is offered (`Renderer::gpu_culling_offer`); unchanged, it does nothing.
             // Auto has it on while its measurements say so (`GpuCullingAuto`), and starts over
             // when the choice is another one.
@@ -905,17 +897,6 @@ impl Game<'_> {
         let Some(window) = &self.window else { return };
         let now = self.resize_state_of(window.inner_size());
         if now.differs_from(&mut self.resize_state) {
-            if let Some(position) = self.cursor.physical {
-                // pad_follow_resize needs the old GUI point until the new layout is drawn.
-                // Its synthesized window position is no longer a valid drag origin.
-                if (self.pad.in_use || self.pad.menu.keyboard)
-                    && self.pad.menu.pos == Some(self.cursor.input())
-                {
-                    self.cursor.physical = None;
-                } else if let Some(metrics) = self.pointer_metrics() {
-                    self.cursor = metrics.project(position);
-                }
-            }
             self.native_window_resize(
                 now.size.width,
                 now.size.height,
@@ -972,7 +953,7 @@ impl Game<'_> {
     }
     /// `FramerateLimitTracker.getFramerateLimit`: the Max Framerate option,
     /// throttled when minimised, idle, or in a menu without a world.
-    pub(super) fn framerate_limit_and_cap(&self) -> FrameLimit {
+    pub(super) fn framerate_limit(&self) -> i32 {
         let context = FrameContext {
             inactivity: if self.settings.inactivity_fps_limit == "minimized" {
                 InactivityFpsLimit::Minimized
@@ -995,57 +976,37 @@ impl Game<'_> {
             has_screen: self.title.is_some() || self.screen != super::Screen::Playing,
             has_overlay: false,
         };
-        resolve_framerate_limit(
-            framerate_limit(self.settings.max_fps as i32, context),
-            |limit| {
-                self.settings
-                    .horizon
-                    .battery_limit(limit, context.has_level, self.focused)
-            },
-            self.title.is_some() && super::graphics_tuning::running(),
-            |hooked| {
-                self.native_framerate_limit(
-                    self.focused,
-                    context.iconified,
-                    self.title.is_none(),
-                    hooked,
-                );
-            },
-        )
-    }
-    /// `FramerateLimitTracker.getFramerateLimit`: the Max Framerate option,
-    /// throttled when minimised, idle, or in a menu without a world.
-    #[allow(dead_code)]
-    pub(super) fn framerate_limit(&self) -> i32 {
-        self.framerate_limit_and_cap().value
-    }
-    /// The limit and cap source this frame's draw was answered with, asking only when no draw has
-    /// answered yet: splitscreen pacing and the debug overlay reuse the draw's answer, so a
-    /// stateful listener is asked once per frame and its chosen answer (even `0`) is the one paced.
-    pub(super) fn frame_limit_and_cap_answer(&self) -> FrameLimit {
-        self.framerate_limit_answer
-            .unwrap_or_else(|| self.framerate_limit_and_cap())
-    }
-    /// The limit this frame's draw was answered with (see `frame_limit_and_cap_answer`).
-    pub(super) fn frame_limit_answer(&self) -> i32 {
-        self.frame_limit_and_cap_answer().value
-    }
-    /// Whether a frame answered with `limit` is skipped: a mod's `0` skips rendering and
-    /// presenting, except in a scripted frame-count run, whose exit counts rendered frames
-    /// and would never end (and would spin, as `limit_frame` does not pace those runs).
-    pub(super) fn skips_render(&self, limit: i32) -> bool {
-        limit == 0 && self.options.frames.is_none() && self.options.world_frames.is_none()
+        let limit = framerate_limit(self.settings.max_fps as i32, context);
+        let limit = self
+            .settings
+            .horizon
+            .battery_limit(limit, self.title.is_none(), self.focused);
+        // Starling: a phone's menu over the world draws at most 60 frames a second
+        // (`menu_frame_cap`). No `cfg` here: dynamic_fps_for_rust hooks this function, and
+        // horizon-mixins refuses a target body with one.
+        let limit = menu_frame_cap(limit, context.has_screen);
+        // A native mod may only lower it (`native_framerate_limit`).
+        let mut hooked = limit;
+        self.native_framerate_limit(
+            self.focused,
+            context.iconified,
+            self.title.is_none(),
+            &mut hooked,
+        );
+        if hooked >= 1 {
+            hooked.min(limit)
+        } else {
+            limit
+        }
     }
     /// `Minecraft.runTick`'s frame limiter: `FramerateLimiter.limitDisplayFPS`
     /// below 260 frames per second, sleeping then spin-waiting until the
-    /// frame's slot ends (not in scripted frame-count runs). A skipped frame
-    /// (`limit <= 0`) waits at 10 frames a second (vanilla's minimised pace)
-    /// so ticks, input and the window loop keep running without spinning.
-    pub(super) fn limit_frame(&mut self, limit: i32) {
+    /// frame's slot ends (not in scripted frame-count runs).
+    pub(super) fn limit_frame(&mut self) {
         if self.options.frames.is_some() || self.options.paced_by_split {
             return;
         }
-        let limit = if limit <= 0 { 10 } else { limit };
+        let limit = self.framerate_limit();
         match self.settings.horizon.pacing {
             horizon_client::graphics::Pacing::Precise => {
                 horizon_client::window::end_frame(&mut self.limiter, limit, &mut self.frame_clock)
@@ -1071,20 +1032,6 @@ impl Game<'_> {
         if let Some(r) = self.renderer.as_mut() {
             r.fullbright = self.settings.extras.fullbright && !held;
         }
-    }
-    /// The fullbright key (`key.fullbright`), from the game: it toggles the extra the Video
-    /// settings' switch does, and the next tick's `hold_fullbright` draws it. Reported handled
-    /// where the server holds fullbright off too, so the key does nothing else there (the
-    /// settings row is hidden in that state, and the key says nothing either).
-    pub(super) fn fullbright_key_press(&mut self, name: &str) -> bool {
-        if self.screen != Screen::Playing
-            || self.settings.keys.get("key.fullbright") != name
-            || name == "key.keyboard.unknown"
-        {
-            return false;
-        }
-        self.set_fullbright(!self.fullbright());
-        true
     }
 }
 
@@ -1144,7 +1091,7 @@ mod resize_state_tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources and an X11 display"]
     fn viewport_resize_notifications_follow_each_player() {
         // Winit permits only one event loop per process, even after it is dropped.
         if crate::game::native_entity_refs::tests::run_fresh_cases(
@@ -1263,40 +1210,6 @@ mod resize_state_tests {
 }
 
 #[cfg(test)]
-mod parallel_tick_tests {
-    /// A dedicated server keeps the Auto its `server.toml` asked for: applying the (window)
-    /// settings, as opening a world or a level does, leaves it, where a client's settings apply.
-    #[test]
-    #[ignore = "daily"]
-    fn a_dedicated_server_keeps_its_auto_over_the_settings() {
-        crate::game::in_own_process(
-            "game::options::parallel_tick_tests::a_dedicated_server_keeps_its_auto_over_the_settings",
-            || {
-                crate::game::native_entity_refs::tests::with_game(|game| {
-                    use horizon_client::graphics::ParallelTickMode;
-                    game.settings.horizon.parallel_tick = ParallelTickMode::Off;
-                    horizon_client::parallel::set_setting(ParallelTickMode::Auto);
-                    game.options.dedicated = Some(Vec::new());
-                    game.apply_ui_settings();
-                    assert_eq!(
-                        horizon_client::parallel::status().0,
-                        "auto",
-                        "the server's Auto"
-                    );
-                    game.options.dedicated = None;
-                    game.apply_ui_settings();
-                    assert_eq!(
-                        horizon_client::parallel::status().0,
-                        "off",
-                        "a window's setting"
-                    );
-                });
-            },
-        );
-    }
-}
-
-#[cfg(test)]
 mod fullbright_tests {
     use super::fullbright_held;
 
@@ -1342,77 +1255,16 @@ mod controller_context_tests {
 }
 
 #[cfg(test)]
-mod frame_cap_tests {
-    use super::{FrameLimit, resolve_framerate_limit};
-    use horizon_client::graphics::Graphics;
-    use horizon_client::lang::{self, Language};
+mod menu_frame_cap_tests {
+    use super::menu_frame_cap;
 
-    fn assert_limit(limit: FrameLimit, expected: i32, label: &str) {
-        assert_eq!(limit.value, expected);
-        if cfg!(feature = "horizon-extras") {
-            assert_eq!(limit.to_string(), label);
-        } else {
-            assert_eq!(limit.to_string(), expected.to_string());
-        }
-    }
-
+    /// A phone's menu over the world draws at most 60 FPS; the world itself, and a computer's
+    /// menu, keep the limit.
     #[test]
-    fn frame_cap_tracks_only_strict_reductions() {
-        let graphics = Graphics {
-            battery: true,
-            ..Default::default()
-        };
-        let language = Language::of(
-            "ru_ru",
-            [
-                ("Battery Mode".into(), "Энергосбережение".into()),
-                ("horizon.mods.browse.project".into(), "Мод".into()),
-            ],
-        );
-        let (_, missed) = lang::scoped(language, || {
-            for (vanilla, focused, expected, label) in [
-                (260, true, 60, "60 (Энергосбережение)"),
-                (260, false, 30, "30 (Энергосбережение)"),
-                (60, true, 60, "60"),
-                (30, false, 30, "30"),
-                (10, true, 10, "10"),
-            ] {
-                let limit = resolve_framerate_limit(
-                    vanilla,
-                    |fps| graphics.battery_limit(fps, true, focused),
-                    false,
-                    |_| {},
-                );
-                assert_limit(limit, expected, label);
-            }
-            let unlimited = resolve_framerate_limit(260, |fps| fps, false, |_| {});
-            assert_eq!(unlimited.to_string(), "inf");
-
-            for (vanilla, battery, tuning, input, request, expected, label) in [
-                (260, 260, false, 260, 45, 45, "45 (Мод)"),
-                (260, 60, false, 60, 30, 30, "30 (Мод)"),
-                (260, 60, false, 60, 60, 60, "60 (Энергосбережение)"),
-                (260, 60, false, 60, 120, 120, "120 (Мод)"),
-                (120, 120, false, 120, 0, 0, "0 (Мод)"),
-                (120, 120, false, 120, -1, 120, "120"),
-                (60, 30, true, 8, 8, 8, "8"),
-                (60, 30, true, 8, 5, 5, "5 (Мод)"),
-            ] {
-                let mut calls = 0;
-                let limit = resolve_framerate_limit(
-                    vanilla,
-                    |_| battery,
-                    tuning,
-                    |limit| {
-                        calls += 1;
-                        assert_eq!(*limit, input);
-                        *limit = request;
-                    },
-                );
-                assert_eq!(calls, 1);
-                assert_limit(limit, expected, label);
-            }
-        });
-        assert!(missed.is_empty());
+    fn a_menu_caps_the_frame_rate_on_a_phone_only() {
+        let capped = if cfg!(target_os = "android") { 60 } else { 300 };
+        assert_eq!(menu_frame_cap(300, true), capped);
+        assert_eq!(menu_frame_cap(300, false), 300);
+        assert_eq!(menu_frame_cap(30, true), 30);
     }
 }

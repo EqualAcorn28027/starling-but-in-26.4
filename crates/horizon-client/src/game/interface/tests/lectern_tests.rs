@@ -70,7 +70,7 @@ fn state_at(game: &Game<'_>, pos: [i32; 3]) -> (String, i32) {
 /// (`minecraft:lectern` is in `BlockEntityTypes.OP_ONLY_CUSTOM_DATA`, so the
 /// block entity only takes the book for one too), and not for anyone else.
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_placed_lectern_takes_has_book_from_its_item() {
     let mut resources = None;
     let mut game = server_game(&mut resources);
@@ -116,7 +116,7 @@ fn block_changes() -> Vec<(&'static str, [f64; 3], Option<Who>)> {
 /// entity, and `LecternBlockEntity.onBookItemRemove` -> `resetBookState(null,
 /// ...)`: one `block_change` at the lectern each way, and `has_book` follows.
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_book_going_on_or_off_posts_one_block_change() {
     let mut resources = None;
     let mut game = server_game(&mut resources);
@@ -146,55 +146,4 @@ fn a_book_going_on_or_off_posts_one_block_change() {
     );
     assert_eq!(state_at(&game, [8, 64, 8]).0, "false");
     record_events(false);
-}
-
-/// `LecternBlock.placeBook` -> `resetBookState(true)`: a book onto a lectern
-/// a command left `powered=true, has_book=false` clears `POWERED` in the
-/// same state write as `HAS_BOOK`, and the block below is updated from the
-/// lectern, so the powered copper bulb under it drops its power at once.
-#[test]
-#[ignore = "daily"]
-fn placing_a_book_clears_powered_and_the_bulb_below() {
-    let mut resources = None;
-    let mut game = server_game(&mut resources);
-    let pos = [8, 64, 8];
-    let below = [8, 63, 8];
-    let registry = game.pack.assets.registry;
-    let default = registry.default_state("minecraft:lectern").unwrap();
-    let mut state = registry.state(default).unwrap().clone();
-    state.properties.insert("powered".into(), "true".into());
-    state.properties.insert("has_book".into(), "false".into());
-    let powered = registry.id(&state).unwrap();
-    game.world.set(pos[0], pos[1], pos[2], powered).unwrap();
-    game.world.block_entities.insert(
-        (pos[0], pos[1], pos[2]),
-        BlockEntity::Lectern(Lectern {
-            book: None,
-            page: 0,
-        }),
-    );
-    let bulb_default = registry.default_state("minecraft:copper_bulb").unwrap();
-    let mut bulb = registry.state(bulb_default).unwrap().clone();
-    bulb.properties.insert("powered".into(), "true".into());
-    bulb.properties.insert("lit".into(), "true".into());
-    let powered_bulb = registry.id(&bulb).unwrap();
-    game.world
-        .set(below[0], below[1], below[2], powered_bulb)
-        .unwrap();
-
-    let book = ItemStack::new("minecraft:written_book", 1);
-    assert!(game.use_lectern(pos, Some(&book)), "the book goes on");
-
-    let state = game.world.block(pos[0], pos[1], pos[2]);
-    let props = &registry.state(state).unwrap().properties;
-    assert_eq!(props.get("powered").map(String::as_str), Some("false"));
-    assert_eq!(props.get("has_book").map(String::as_str), Some("true"));
-
-    let bulb_state = game.world.block(below[0], below[1], below[2]);
-    let bulb_props = &registry.state(bulb_state).unwrap().properties;
-    assert_eq!(
-        bulb_props.get("powered").map(String::as_str),
-        Some("false"),
-        "the bulb below heard the lectern stop signalling"
-    );
 }

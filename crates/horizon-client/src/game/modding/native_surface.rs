@@ -76,12 +76,10 @@ mod tests {
             attachment_lifetime: Default::default(),
             rotation: [0.0; 2],
             join: Default::default(),
-            section_order: 0,
             health: 5,
             fire_ticks: 0,
             id: 8,
             stack: horizon_client::items::ItemStack {
-                stack_id: horizon_core::provenance::StackId::NONE,
                 item: "minecraft:stone".into(),
                 count: 1,
                 damage: 0,
@@ -93,7 +91,6 @@ mod tests {
             previous: at,
             velocity: Vec3::new(0.2, -0.04, 0.0),
             on_ground: true,
-            support: Default::default(),
             fall_distance: 0.0,
             age: 0,
             pickup_delay: 0,
@@ -105,10 +102,7 @@ mod tests {
             no_gravity: false,
             vertical_collision: false,
             horizontal_collision: false,
-            random: horizon_core::random::EntityRandom::own(
-                horizon_core::random::LegacyRandom::new(0),
-            ),
-            size_answer: None,
+            random: horizon_core::random::LegacyRandom::new(0),
         };
         let step = item.tick_move(
             &game.world,
@@ -127,7 +121,6 @@ mod tests {
             game.res.facts(),
             false,
             step,
-            Some(game.world_movement()),
             &game.loop_context
         ));
         let mut orb = ExperienceOrb::new(9, at, Vec3::new(0.2, 0.0, 0.0), 1);
@@ -151,7 +144,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn a_block_part_answers_the_friction_an_entity_reads() {
         // The fixture's parts: glass is 0.98 to a player only, white wool 0.98 to every entity,
         // red wool NaN, blue wool 3.0, green wool infinity and black wool -0.5.
@@ -214,7 +207,7 @@ mod tests {
                         &mut scene,
                         game.res.facts(),
                         &game.motion.climbing,
-                        StandMedium::Air,
+                        false,
                         None,
                         &[],
                         &game.loop_context,
@@ -267,7 +260,7 @@ mod tests {
         });
     }
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn mob_travel_and_both_leash_sites_use_the_parts_answer_once() {
         use super::super::boats::Boat;
         use horizon_client::mobs::{Mob, leash};

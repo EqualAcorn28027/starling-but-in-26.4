@@ -1,8 +1,6 @@
 //! The pad over hidapi, and the thread that writes to it: writes block (a Bluetooth report can
 //! take milliseconds), so the game only hands over what the pad should do.
 #[cfg(not(target_os = "ios"))]
-use crate::retry::{RETRY_INTERVAL, RetryBudget};
-#[cfg(not(target_os = "ios"))]
 use crate::{DEFAULT_LIGHTBAR, Output, PLAYER_1, Vibration, is_dualsense};
 use crate::{TRIGGER_OFF, TriggerEffect};
 #[cfg(not(target_os = "ios"))]
@@ -149,13 +147,9 @@ pub struct Link {
 }
 
 impl Link {
-    /// Start the thread and look for a DualSense. Where the output is turned off
-    /// ([`crate::output_allowed`]) no thread starts and the Link stays closed.
+    /// Start the thread and look for a DualSense.
     #[cfg(not(target_os = "ios"))]
     pub fn start() -> Link {
-        if !crate::output_allowed() {
-            return Link::closed();
-        }
         let (tx, rx) = mpsc::channel();
         let open = Arc::new(AtomicU8::new(0));
         let shown = open.clone();
@@ -174,11 +168,6 @@ impl Link {
     /// No output on iOS: hidapi has no backend there. The Link never opens.
     #[cfg(target_os = "ios")]
     pub fn start() -> Link {
-        Link::closed()
-    }
-
-    /// A Link with no thread: it never opens a pad, and what it is told goes nowhere.
-    fn closed() -> Link {
         Link {
             tx: None,
             open: Arc::new(AtomicU8::new(0)),
@@ -246,7 +235,6 @@ struct Writer {
     rumble: Rumble,
     /// When the vibration's current step ends.
     step_end: Option<Instant>,
-    retry_budget: RetryBudget,
     scans_left: u32,
     next_scan: Instant,
 }
@@ -312,7 +300,6 @@ impl Writer {
             lights: Lights::Ready,
             rumble: Vec::new(),
             step_end: None,
-            retry_budget: RetryBudget::default(),
             scans_left: 1,
             next_scan: Instant::now(),
         }
@@ -345,7 +332,6 @@ impl Writer {
                     self.step_end = None;
                 }
                 Ok(Message::Scan) => {
-                    self.retry_budget.reset();
                     // A pad that was unplugged while idle fails to read.
                     if self.pad.is_some() {
                         self.probe();
@@ -378,7 +364,7 @@ impl Writer {
 
     fn scan(&mut self) {
         self.scans_left -= 1;
-        self.next_scan = Instant::now() + RETRY_INTERVAL;
+        self.next_scan = Instant::now() + Duration::from_secs(1);
         let api = match self.api.as_mut() {
             Some(api) => api.refresh_devices().map(|()| &*api),
             None => HidApi::new().map(|api| &*self.api.insert(api)),
@@ -402,7 +388,6 @@ impl Writer {
                     }
                 };
                 self.pad = Some(Box::new(pad));
-                self.retry_budget.opened(Instant::now());
                 self.sent = None;
                 self.scans_left = 0;
                 self.flush();
@@ -561,17 +546,8 @@ impl Writer {
         self.sent = None;
         self.lights = Lights::Ready;
         self.open.store(0, Ordering::Relaxed);
-        let now = Instant::now();
-        if let Some(next_scan) = self.retry_budget.reopen_at(now, Duration::ZERO) {
-            self.scans_left = SCAN_TRIES;
-            self.next_scan = next_scan;
-        } else {
-            self.scans_left = 0;
-            log::warn!(
-                "Horizon: the DualSense opens for output and fails at once; \
-                 it is left alone until a controller comes or goes"
-            );
-        }
+        self.scans_left = SCAN_TRIES;
+        self.next_scan = Instant::now();
     }
 }
 
@@ -646,15 +622,12 @@ mod tests {
     fn a_failed_write_drops_the_pad_and_schedules_a_rescan() {
         let open = Arc::new(AtomicU8::new(1));
         let (mut writer, writes, _) = writer(&open, false, true);
-        let opened_at = Instant::now();
-        writer.retry_budget.opened(opened_at);
         writer.flush();
         assert_eq!(writes.load(Ordering::Relaxed), 1);
         assert!(writer.pad.is_none());
         assert_eq!(open.load(Ordering::Relaxed), 0);
         assert!(writer.sent.is_none());
         assert_eq!(writer.scans_left, SCAN_TRIES);
-        assert!(writer.next_scan >= opened_at + RETRY_INTERVAL);
         // The handle that failed is not written through again.
         writer.flush();
         assert_eq!(writes.load(Ordering::Relaxed), 1);

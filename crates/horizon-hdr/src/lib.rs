@@ -3,9 +3,52 @@
 //! without it a compositor may clip or tone-map everything above 1.0 (80 nits)
 //! of an scRGB swapchain.
 
-pub mod vulkan_interop;
 #[cfg(target_os = "linux")]
 pub mod wayland;
+
+/// The opt-in for wgpu's experimental features, which device creation refuses without.
+/// The game crates forbid unsafe code, so the acknowledgment lives here. Only the
+/// ray-query feature is ever asked for, with a plain device as the fallback.
+pub fn enable_experimental_features() -> wgpu::ExperimentalFeatures {
+    // Safety: the token itself opens nothing; it only permits the request.
+    unsafe { wgpu::ExperimentalFeatures::enabled() }
+}
+
+/// The Vulkan device extensions wgpu's `EXPERIMENTAL_RAY_QUERY` needs, in the order
+/// `wgpu-hal` checks them: without all four the adapter offers no ray queries and the
+/// Ray Tracing switch stays greyed out.
+pub const RAY_QUERY_EXTENSIONS: [&str; 4] = [
+    "VK_KHR_deferred_host_operations",
+    "VK_KHR_acceleration_structure",
+    "VK_KHR_buffer_device_address",
+    "VK_KHR_ray_query",
+];
+
+/// Which of [`RAY_QUERY_EXTENSIONS`] this adapter's driver does not list (`None` without
+/// a Vulkan adapter to ask). Empty means the driver lists everything ray queries need.
+#[cfg(not(target_os = "macos"))]
+pub fn ray_query_missing_extensions(adapter: &wgpu::Adapter) -> Option<Vec<&'static str>> {
+    use wgpu::hal::api::Vulkan;
+    // Safety: read-only enumeration on the adapter's own physical device.
+    let hal = unsafe { adapter.as_hal::<Vulkan>() }?;
+    let instance = hal.shared_instance().raw_instance();
+    let offered =
+        unsafe { instance.enumerate_device_extension_properties(hal.raw_physical_device()) }
+            .ok()?;
+    Some(
+        RAY_QUERY_EXTENSIONS
+            .into_iter()
+            .filter(|need| {
+                !offered.iter().any(|have| {
+                    have.extension_name_as_c_str()
+                        .ok()
+                        .and_then(|n| n.to_str().ok())
+                        == Some(*need)
+                })
+            })
+            .collect(),
+    )
+}
 
 /// Opens a Vulkan device with `VK_EXT_hdr_metadata` too, when the GPU offers
 /// it, so [`set_metadata`] can tell the compositor the real peak brightness.
@@ -48,32 +91,12 @@ pub fn open_vulkan_device(
     Some(unsafe { adapter.create_device_from_hal(open, desc) })
 }
 
-/// The most draws one indirect multi-draw may hold on this Vulkan adapter and still be one
-/// command: `maxDrawIndirectCount` with the `multiDrawIndirect` feature, 0 without it. Past that,
-/// or without it, wgpu-hal issues one `vkCmdDrawIndexedIndirect` per draw
-/// (`third_party/wgpu-hal/src/vulkan/command.rs`), and wgpu reports neither. `None` off Vulkan.
-#[cfg(not(target_os = "macos"))]
-pub fn vulkan_multi_draw_limit(adapter: &wgpu::Adapter) -> Option<u32> {
-    use wgpu::hal::api::Vulkan;
-    // Safety: only read from here; dropped before wgpu takes the adapter back.
-    let hal = unsafe { adapter.as_hal::<Vulkan>() }?;
-    let instance = hal.shared_instance().raw_instance();
-    let device = hal.raw_physical_device();
-    // Safety: the adapter's own physical device on its own instance.
-    if unsafe { instance.get_physical_device_features(device) }.multi_draw_indirect == 0 {
-        return Some(0);
-    }
-    // Safety: as above.
-    let limits = unsafe { instance.get_physical_device_properties(device) }.limits;
-    Some(limits.max_draw_indirect_count)
-}
-
 /// wgpu's opt-in to its `EXPERIMENTAL_*` features, which the crates that forbid unsafe code
-/// can't give: hardware ray queries (`gfx/rt/query.rs`) and hardware mesh shaders
-/// (`gfx/mesh_shader.rs`), asked for only when the player turns them on.
+/// can't give: hardware ray queries, asked for only when the player turns ray tracing on
+/// (`gfx/ray_query.rs` in horizon-client-render).
 pub fn experimental_features() -> wgpu::ExperimentalFeatures {
     // Safety: wgpu warns that its experimental features may have bugs that reach undefined
-    // behaviour through safe calls. Horizon accepts that only on explicit request.
+    // behaviour through safe calls. Horizon accepts that only on request, for ray queries.
     unsafe { wgpu::ExperimentalFeatures::enabled() }
 }
 
@@ -126,26 +149,6 @@ fn metadata(peak: f32, black: f32) -> ash::vk::HdrMetadataEXT<'static> {
         // Unknown (CTA-861.3): the game can't know a frame's average ahead of it, and
         // sky or snow can average above paper white; a display may dim against a low one.
         .max_frame_average_light_level(0.0)
-}
-
-/// Creates an empty driver-managed [`wgpu::PipelineCache`] when `device` supports
-/// `PIPELINE_CACHE`. Safe because `data: None` passes no untrusted serialized cache bytes.
-pub fn empty_pipeline_cache(
-    device: &wgpu::Device,
-    label: Option<&str>,
-) -> Option<wgpu::PipelineCache> {
-    if !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
-        return None;
-    }
-    // Safety: `data: None` with `fallback: true` allocates a fresh driver-managed cache
-    // without loading any untrusted bytes.
-    Some(unsafe {
-        device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
-            label,
-            data: None,
-            fallback: true,
-        })
-    })
 }
 
 #[cfg(all(test, not(target_os = "macos")))]

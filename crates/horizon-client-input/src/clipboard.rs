@@ -3,9 +3,7 @@
 //! `isCopy`, `isPaste` and `isCut`, `StringUtil.filterText` and
 //! `ChatFormatting.stripFormatting`.
 
-use std::cell::RefCell;
-#[cfg(not(target_os = "android"))]
-use std::cell::RefMut;
+use std::cell::{RefCell, RefMut};
 use winit::keyboard::{Key, KeyCode, PhysicalKey};
 
 /// A text-editing shortcut (`InputWithModifiers.isSelectAll`, `isCopy`,
@@ -122,6 +120,48 @@ pub trait Clipboard {
     fn set(&mut self, text: &str);
 }
 
+/// The platform's clipboard (Android's, through the activity): its text, and putting text on it
+/// (false when it could not). horizon-client's `platform::set` registers it.
+pub type PlatformClipboard = (fn() -> Option<String>, fn(&str) -> bool);
+
+static PLATFORM: std::sync::OnceLock<PlatformClipboard> = std::sync::OnceLock::new();
+
+/// Use the platform's clipboard in place of the system's (arboard has no Android backend).
+pub fn set_platform(clipboard: PlatformClipboard) {
+    let _ = PLATFORM.set(clipboard);
+}
+
+/// Android's clipboard, through the platform's hooks: arboard has no Android backend.
+#[cfg(target_os = "android")]
+mod arboard {
+    pub struct Clipboard;
+    pub enum Error {
+        ContentNotAvailable,
+        ClipboardNotSupported,
+    }
+    impl Clipboard {
+        pub fn new() -> Result<Self, Error> {
+            if super::PLATFORM.get().is_some() {
+                Ok(Self)
+            } else {
+                Err(Error::ClipboardNotSupported)
+            }
+        }
+        pub fn get_text(&mut self) -> Result<String, Error> {
+            super::PLATFORM
+                .get()
+                .and_then(|(get, _)| get())
+                .ok_or(Error::ContentNotAvailable)
+        }
+        pub fn set_text(&mut self, text: String) -> Result<(), Error> {
+            match super::PLATFORM.get() {
+                Some((_, set)) if set(&text) => Ok(()),
+                _ => Err(Error::ClipboardNotSupported),
+            }
+        }
+    }
+}
+
 /// The system clipboard (`ClipboardManager`). On Wayland, arboard uses the
 /// data-control protocol and falls back to X11 (XWayland) on compositors
 /// without it. When no system clipboard can be reached, text copied in the
@@ -130,7 +170,6 @@ pub trait Clipboard {
 /// It reads and writes through `&self`, as a mod's `ClientHost` reaches it.
 #[derive(Default)]
 pub struct SystemClipboard {
-    #[cfg(not(target_os = "android"))]
     system: RefCell<Option<arboard::Clipboard>>,
     /// The text Horizon last copied (`horizon-ctl status`).
     copied: RefCell<Option<String>>,
@@ -142,7 +181,6 @@ impl SystemClipboard {
         self.copied.borrow().clone()
     }
     /// The system clipboard, connected on first use.
-    #[cfg(not(target_os = "android"))]
     fn system(&self) -> RefMut<'_, Option<arboard::Clipboard>> {
         let mut system = self.system.borrow_mut();
         if system.is_none() {
@@ -152,22 +190,17 @@ impl SystemClipboard {
     }
     /// `KeyboardHandler.getClipboard`: empty when there is no text.
     pub fn text(&self) -> String {
-        #[cfg(target_os = "android")]
-        return self.copied().unwrap_or_default();
-        #[cfg(not(target_os = "android"))]
-        {
-            let mut system = self.system();
-            let Some(board) = system.as_mut() else {
-                return self.copied().unwrap_or_default();
-            };
-            match board.get_text() {
-                Ok(text) => text,
-                Err(arboard::Error::ContentNotAvailable) => String::new(),
-                Err(_) => {
-                    // A lost connection (a restarted compositor): reconnect next time.
-                    *system = None;
-                    String::new()
-                }
+        let mut system = self.system();
+        let Some(board) = system.as_mut() else {
+            return self.copied().unwrap_or_default();
+        };
+        match board.get_text() {
+            Ok(text) => text,
+            Err(arboard::Error::ContentNotAvailable) => String::new(),
+            Err(_) => {
+                // A lost connection (a restarted compositor): reconnect next time.
+                *system = None;
+                String::new()
             }
         }
     }
@@ -177,14 +210,11 @@ impl SystemClipboard {
             return;
         }
         *self.copied.borrow_mut() = Some(text.to_owned());
-        #[cfg(not(target_os = "android"))]
+        let mut system = self.system();
+        if let Some(board) = system.as_mut()
+            && board.set_text(text.to_owned()).is_err()
         {
-            let mut system = self.system();
-            if let Some(board) = system.as_mut()
-                && board.set_text(text.to_owned()).is_err()
-            {
-                *system = None;
-            }
+            *system = None;
         }
     }
 }
@@ -195,20 +225,6 @@ impl Clipboard for SystemClipboard {
     }
     fn set(&mut self, text: &str) {
         self.set_text(text);
-    }
-}
-
-#[cfg(all(test, target_os = "android"))]
-mod android_tests {
-    use super::{Clipboard, SystemClipboard};
-
-    #[test]
-    fn copied_text_remains_available_without_a_system_clipboard() {
-        let mut clipboard = SystemClipboard::default();
-        assert_eq!(clipboard.get(), "");
-        clipboard.set("stone");
-        clipboard.set("");
-        assert_eq!(clipboard.get(), "stone");
     }
 }
 

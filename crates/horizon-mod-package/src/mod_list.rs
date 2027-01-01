@@ -17,8 +17,34 @@ pub const DIR: &str = "horizon-mods";
 /// Where the launcher installs native mods (`<id>.hmod`), beside [`DIR`]. They run only in a
 /// game the launcher built with them.
 pub const NATIVE_DIR: &str = "horizon-native-mods";
+
+/// Whether a compiled native build (Starling's Compile) is the one for the native mods on now.
+/// A build that says the SHA-256 of the request it was compiled from (`sent`) is current only for
+/// that same request (`request`), so a mod replaced under the same id (a new voice chat of the
+/// same id, with buttons the old one lacked) makes it out of date and Compile is offered again.
+/// A build from before builds said it, or with no request to compare, goes by the mods' ids.
+pub fn native_build_current(
+    sent: Option<&str>,
+    built: &BTreeSet<String>,
+    wanted: &BTreeSet<String>,
+    request: Option<&str>,
+) -> bool {
+    match (sent, request) {
+        (Some(sent), Some(request)) => sent == request,
+        _ => built == wanted,
+    }
+}
 /// Why a native mod installed in [`NATIVE_DIR`] doesn't run in this game.
+#[cfg(not(target_os = "android"))]
 pub const NOT_BUILT: &str = "Installed, not built into this game: build the game with it in the launcher (Settings > Native mods), then play the instance that build is in.";
+#[cfg(target_os = "android")]
+pub const NOT_BUILT: &str =
+    "Installed, not in this game yet: Compile builds the game with it on Starling's build server.";
+/// [`NOT_BUILT`] in the player's language, as the Mods page's tooltip says it.
+#[cfg(not(target_os = "android"))]
+pub const NOT_BUILT_TIP: &str = "horizon.mods.not_built_tip";
+#[cfg(target_os = "android")]
+pub const NOT_BUILT_TIP: &str = "starling.mods.native.not_built_tip";
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ModList {
@@ -27,9 +53,6 @@ pub struct ModList {
     /// Ids of the native mods the player turned off: they rest
     /// (`on`) until the launcher's next build leaves them out.
     pub disabled: BTreeSet<String>,
-    /// Ids of built-in mods whose manifest sets `default_enabled = false`: off until
-    /// `enabled` holds their id (not serialized to `horizon-mods.txt`).
-    pub default_off: BTreeSet<String>,
     /// The keys the player chose for mods' keys, mod id → key name → key
     /// (`key.<id>.<name>:key.keyboard.x` lines).
     pub keys: BTreeMap<String, BTreeMap<String, String>>,
@@ -41,6 +64,32 @@ pub struct ModList {
     pub installed: Vec<Installed>,
     /// What the Mods screen's panel shows of each installed mod, by id.
     pub info: BTreeMap<String, ModInfo>,
+    /// Android: which game runs and which the next start runs, above the mods.
+    pub native_game: Option<NativeGame>,
+}
+
+/// Android: the game with native mods as the Mods page says it (game/native_builds.rs): the APK's
+/// own or a build with some mods compiled in, then what the player can do about it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NativeGame {
+    /// Lines of text, each with whether it is a warning (red).
+    pub lines: Vec<(String, bool)>,
+    pub buttons: Vec<(String, NativeGameAct)>,
+}
+
+/// A button of [`NativeGame`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeGameAct {
+    /// The mods turned on, compiled on the build server, or on GitHub's machines through it.
+    Compile,
+    CompileOnGithub,
+    /// The compile under way, shown again.
+    ShowCompile,
+    Restart,
+    /// The next start runs the APK's own game.
+    PlayWithout,
+    /// Another build server.
+    BuildServer,
 }
 
 /// What the Mods screen shows of a mod besides its row: the manifest's descriptive fields and
@@ -105,50 +154,13 @@ pub struct NativePage {
 }
 
 /// A setting on a native mod's page: its key within the mod, the translation keys of its label
-/// and tooltip, the translation key of its section, if any, and its value.
+/// and tooltip, and its value.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NativeSetting {
     pub key: String,
     pub label: String,
     pub tooltip: Option<String>,
     pub value: NativeSettingValue,
-    /// The translation key of the section its row belongs to, if any: settings
-    /// sharing one are drawn under one heading on the mod's page.
-    pub category: Option<String>,
-    /// Show this setting only when an earlier setting holds the required value, if any.
-    pub show_when: Option<NativeSettingVisibility>,
-}
-
-/// A visibility rule for a [`NativeSetting`]: the row appears on its mod's page only while the
-/// earlier setting `key` currently holds `value`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct NativeSettingVisibility {
-    pub key: String,
-    pub value: mod_vocab::SettingValue,
-}
-
-impl NativePage {
-    /// Whether each setting in `self.settings` (by index) is currently visible on the mod's page.
-    /// Dependencies are strictly earlier in registration order, so visibility is evaluated in one
-    /// forward pass and chains transitively (if a controlling setting is hidden, its dependents
-    /// are hidden too).
-    pub fn visible_settings(&self) -> Vec<bool> {
-        let mut visible = vec![true; self.settings.len()];
-        for (idx, setting) in self.settings.iter().enumerate() {
-            if let Some(rule) = &setting.show_when {
-                visible[idx] = self
-                    .settings
-                    .iter()
-                    .enumerate()
-                    .take(idx)
-                    .find(|(_, target)| target.key == rule.key)
-                    .is_some_and(|(target_idx, target)| {
-                        visible[target_idx] && target.value.matches_setting_value(rule.value)
-                    });
-            }
-        }
-        visible
-    }
 }
 
 /// A setting's value as its row shows and changes it.
@@ -215,27 +227,6 @@ impl NativeSettingValue {
             let steps = ((raw - *min) / *step).round();
             *value = (*min + steps * *step).clamp(*min, *max);
         }
-    }
-    /// Whether this setting's current value equals a visibility rule's expected value.
-    /// Range values compare by canonical IEEE 754 bits (treating `-0.0` and `0.0` as equal).
-    pub fn matches_setting_value(&self, expected: mod_vocab::SettingValue) -> bool {
-        match (self, expected) {
-            (Self::Toggle(a), mod_vocab::SettingValue::Toggle(b)) => *a == b,
-            (Self::Choice { index: a, .. }, mod_vocab::SettingValue::Choice(b)) => *a == b,
-            (Self::Range { value: a, .. }, mod_vocab::SettingValue::Range(b)) => {
-                canonical_f64_bits(*a) == canonical_f64_bits(b)
-            }
-            (Self::Color(a), mod_vocab::SettingValue::Color(b)) => *a == b,
-            _ => false,
-        }
-    }
-}
-
-fn canonical_f64_bits(value: f64) -> u64 {
-    if value == 0.0 {
-        0.0_f64.to_bits()
-    } else {
-        value.to_bits()
     }
 }
 
@@ -433,11 +424,11 @@ impl ModList {
         Self {
             enabled,
             disabled,
-            default_off: BTreeSet::new(),
             keys,
             wasm_memory_cap_mib,
             installed: Vec::new(),
             info: BTreeMap::new(),
+            native_game: None,
         }
     }
     pub fn serialize(&self) -> String {
@@ -496,27 +487,11 @@ impl ModList {
         }
         let _ = fs::write(path, self.serialize());
     }
-    /// Whether a native/built-in code mod is currently off.
-    pub fn is_native_disabled(&self, id: &str) -> bool {
-        self.disabled.contains(id) || (self.default_off.contains(id) && !self.enabled.contains(id))
-    }
-    /// Effective disabled code-mod set, including built-ins with `default_enabled = false`
-    /// that have not been explicitly enabled yet.
-    pub fn effective_disabled(&self, native: &crate::runtime::Runtime) -> BTreeSet<String> {
-        let mut disabled = self.disabled.clone();
-        for package in native.packages() {
-            let m = &package.manifest;
-            if !m.default_enabled && !self.enabled.contains(&m.id) {
-                disabled.insert(m.id.clone());
-            }
-        }
-        disabled
-    }
     pub fn is_on(&self, i: usize) -> bool {
         self.installed.get(i).is_some_and(|m| {
             m.dev
                 || if m.native.is_some() {
-                    !self.is_native_disabled(&m.id)
+                    !self.disabled.contains(&m.id)
                 } else {
                     self.enabled.contains(&m.id)
                 }
@@ -538,8 +513,7 @@ impl ModList {
             return;
         };
         if m.native.is_some() {
-            if self.is_native_disabled(&m.id) {
-                self.disabled.remove(&m.id);
+            if self.disabled.remove(&m.id) {
                 self.enabled.insert(m.id.clone());
             } else {
                 self.enabled.remove(&m.id);
@@ -557,6 +531,34 @@ impl ModList {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A native mod replaced under the same id makes the build out of date; a build from before
+    /// builds said their request goes by the ids, as it always did.
+    #[test]
+    fn a_changed_native_mod_of_the_same_id_needs_a_new_compile() {
+        let ids = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>();
+        let voice = ids(&["voicechat"]);
+        assert!(native_build_current(
+            Some("aaa"),
+            &voice,
+            &voice,
+            Some("aaa")
+        ));
+        assert!(!native_build_current(
+            Some("aaa"),
+            &voice,
+            &voice,
+            Some("bbb")
+        ));
+        assert!(native_build_current(None, &voice, &voice, Some("bbb")));
+        assert!(!native_build_current(
+            None,
+            &voice,
+            &ids(&["voicechat", "wrench"]),
+            Some("bbb")
+        ));
+        assert!(native_build_current(Some("aaa"), &voice, &voice, None));
+    }
 
     #[test]
     fn round_trips_and_ignores_the_rest() {
@@ -823,65 +825,5 @@ mod native_setting_tests {
         assert_eq!(range.fraction(), 1.0, "2.8 snaps to 3.0");
         range.slide(-4.0);
         assert_eq!(range.fraction(), 0.0);
-    }
-
-    #[test]
-    fn visibility_rules_chain_transitively_and_normalize_signed_zero() {
-        use mod_vocab::SettingValue;
-        let range = NativeSettingValue::Range {
-            min: -1.0,
-            max: 1.0,
-            step: 0.5,
-            value: -0.0,
-        };
-        assert!(range.matches_setting_value(SettingValue::Range(0.0)));
-        assert!(range.matches_setting_value(SettingValue::Range(-0.0)));
-        assert!(!range.matches_setting_value(SettingValue::Range(0.5)));
-        assert!(!range.matches_setting_value(SettingValue::Toggle(false)));
-
-        let mut page = NativePage {
-            settings: vec![
-                NativeSetting {
-                    key: "mode".into(),
-                    label: "mode".into(),
-                    tooltip: None,
-                    value: NativeSettingValue::Choice {
-                        options: vec!["a".into(), "b".into()],
-                        index: 0,
-                    },
-                    category: None,
-                    show_when: None,
-                },
-                NativeSetting {
-                    key: "advanced".into(),
-                    label: "advanced".into(),
-                    tooltip: None,
-                    value: NativeSettingValue::Toggle(true),
-                    category: None,
-                    show_when: Some(NativeSettingVisibility {
-                        key: "mode".into(),
-                        value: SettingValue::Choice(1),
-                    }),
-                },
-                NativeSetting {
-                    key: "detail".into(),
-                    label: "detail".into(),
-                    tooltip: None,
-                    value: NativeSettingValue::Toggle(false),
-                    category: None,
-                    show_when: Some(NativeSettingVisibility {
-                        key: "advanced".into(),
-                        value: SettingValue::Toggle(true),
-                    }),
-                },
-            ],
-            ..Default::default()
-        };
-        // `advanced` is true, but hidden because `mode` is 0, so `detail` is hidden too.
-        assert_eq!(page.visible_settings(), vec![true, false, false]);
-        page.settings[0].value.click();
-        assert_eq!(page.visible_settings(), vec![true, true, true]);
-        page.settings[1].value.click();
-        assert_eq!(page.visible_settings(), vec![true, true, false]);
     }
 }

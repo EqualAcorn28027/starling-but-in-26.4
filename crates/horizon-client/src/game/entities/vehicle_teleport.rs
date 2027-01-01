@@ -76,23 +76,15 @@ pub(in crate::game) enum TeleportMotion {
     /// `Entity.teleportTo(ServerLevel, ..)`, as `/tp` calls it: no delta and no
     /// `Relative.DELTA`, so the entity arrives still.
     Stop,
-    /// The same transition from a relative destination: `TeleportCommand.getRelatives`
-    /// drops only `Relative.position` across levels and keeps `Relative.direction`,
-    /// so the axes it names keep the entity's motion
-    /// (`PositionMoveRotation.calculateAbsolute`) and the others go to zero.
-    KeepAxes([bool; 3]),
     /// A portal's `Relative.DELTA` with no delta of its own: the entity keeps
     /// the motion it had (`PositionMoveRotation.of(this)`), unturned.
     Keep,
 }
 
 /// `AbstractMinecart.getKnownMovement` with `OldMinecartBehavior`: the cart's
-/// motion clamped to 0.4 either way along x and z (or zero when any component
-/// is NaN), what a teleport's `PositionMoveRotation.of(this)` carries over.
+/// motion clamped to 0.4 either way along x and z, what a teleport's
+/// `PositionMoveRotation.of(this)` carries over.
 pub(super) fn cart_known_movement(velocity: Vec3) -> Vec3 {
-    if velocity.x.is_nan() || velocity.y.is_nan() || velocity.z.is_nan() {
-        return Vec3::ZERO;
-    }
     Vec3::new(
         velocity.x.clamp(-0.4, 0.4),
         velocity.y,
@@ -102,54 +94,138 @@ pub(super) fn cart_known_movement(velocity: Vec3) -> Vec3 {
 
 /// The entity id a vehicle's riders point at, for the targets that carry some.
 fn vehicle_id(t: Target) -> Option<u32> {
-    super::native_entities::target_id(t)
+    match t {
+        Target::Boat(id) | Target::Cart(id) | Target::Mob(id) => Some(id),
+        _ => None,
+    }
 }
 
-#[cfg(test)]
-#[path = "vehicle_teleport/teleport_cross_tests.rs"]
-mod teleport_cross_tests;
-
 impl Game<'_> {
+    /// `AbstractMinecart.getDismountLocationForPassenger` for a standing mob.
+    pub(super) fn cart_dismount_point(&self, vehicle: u32, rider: u32) -> Option<Vec3> {
+        self.cart_dismount_point_from(self.cart_object(vehicle)?, self.mob_object(rider)?)
+    }
+
     pub(super) fn cart_dismount_mob(
         &self,
         vehicle: u32,
         rider: &horizon_client::mobs::Mob,
     ) -> Option<Vec3> {
         self.cart_dismount_point_from(self.cart_object(vehicle)?, rider)
-            .map(|(at, _)| at)
     }
 
     /// The live tick snapshot may have moved beyond the cart's owning slot.
-    /// The spot, and the pose the rider takes there: standing when the
-    /// search beside the cart finds room, standing on top of it too when it
-    /// fits under the ceiling there (`findCeilingFrom`, as the player
-    /// search checks), unchanged when it does not.
     pub(super) fn cart_dismount_point_from(
         &self,
         cart: &super::minecarts::Minecart,
         rider: &horizon_client::mobs::Mob,
-    ) -> Option<(Vec3, Option<crate::pose::Pose>)> {
-        // The search returns the standing pose, so a candidate must fit the
-        // standing box, not the rider's current-pose box.
-        let (stand_width, stand_height, _) = rider.dims_in_pose(mod_api::Pose::Standing);
-        let (position, standing) = horizon_gameplay::vehicle_teleport::cart_dismount(
-            cart,
-            stand_width,
-            stand_height,
-            |pos| self.block_collision_shape(pos),
-            |bounds| self.can_dismount_to(bounds),
-        );
-        Some((position, standing.then_some(crate::pose::Pose::Standing)))
+    ) -> Option<Vec3> {
+        use horizon_core::geometry::Aabb;
+        let direction =
+            (f64::from(cart.yaw) / 90.0 + 0.5).floor() as i32 + if cart.flipped { 3 } else { 1 };
+        let (fx, fz) = [(0, 1), (-1, 0), (0, -1), (1, 0)][(direction & 3) as usize];
+        let (rx, rz) = (-fz, fx);
+        let offsets = [
+            (rx, rz),
+            (-rx, -rz),
+            (rx - fx, rz - fz),
+            (-rx - fx, -rz - fz),
+            (fx + rx, fz + rz),
+            (fx - rx, fz - rz),
+            (-fx, -fz),
+            (fx, fz),
+        ];
+        let [bx, by, bz] =
+            [cart.position.x, cart.position.y, cart.position.z].map(|v| v.floor() as i32);
+        let half = f64::from(rider.width().min(1.0) / 2.0);
+        for dy in [0, 1, -1] {
+            for (dx, dz) in offsets {
+                let p = [bx + dx, by + dy, bz + dz];
+                let shape = self.block_collision_shape(p);
+                let below = self.block_collision_shape([p[0], p[1] - 1, p[2]]);
+                let floor = horizon_core::geometry::block_floor_height(&shape, || &below);
+                if !floor.is_infinite() && floor < 1.0 {
+                    let at = Vec3::new(
+                        f64::from(p[0]) + 0.5,
+                        f64::from(p[1]) + floor,
+                        f64::from(p[2]) + 0.5,
+                    );
+                    let bounds = Aabb::new(
+                        Vec3::new(at.x - half, at.y, at.z - half),
+                        Vec3::new(at.x + half, at.y + f64::from(rider.height()), at.z + half),
+                    );
+                    if self.can_dismount_to(bounds) {
+                        return Some(at);
+                    }
+                }
+            }
+        }
+        Some(Vec3::new(
+            cart.position.x,
+            cart.position.y + super::minecarts::HEIGHT,
+            cart.position.z,
+        ))
     }
 
-    /// `Entity.teleportCrossDimension` retains its ordered passenger list before
-    /// ejecting riders. Dismounting also seats their own passengers again.
+    /// `AbstractHorse.getDismountLocationForPassenger`: try either side
+    /// through the mount's height, then fall back to its feet.
+    pub(super) fn horse_dismount_point(&self, vehicle: u32, rider: u32) -> Option<Vec3> {
+        self.horse_dismount_mobs(self.mob_object(vehicle)?, self.mob_object(rider)?)
+    }
+
+    /// The horse search for a mount and rider currently lent out of the mob list.
+    pub(super) fn horse_dismount_mobs(
+        &self,
+        mount: &horizon_client::mobs::Mob,
+        rider: &horizon_client::mobs::Mob,
+    ) -> Option<Vec3> {
+        use horizon_core::geometry::{Aabb, trig};
+        if !is_horse(mount.species()) {
+            return None;
+        }
+        let turn = if rider.main_arm_left() { -90.0 } else { 90.0 };
+        let reach =
+            (f64::from(mount.width()) + f64::from(rider.width()) + f64::from(1e-5_f32)) / 2.0;
+        let limit = mount.bounds().max_position().y + 0.75;
+        for turn in [turn, -turn] {
+            let radians = f64::from((mount.yaw + turn) * 0.017_453_292);
+            let (dx, dz) = (-trig::sin(radians), trig::cos(radians));
+            let scale = f64::from(dx.abs().max(dz.abs()));
+            let x = mount.position.x + f64::from(dx) * reach / scale;
+            let z = mount.position.z + f64::from(dz) * reach / scale;
+            let mut y = mount.position.y.floor() as i32;
+            loop {
+                let p = [x.floor() as i32, y, z.floor() as i32];
+                let shape = self.block_collision_shape(p);
+                let below = self.block_collision_shape([p[0], p[1] - 1, p[2]]);
+                let floor = horizon_core::geometry::block_floor_height(&shape, || &below);
+                if f64::from(y) + floor > limit {
+                    break;
+                }
+                if !floor.is_infinite() && floor < 1.0 {
+                    let at = Vec3::new(x, f64::from(y) + floor, z);
+                    let half = f64::from(rider.width()) / 2.0;
+                    let bounds = Aabb::new(
+                        Vec3::new(x - half, at.y, z - half),
+                        Vec3::new(x + half, at.y + f64::from(rider.height()), z + half),
+                    );
+                    if self.can_dismount_to(bounds) {
+                        return Some(at);
+                    }
+                }
+                y += 1;
+                if f64::from(y) >= limit {
+                    break;
+                }
+            }
+        }
+        Some(mount.position)
+    }
+
+    /// `Entity.teleportCrossDimension` ejects the riders before calculating
+    /// their transitions. Dismounting also seats their own passengers again.
     fn prepare_vehicle_transition(&mut self, root: u32) {
         let riders = self.mob_passenger_ids(root);
-        if riders.is_empty() {
-            return;
-        }
-        let slots = self.ordered_passenger_slots(root);
         for &rider in riders.iter().rev() {
             self.dismount_mob(rider);
         }
@@ -162,9 +238,6 @@ impl Game<'_> {
                 m.extra.passenger = true;
             }
         }
-        // Dismounting removes live slots. Restoring only mob mounts would append
-        // those riders after every other kind when the transfer tree is captured.
-        self.persist.passenger_slots.insert(root, slots);
     }
 
     /// `Entity.teleportPassengers` on a mob dismounted during a transition.
@@ -210,7 +283,7 @@ impl Game<'_> {
     /// transition that keeps it (`TeleportMotion::Keep`) carries over, a
     /// minecart's clamped (`cart_known_movement`). None for a player, whose
     /// client holds its motion, and an entity no level holds.
-    pub(in crate::game) fn transition_motion(&mut self, t: Target) -> Option<Vec3> {
+    pub(super) fn transition_motion(&mut self, t: Target) -> Option<Vec3> {
         let id = super::native_entities::target_id(t)?;
         let motion = self
             .in_target_level(t, |g| {
@@ -226,7 +299,7 @@ impl Game<'_> {
     }
     /// After a teleport placed `t` in its level: `motion` is its motion again
     /// (`Entity.teleportSetPosition` with `Relative.DELTA`).
-    pub(in crate::game) fn restore_transition_motion(&mut self, t: Target, motion: Vec3) {
+    pub(super) fn restore_transition_motion(&mut self, t: Target, motion: Vec3) {
         let Some(id) = super::native_entities::target_id(t) else {
             return;
         };
@@ -289,18 +362,7 @@ impl Game<'_> {
         | Target::Trident(id)
         | Target::Rocket(id)
         | Target::Orb(id)
-        | Target::Projectile(id)
-        | Target::Stand(id)
-        | Target::Frame(id)
-        | Target::Painting(id)
-        | Target::Falling(id)
-        | Target::Cushion(id)
-        | Target::Other(id)
-        | Target::Fangs(id)
-        | Target::Crystal(id)
-        | Target::Dragon(id)
-        | Target::Spawner(id)
-        | Target::Cloud(id)) = target
+        | Target::Projectile(id)) = target
         else {
             return Ok(None);
         };
@@ -337,25 +399,10 @@ impl Game<'_> {
             });
             let kept = match motion {
                 TeleportMotion::Keep => horizon_client::entity_nbt::motion(&tag),
-                TeleportMotion::KeepAxes(relative) => super::commands::teleport_velocity(
-                    horizon_client::entity_nbt::motion(&tag),
-                    relative,
-                    false,
-                ),
                 TeleportMotion::Stop => Vec3::ZERO,
             };
             let to = Vec3::new(at[0], at[1], at[2]);
-            super::nether_portal::set_arrival_pose(&mut tag, to, kept, [yaw, pitch], [0.0, 0.0]);
-            if matches!(
-                target,
-                Target::Frame(_) | Target::Painting(_) | Target::Cushion(_)
-            ) && let Tag::Compound(c) = &mut tag
-            {
-                c.insert(
-                    "block_pos".into(),
-                    Tag::IntArray(at.map(|v| v.floor() as i32).to_vec()),
-                );
-            }
+            super::nether_portal::set_arrival_pose(&mut tag, to, kept, [yaw, pitch], 0.0);
             if let Tag::Compound(c) = &mut tag {
                 c.insert("PortalCooldown".into(), Tag::Int(cooldown));
             }
@@ -364,15 +411,6 @@ impl Game<'_> {
             game.enter_level(destination)?;
             game.spawn_teleported_entity(Self::chunk_of(to), tag.into(), Some(state));
             game.enter_level(source)?;
-            game.teleport_spectators_of(
-                &[id],
-                &super::server_travel::Along {
-                    to: destination,
-                    at: Some(at),
-                    rotation: Some([yaw, pitch]),
-                    portal: None,
-                },
-            );
             Ok(Some(true))
         })
         .unwrap_or(Ok(Some(false)))
@@ -415,13 +453,9 @@ impl Game<'_> {
             game.prepare_vehicle_transition(root);
             let kept = match motion {
                 TeleportMotion::Keep => game.transition_motion(target),
-                TeleportMotion::KeepAxes(relative) => game
-                    .transition_motion(target)
-                    .map(|motion| super::commands::teleport_velocity(motion, relative, false)),
                 TeleportMotion::Stop => None,
             };
-            let from =
-                game.place_teleport_in_level(target, at, rotation, [false; 3], turn_riders, false);
+            let from = game.place_teleport_in_level(target, at, rotation, [false; 3], turn_riders);
             if let Some(from) = from
                 && game.options.dedicated.is_some()
             {
@@ -431,12 +465,12 @@ impl Game<'_> {
                 Some(kept) => game.restore_transition_motion(target, kept),
                 None => game.teleport_stops(target),
             }
-            let tree = game.passenger_tree(root);
-            // NBT and runtime ownership come from the same ordered object walk,
-            // including off-level mobs and riders of every other live kind.
-            let (tag, state) = game
-                .take_vehicle_tree_transfer(root)
-                .ok_or("missing vehicle object tree")?;
+            let mounts: Vec<_> = game.mob_objects().map(|m| (m.id, m.extra.mount)).collect();
+            let tree = super::persist::vehicle_tree(root, &mounts);
+            let tag = game.vehicle_tree_nbt(root).ok_or("missing vehicle tree")?;
+            let state = game
+                .capture_vehicle_tree_state(root)
+                .ok_or("missing vehicle object state")?;
             let mut players = Vec::new();
             // A command runs with its source player swapped out of the hub.
             if game.riding.is_some_and(|id| tree.contains(&id))
@@ -467,9 +501,10 @@ impl Game<'_> {
             game.persist.off_level.retain(|id, _| !tree.contains(id));
             game.boats.retain(|b| !tree.contains(&b.id));
             game.carts.retain(|c| !tree.contains(&c.id));
-            // Mobs, boats and carts above, the other riders and every id's
-            // container, lead and identity here.
-            game.take_passenger_entities(&tree, true);
+            for id in tree {
+                game.release_vehicle_container(id);
+                game.detach_entity(id);
+            }
             game.native_leaves_flush();
             game.enter_level(destination)?;
             // restoreFrom reloads saved state into fresh entities, rather than
@@ -504,24 +539,13 @@ impl Game<'_> {
                     .push(super::server_travel::LevelTeleport {
                         conn,
                         dim: destination,
-                        from: None,
                         at,
                         rotation: Some(rotation),
                         vehicle: restored_objects.by_source.get(&mount).copied(),
-                        hurt: None,
                     });
             }
             game.native_joins_flush(false, 0);
             game.enter_level(source)?;
-            game.teleport_spectators_of(
-                &tree,
-                &super::server_travel::Along {
-                    to: destination,
-                    at: Some(at),
-                    rotation,
-                    portal: None,
-                },
-            );
             Ok(true)
         })
         .unwrap_or(Ok(false))
@@ -536,25 +560,6 @@ impl Game<'_> {
             destination,
             super::server_travel::TravelCause::Teleport,
         )
-    }
-
-    /// `BlockAttachedEntity.setPos`: a frame or painting moves to the block
-    /// holding the position; its bounds follow from it.
-    pub(super) fn teleport_hanging(&mut self, t: Target, v: Vec3) {
-        let pos = [v.x.floor() as i32, v.y.floor() as i32, v.z.floor() as i32];
-        match t {
-            Target::Frame(id) => {
-                if let Some(f) = self.item_frames.iter_mut().find(|f| f.id == id) {
-                    f.pos = pos;
-                }
-            }
-            Target::Painting(id) => {
-                if let Some(p) = self.paintings.iter_mut().find(|p| p.id == id) {
-                    p.pos = pos;
-                }
-            }
-            _ => {}
-        }
     }
 
     /// `Entity.teleportSameDimension`: after `t` moved from `from` to `to`, its
@@ -586,45 +591,10 @@ impl Game<'_> {
         new: Vec3,
         rotation: Option<PlacedRotation>,
     ) {
-        let mut riders = self.ordered_live_passengers(vehicle);
-        for id in self.mob_passenger_ids(vehicle) {
-            if !riders.contains(&id) {
-                riders.push(id);
-            }
-        }
+        let riders = self.mob_passenger_ids(vehicle);
         let mut guest_steps = Vec::new();
         for id in riders {
             let mut carried = None;
-            if self.mob_object(id).is_none() {
-                // A rider that is not a mob: moved by its own kind's writer.
-                if let Some(target) = self.level_entity(id as i32)
-                    && let Some(at) = self.target_position(target)
-                {
-                    let at = passenger_destination(old, new, Vec3::new(at[0], at[1], at[2]));
-                    let turn = rotation.map(|placed| {
-                        passenger_rotation(
-                            placed.before,
-                            placed.after,
-                            self.target_rotation(target),
-                        )
-                    });
-                    if matches!(target, Target::Frame(_) | Target::Painting(_)) {
-                        self.place_saved_passenger(target, at);
-                        self.move_riders(id, old, new, rotation);
-                    } else {
-                        // This existing writer also carries this rider's descendants.
-                        self.teleport_to_in_level(
-                            target,
-                            [at.x, at.y, at.z],
-                            turn,
-                            [false; 3],
-                            true,
-                            false,
-                        );
-                    }
-                }
-                continue;
-            }
             if let Some(m) = self.mob_object_mut(id) {
                 let from = m.position;
                 m.position = passenger_destination(old, new, m.position);
@@ -647,8 +617,6 @@ impl Game<'_> {
             // Each rider's `teleportSetPosition` is a position update of its own.
             if let Some((from, to)) = carried {
                 self.entity_section_step(id, [from.x, from.y, from.z], [to.x, to.y, to.z]);
-                // `Entity.teleport` walks no distance for a carried rider either.
-                self.sculk_mob_teleported(id, to);
             }
             self.move_riders(id, old, new, rotation);
         }
@@ -787,11 +755,6 @@ impl Game<'_> {
             Target::Stand(id) if yaw.is_finite() => {
                 if let Some(a) = self.armor_stands.iter_mut().find(|a| a.id == id) {
                     a.yaw = yaw;
-                    if let Some(pitch) = pitch {
-                        a.pitch = pitch;
-                    }
-                    a.previous_yaw = yaw;
-                    a.previous_pitch = a.pitch;
                 }
             }
             Target::Boat(id) if yaw.is_finite() => {
@@ -801,8 +764,6 @@ impl Game<'_> {
                         if let Some(pitch) = pitch {
                             b.pitch = pitch;
                         }
-                        b.previous_yaw = yaw;
-                        b.previous_pitch = b.pitch;
                     });
                 }
             }
@@ -816,38 +777,6 @@ impl Game<'_> {
                     });
                 }
             }
-            Target::Item(id) if yaw.is_finite() => {
-                if let Some(i) = self.dropped.iter().position(|e| e.id == id) {
-                    self.dropped.update(i, |item| {
-                        if yaw.is_finite() {
-                            item.rotation[0] = yaw;
-                        }
-                        if let Some(pitch) = pitch {
-                            item.rotation[1] = pitch;
-                        }
-                    });
-                }
-            }
-            Target::Orb(id) if yaw.is_finite() => {
-                if let Some(o) = self.orbs.iter_mut().find(|o| o.id == id) {
-                    o.rotation[0] = yaw;
-                    if let Some(pitch) = pitch {
-                        o.rotation[1] = pitch;
-                    }
-                }
-            }
-            Target::Projectile(id) if yaw.is_finite() => {
-                if let Some(i) = self.creatures.projectiles.iter().position(|p| p.id == id) {
-                    self.creatures.projectiles.update(i, |p| {
-                        p.yaw = yaw;
-                        if let Some(pitch) = pitch {
-                            p.pitch = pitch;
-                        }
-                        p.previous_yaw = p.yaw;
-                        p.previous_pitch = p.pitch;
-                    });
-                }
-            }
             Target::Fangs(id) if yaw.is_finite() => {
                 if let Some(i) = self.fangs.list.iter().position(|e| e.id == id) {
                     self.fangs.list.update(i, |f| {
@@ -855,159 +784,6 @@ impl Game<'_> {
                     });
                 }
             }
-            // The kinds below: `Entity.forceSetRotation` sets every entity's
-            // yRot/xRot (and their old values), and `Entity.saveWithoutId`
-            // writes that pair as `Rotation`. Each arm turns the slot the
-            // kind's save reads its `Rotation` from, where it has one.
-            Target::Tnt(id) => {
-                if let Some(t) = self.tnts.iter_mut().find(|t| t.id == id) {
-                    t.set_rotation([yaw, pitch.unwrap_or(f32::NAN)]);
-                }
-            }
-            Target::Falling(id) => {
-                if let Some(i) = self.falling.iter().position(|f| f.id == id) {
-                    self.falling
-                        .update(i, |f| f.set_rotation([yaw, pitch.unwrap_or(f32::NAN)]));
-                }
-            }
-            Target::Rocket(id) => {
-                if let Some(r) = self.rockets.iter_mut().find(|r| r.id == id) {
-                    r.set_rotation([yaw, pitch.unwrap_or(f32::NAN)]);
-                }
-            }
-            Target::Trident(id) => {
-                if let Some(t) = self.tridents.iter_mut().find(|t| t.id == id) {
-                    t.set_rotation([yaw, pitch.unwrap_or(f32::NAN)]);
-                }
-            }
-            Target::Crystal(id) => {
-                if let Some(c) = self.crystals.iter_mut().find(|c| c.id == id) {
-                    if yaw.is_finite() {
-                        c.rotation[0] = yaw;
-                    }
-                    if let Some(pitch) = pitch {
-                        c.rotation[1] = pitch;
-                    }
-                }
-            }
-            // The dragon model keeps no pitch: its save writes 0.0, as a
-            // loaded pitch is dropped there too.
-            Target::Dragon(id) => {
-                if let Some(d) = self.dragon.get_mut(id)
-                    && yaw.is_finite()
-                {
-                    d.yaw = yaw;
-                    d.previous_yaw = yaw;
-                }
-            }
-            Target::Cushion(id) => {
-                // `cushion_to_nbt`: the yaw is the cushion's, the pitch stays
-                // in its saved compound, as loaded.
-                let mut cushion_yaw = None;
-                if let Some(c) = self.cushions.iter_mut().find(|c| c.id == id) {
-                    if yaw.is_finite() {
-                        c.yaw = yaw;
-                    }
-                    cushion_yaw = Some(c.yaw);
-                }
-                if let (Some(pitch), Some(yaw)) = (pitch, cushion_yaw) {
-                    self.write_raw_rotation(id, [yaw, pitch]);
-                }
-            }
-            Target::Cloud(id) => {
-                // A cloud's model has no rotation slot: its saved compound
-                // holds it, where `/data get` and the save read it.
-                if self.breath_clouds.iter().any(|c| c.id == id) {
-                    let cur = self.persist.raw.get(&id).map_or(
-                        [0.0, 0.0],
-                        horizon_client::entity_nbt::loaded_rotation,
-                    );
-                    self.write_raw_rotation(
-                        id,
-                        [
-                            if yaw.is_finite() { yaw } else { cur[0] },
-                            pitch.unwrap_or(cur[1]),
-                        ],
-                    );
-                }
-            }
-            Target::Spawner(id) => {
-                // The spawner's saved compound holds its rotation (normalized
-                // at load); its save writes it back from there.
-                if let Some(i) = self.ominous_spawners.iter().position(|e| e.id == id) {
-                    self.ominous_spawners.update(i, |s| {
-                        let cur = s.raw.as_deref().map_or(
-                            [0.0, 0.0],
-                            horizon_client::entity_nbt::loaded_rotation,
-                        );
-                        let rotation = [
-                            if yaw.is_finite() { yaw } else { cur[0] },
-                            pitch.unwrap_or(cur[1]),
-                        ];
-                        let raw = s.raw.get_or_insert_with(|| {
-                            Box::new(Tag::Compound(horizon_core::nbt::Compound::new()))
-                        });
-                        if let Tag::Compound(map) = &mut **raw {
-                            map.insert(
-                                "Rotation".into(),
-                                Tag::List(
-                                    rotation
-                                        .iter()
-                                        .map(|v| {
-                                            Tag::Float(if *v == 0.0 { 0 } else { v.to_bits() })
-                                        })
-                                        .collect(),
-                                ),
-                            );
-                        }
-                    });
-                }
-            }
-            Target::General(id) => {
-                if let Some(row) = self
-                    .resident_entities
-                    .general
-                    .rows
-                    .iter_mut()
-                    .find(|row| row.id == id)
-                {
-                    if yaw.is_finite() {
-                        row.rotation[0] = yaw;
-                    }
-                    if let Some(pitch) = pitch {
-                        row.rotation[1] = pitch;
-                    }
-                }
-            }
-            Target::Painting(id) => {
-                // `Painting.readAdditionalSaveData` -> `HangingEntity.setDirection`
-                // rewrites the yaw from the facing on load but leaves the pitch
-                // as loaded, so the pitch alone persists: it lives in the saved
-                // compound, where `painting_to_nbt` reads it. The yaw a turn
-                // sets is transient in vanilla too (dropped at the next load).
-                if let Some(pitch) = pitch
-                    && self.paintings.iter().any(|p| p.id == id)
-                {
-                    let cur = self.persist.raw.get(&id).map_or(
-                        [0.0, pitch],
-                        horizon_client::entity_nbt::loaded_rotation,
-                    );
-                    self.write_raw_rotation(id, [cur[0], pitch]);
-                }
-            }
-            // No turn survives (or is modelled) for these kinds:
-            // - `ItemFrame.setDirection` rewrites yaw and pitch from the facing
-            //   on load (`readAdditionalSaveData`), and the frame's bounds,
-            //   facing and item rotation never follow yRot/xRot; the saved
-            //   `Rotation` is the facing's, as vanilla's is after load.
-            // - A fishing hook keeps no saved form here (`/data get` answers
-            //   none) and its flight recomputes the angles from its motion;
-            //   only a mod's handle names one.
-            // - A dragon part is unsaved (`shouldBeSaved` false) and is placed
-            //   by its dragon each tick.
-            // - A natural leash knot is left out by `without_knots` before
-            //   `/rotate` ever turns a target.
-            Target::Frame(_) | Target::Hook(_) | Target::DragonPart(_) | Target::Knot(_) => {}
             _ => {}
         }
     }
@@ -1033,157 +809,6 @@ mod tests {
         assert_eq!(absolute_pitch(f32::NEG_INFINITY), Some(-90.0));
         assert_eq!(absolute_pitch(45.0), Some(45.0));
         assert_eq!(absolute_pitch(f32::NAN), None);
-    }
-    /// `/rotate` is `Entity.forceSetRotation` on every entity: an experience
-    /// orb and a projectile take the turn, and the `Rotation` `/data get`
-    /// reads back (the saved form) is the turn's.
-    #[test]
-    #[ignore = "daily"]
-    fn rotate_turns_orbs_and_projectiles() {
-        use crate::game::game_tests::tests::server_game;
-        let mut resources = None;
-        let mut game = server_game(&mut resources);
-        game.build_registries();
-        game.set_allow_commands(true);
-        assert!(game.run_command("summon minecraft:experience_orb 0.5 100 0.5 {NoGravity:1b}"));
-        assert!(game.run_command(
-            "summon minecraft:arrow 2.5 100 0.5 {NoGravity:1b,inGround:1b}"
-        ));
-        assert!(game.run_command("rotate @e[type=minecraft:experience_orb,limit=1] 90 -45"));
-        assert!(game.run_command("rotate @e[type=minecraft:arrow,limit=1] 90 -45"));
-        let orb_id = game.orbs.last().expect("the orb is in the level").id;
-        assert_eq!(game.orbs.last().unwrap().rotation, [90.0, -45.0]);
-        let orb_tag = game.command_target_nbt(Target::Orb(orb_id)).unwrap();
-        assert_eq!(
-            horizon_client::entity_nbt::rotation(&orb_tag),
-            [90.0, -45.0]
-        );
-        let shot_id = game
-            .creatures
-            .projectiles
-            .last()
-            .expect("the arrow is in the level")
-            .id;
-        let shot = game.creatures.projectiles.last().unwrap();
-        assert_eq!([shot.yaw, shot.pitch], [90.0, -45.0]);
-        assert_eq!([shot.previous_yaw, shot.previous_pitch], [90.0, -45.0]);
-        let arrow_tag = game.command_target_nbt(Target::Projectile(shot_id)).unwrap();
-        assert_eq!(
-            horizon_client::entity_nbt::rotation(&arrow_tag),
-            [90.0, -45.0]
-        );
-    }
-    /// `/rotate` is `Entity.forceSetRotation` on every entity: the remaining
-    /// kinds take the turn in the slot their save reads `Rotation` from. A
-    /// painting's yaw reverts to its facing's (as vanilla's does at load:
-    /// `HangingEntity.setDirection` rewrites it), its pitch persists; an item
-    /// frame's turn does not survive at all (its `setDirection` rewrites both
-    /// axes on load), and a dragon keeps no pitch.
-    #[test]
-    #[ignore = "daily"]
-    fn rotate_turns_remaining_kinds() {
-        use crate::game::game_tests::tests::server_game;
-        let mut resources = None;
-        let mut game = server_game(&mut resources);
-        game.build_registries();
-        game.set_allow_commands(true);
-        for command in [
-            "summon minecraft:tnt 0.5 100 0.5 {NoGravity:1b,Fuse:10000}",
-            "summon minecraft:falling_block 5.5 100 0.5 {BlockState:{Name:\"minecraft:sand\"},Time:1,NoGravity:1b}",
-            "summon minecraft:firework_rocket 10.5 100 0.5 {NoGravity:1b}",
-            "summon minecraft:trident 15.5 100 0.5 {NoGravity:1b,inGround:1b}",
-            "summon minecraft:end_crystal 20.5 100 0.5",
-            "summon minecraft:cushion 25.5 100 0.5",
-            "summon minecraft:area_effect_cloud 30.5 100 0.5 {Duration:100000}",
-            "summon minecraft:ominous_item_spawner 35.5 100 0.5 {item:{id:\"minecraft:diamond\",count:1},spawn_item_after_ticks:1000000}",
-            "summon minecraft:painting 40.5 100 0.5 {block_pos:[I;40,100,0],facing:0b,variant:\"minecraft:kebab\"}",
-            "summon minecraft:item_frame 45.5 100 0.5 {block_pos:[I;45,100,0],Facing:2b}",
-            "summon minecraft:ender_dragon 50.5 100 0.5 {NoAI:1b}",
-        ] {
-            assert!(game.run_command(command), "{command}");
-        }
-        for ty in [
-            "minecraft:tnt",
-            "minecraft:falling_block",
-            "minecraft:firework_rocket",
-            "minecraft:trident",
-            "minecraft:end_crystal",
-            "minecraft:cushion",
-            "minecraft:area_effect_cloud",
-            "minecraft:ominous_item_spawner",
-            "minecraft:painting",
-            "minecraft:item_frame",
-            "minecraft:ender_dragon",
-        ] {
-            assert!(
-                game.run_command(&format!("rotate @e[type={ty},limit=1] 90 -45")),
-                "{ty}"
-            );
-        }
-        macro_rules! rotation {
-            ($t:expr) => {
-                horizon_client::entity_nbt::rotation(&game.command_target_nbt($t).unwrap())
-            };
-        }
-        assert_eq!(game.tnts.last().unwrap().rotation, [90.0, -45.0]);
-        let tnt = game.tnts.last().unwrap().id;
-        assert_eq!(rotation!(Target::Tnt(tnt)), [90.0, -45.0]);
-        assert_eq!(game.falling.last().unwrap().rotation, [90.0, -45.0]);
-        let falling = game.falling.last().unwrap().id;
-        assert_eq!(rotation!(Target::Falling(falling)), [90.0, -45.0]);
-        assert_eq!(game.rockets.last().unwrap().rotation, [90.0, -45.0]);
-        let rocket = game.rockets.last().unwrap().id;
-        assert_eq!(rotation!(Target::Rocket(rocket)), [90.0, -45.0]);
-        let trident = game.tridents.last().unwrap();
-        assert_eq!([trident.yaw, trident.pitch], [90.0, -45.0]);
-        let trident_id = trident.id;
-        assert_eq!(rotation!(Target::Trident(trident_id)), [90.0, -45.0]);
-        assert_eq!(game.crystals.last().unwrap().rotation, [90.0, -45.0]);
-        let crystal = game.crystals.last().unwrap().id;
-        assert_eq!(rotation!(Target::Crystal(crystal)), [90.0, -45.0]);
-        assert_eq!(game.cushions.last().unwrap().yaw, 90.0);
-        let cushion = game.cushions.last().unwrap().id;
-        assert_eq!(rotation!(Target::Cushion(cushion)), [90.0, -45.0]);
-        let cloud = game.breath_clouds.last().unwrap().id;
-        assert_eq!(rotation!(Target::Cloud(cloud)), [90.0, -45.0]);
-        let spawner = game.ominous_spawners.last().unwrap().id;
-        assert_eq!(rotation!(Target::Spawner(spawner)), [90.0, -45.0]);
-        // Facing 0 (south): the yaw stays the facing's, the pitch persists.
-        let painting = game.paintings.last().unwrap().id;
-        assert_eq!(rotation!(Target::Painting(painting)), [0.0, -45.0]);
-        // Facing 2 (north): both axes stay the facing's; the turn is dropped,
-        // as vanilla drops it at load.
-        let frame = game.item_frames.last().unwrap().id;
-        assert_eq!(rotation!(Target::Frame(frame)), [180.0, 0.0]);
-        let dragon = game.dragon.as_ref().unwrap();
-        assert_eq!([dragon.yaw, dragon.previous_yaw], [90.0, 90.0]);
-        let dragon_id = dragon.id;
-        assert_eq!(rotation!(Target::Dragon(dragon_id)), [90.0, 0.0]);
-        // The command readers (`target_rotation`, behind the `x_rotation` /
-        // `y_rotation` selector arguments, `execute at`/`rotated as` and a
-        // relative turn) read the same slots back, not [0, 0].
-        assert_eq!(game.target_rotation(Target::Tnt(tnt)), [90.0, -45.0]);
-        assert_eq!(game.target_rotation(Target::Falling(falling)), [90.0, -45.0]);
-        assert_eq!(game.target_rotation(Target::Rocket(rocket)), [90.0, -45.0]);
-        assert_eq!(
-            game.target_rotation(Target::Trident(trident_id)),
-            [90.0, -45.0]
-        );
-        assert_eq!(game.target_rotation(Target::Crystal(crystal)), [90.0, -45.0]);
-        assert_eq!(game.target_rotation(Target::Cushion(cushion)), [90.0, -45.0]);
-        assert_eq!(game.target_rotation(Target::Cloud(cloud)), [90.0, -45.0]);
-        assert_eq!(game.target_rotation(Target::Spawner(spawner)), [90.0, -45.0]);
-        assert_eq!(game.target_rotation(Target::Painting(painting)), [0.0, -45.0]);
-        assert_eq!(game.target_rotation(Target::Dragon(dragon_id)), [90.0, 0.0]);
-        // A relative turn under `at @s` keeps the turned angles, and the
-        // rotation selector arguments match them.
-        assert!(game.run_command(
-            "execute as @e[type=minecraft:tnt,limit=1] at @s run rotate @s ~ ~"
-        ));
-        assert_eq!(game.tnts.last().unwrap().rotation, [90.0, -45.0]);
-        assert!(game.run_command(
-            "execute if entity @e[type=minecraft:tnt,y_rotation=90,x_rotation=-45,limit=1]"
-        ));
     }
     #[test]
     fn an_absolute_turn_keeps_the_riders_angle_to_the_vehicle() {
@@ -1213,19 +838,5 @@ mod tests {
     fn an_axis_the_command_did_not_set_leaves_the_riders_own() {
         assert!(passenger_rotation([0.0, 0.0], [f32::NAN, 0.0], [30.0, 0.0])[0] == 30.0);
         assert!(passenger_rotation([0.0, 0.0], [0.0, f32::NAN], [0.0, 40.0])[1] == 40.0);
-    }
-    #[test]
-    fn cart_known_movement_zeros_nan_and_clamps_horizontal() {
-        let clamped = cart_known_movement(Vec3::new(1.25, -0.75, -0.9));
-        assert_eq!((clamped.x, clamped.y, clamped.z), (0.4, -0.75, -0.4));
-
-        for nan_vec in [
-            Vec3::new(f64::NAN, 0.1, 0.2),
-            Vec3::new(0.1, f64::NAN, 0.2),
-            Vec3::new(0.1, 0.2, f64::NAN),
-        ] {
-            let zeroed = cart_known_movement(nan_vec);
-            assert_eq!((zeroed.x, zeroed.y, zeroed.z), (0.0, 0.0, 0.0));
-        }
     }
 }

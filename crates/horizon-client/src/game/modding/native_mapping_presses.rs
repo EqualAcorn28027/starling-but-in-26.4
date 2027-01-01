@@ -49,18 +49,12 @@ impl Game<'_> {
         self.toggles.0[slot].set_down(down, option);
         self.left = self.toggles.is_down(2);
         self.right = self.toggles.is_down(3);
-        if !self.right {
-            self.legacy_block_suppressed = None;
-        }
     }
     /// `KeyMapping.click` for the mapping on `button`: on a server, the queued click
     /// `handleKeybinds` takes on the next tick (`interaction_input`); with no server, the attack
     /// and use clicks `tick_local_hand` takes, and pick block at once.
     pub(super) fn mouse_mapping_click(&mut self, button: MouseButton) {
         use horizon_client::interaction_input::Button;
-        if button == MouseButton::Right {
-            self.legacy_block_suppressed = None;
-        }
         if let Some(slot) = match button {
             MouseButton::Left => Some(2),
             MouseButton::Right => Some(3),
@@ -95,59 +89,29 @@ impl Game<'_> {
                 self.select_queued_hotbar();
                 // Minecraft.pickBlockOrEntity -> the server's handlePickItemFromBlock:
                 // the block's clone item, with its block entity's data on Ctrl in
-                // creative, picked from the inventory (`pick_into_inventory`).
-                let mut block = None;
-                let mut entity = None;
-                if let Some(hit) = self.pick_entity_hit() {
-                    entity = hit.and_then(|id| {
-                        self.native_lifecycle
-                            .epoch()
-                            .map(|epoch| mod_api::EntityRef::new(epoch, id as u32))
-                    });
-                    if hit.is_some() && entity.is_none() {
-                        // No epoch to name the entity with: vanilla pick stands.
-                        if let Some(stack) = hit.and_then(|id| self.pick_result_of(id)) {
-                            let infinite = self.creative;
-                            self.pick_into_inventory(&stack, infinite);
-                        }
-                        return;
+                // creative, picked from the inventory (`pick_item`).
+                if let Some(entity) = self.pick_entity_hit() {
+                    // handlePickItemFromEntity: the entity's pick result.
+                    if let Some(stack) = entity.and_then(|id| self.entity_pick_result(id)) {
+                        let infinite = self.creative;
+                        horizon_client::pick_item::pick(
+                            &mut self.inventory[..36],
+                            &mut self.selected,
+                            &stack,
+                            infinite,
+                        );
                     }
                 } else if let Some(hit) = self.pick() {
-                    block = Some(mod_api::BlockPos::new(hit.pos[0], hit.pos[1], hit.pos[2]));
-                }
-                if block.is_none() && entity.is_none() {
-                    return;
-                }
-                let mut stack = None;
-                let mut canceled = false;
-                self.native_client_pick(&mut block, &mut entity, &mut stack, &mut canceled);
-                // Clearing both targets cancels, stack or no stack; a final
-                // target outside vanilla reach, or a stale-epoch entity, is
-                // not picked either.
-                if canceled || !self.client_pick_target_ok(block, entity) {
-                    return;
-                }
-                let stack = stack.or_else(|| {
-                    if let Some(entity) = entity {
-                        self.pick_result_of(entity.id() as i32)
-                    } else if let Some(block) = block {
-                        // The clone-item hooks answer for the final target,
-                        // then Ctrl-pick copies the block entity's data onto
-                        // whichever stack won (`addBlockDataToItem`).
-                        let include_data = self.creative && self.has_control_down();
-                        let pos = [block.x, block.y, block.z];
-                        let mut stack = self.acting_clone_stack(pos, include_data)?;
-                        if include_data {
-                            self.add_block_data(pos, &mut stack);
-                        }
-                        Some(stack)
-                    } else {
-                        None
+                    let include_data = self.creative && self.has_control_down();
+                    if let Some(stack) = self.picked_stack(hit.pos, include_data) {
+                        let infinite = self.creative;
+                        horizon_client::pick_item::pick(
+                            &mut self.inventory[..36],
+                            &mut self.selected,
+                            &stack,
+                            infinite,
+                        );
                     }
-                });
-                if let Some(stack) = stack {
-                    let infinite = self.creative;
-                    self.pick_into_inventory(&stack, infinite);
                 }
             }
             _ => {}
@@ -203,12 +167,7 @@ impl Game<'_> {
             Ok(code) => match toggle_slot(code) {
                 Some(slot) => self.toggles.0[slot].click(),
                 None => {
-                    // A number key goes through `key_pressed` like any other, with its guards;
-                    // `press_hotbar_slot` reads the flag to queue it FIFO.
-                    self.mod_hotbar_click = true;
-                    let pressed = self.key_pressed(code, code);
-                    self.mod_hotbar_click = false;
-                    if let Err(error) = pressed {
+                    if let Err(error) = self.key_pressed(code, code) {
                         log::warn!("click_mapping {key}: {error:#}");
                     }
                 }

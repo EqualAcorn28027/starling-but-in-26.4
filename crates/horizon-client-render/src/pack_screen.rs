@@ -23,6 +23,48 @@ pub enum Compat {
     Unknown,
 }
 
+/// The line under the title: where packs come from. A phone has no window to drop files on;
+/// they go in the game's folder in its shared storage (`datapacks` for data packs).
+fn drop_info(data: bool) -> Text {
+    if cfg!(target_os = "android") {
+        Text::literal(phone_drop_info(data, phone_game_folder().as_deref()))
+    } else {
+        tr("pack.dropInfo")
+    }
+}
+/// The game's folder on a phone, unless it is in the app's own files.
+fn phone_game_folder() -> Option<std::path::PathBuf> {
+    let shared = crate::logging::game_home() != crate::logging::private_home();
+    shared.then(|| std::env::current_dir().unwrap_or_default())
+}
+/// `drop_info` on a phone, for the game's folder. It differs between the builds (Starling,
+/// StarlingPreview, StarlingDev): shown from the storage's root, as a file manager does.
+fn phone_drop_info(data: bool, folder: Option<&std::path::Path>) -> String {
+    let Some(folder) = folder else {
+        return "In the app's own files: Open Pack Folder to reach them".into();
+    };
+    let shown = folder.strip_prefix("/storage/emulated/0").unwrap_or(folder);
+    let shown = shown.display();
+    if data {
+        format!("Put data packs in {shown}/datapacks, mods in {shown}/horizon-mods")
+    } else {
+        format!("Put packs in {shown}/resourcepacks")
+    }
+}
+/// The footer's first button is 150 wide. With a Catalog button the two share that width, a gap
+/// between: each is this wide.
+const HALF_BUTTON: f32 = 73.0;
+/// Open Folder's label when it shares the slot with Catalog: the longer ones ("Open Pack Folder")
+/// don't fit half a button, and a label that doesn't fit scrolls.
+pub(crate) const SHORT_OPEN_FOLDER: &str = "Open Folder";
+/// The footer's first slot, at `x`: Open Folder's width and, when the page has a Catalog button,
+/// its x and width. Open Folder keeps the left half and Catalog takes the right.
+pub(crate) fn open_folder_slot(x: f32, catalog: bool) -> (f32, Option<(f32, f32)>) {
+    if !catalog {
+        return (150.0, None);
+    }
+    (HALF_BUTTON, Some((x + 150.0 - HALF_BUTTON, HALF_BUTTON)))
+}
 impl Compat {
     fn key(self) -> &'static str {
         match self {
@@ -315,12 +357,6 @@ impl List {
     fn scroller_height(&self) -> i32 {
         ((self.height * self.height) as f32 / self.content_height() as f32) as i32
     }
-    /// `AbstractScrollArea.scrollerHeight` clamped the Java way: `Mth.clamp`
-    /// applies the minimum first and then the maximum, so a list shorter than
-    /// 40 px keeps its last 8 px instead of panicking on crossed bounds.
-    fn scroller_thumb(&self) -> i32 {
-        self.scroller_height().max(32).min(self.height - 8)
-    }
     /// `AbstractScrollArea.mouseDragged` while the scrollbar is held.
     fn drag(&mut self, y: f64) {
         let Some(last) = self.held else { return };
@@ -330,7 +366,7 @@ impl List {
             self.set_scroll(self.max_scroll() as f64);
         } else {
             let max = self.max_scroll().max(1) as f64;
-            let bar = self.scroller_thumb();
+            let bar = self.scroller_height().clamp(32, self.height - 8);
             let scale = (max / (self.height - bar) as f64).max(1.0);
             self.set_scroll(self.scroll + (y - last) * scale);
         }
@@ -376,6 +412,8 @@ pub enum Action {
     /// Horizon's own: a Modrinth hit the player picked, to download into the
     /// packs folder. The screen does not know where that is.
     BrowsePick(usize),
+    /// The Catalog button (Android).
+    Catalog,
 }
 
 /// The pack screen and its state.
@@ -419,6 +457,10 @@ pub struct PackScreen {
     browser_search: TextField,
     /// The browser's search box has the keyboard.
     browser_focus: bool,
+    /// Data packs and world mods (Create New World's) rather than resource packs.
+    pub data: bool,
+    /// A Catalog button beside the footer's two (`OptionsUi::offer_catalog`).
+    pub catalog: bool,
     /// Which atlas slot holds which icon, kept from one frame to the next
     /// ([`PackScreen::bind_icons`]).
     icon_slots: std::cell::RefCell<IconSlots>,
@@ -563,11 +605,27 @@ impl PackScreen {
             browser_focus: false,
             icon_slots: Default::default(),
             changed: false,
+            data: false,
+            catalog: false,
         };
         s.reposition(m);
         s.populate(None);
         s.set_focus(Focus::Search);
         s
+    }
+    /// The screen for data packs (`CreateWorldScreen.openDataPackSelectionScreen`).
+    pub fn for_data(mut self, m: &Measure) -> Self {
+        self.data = true;
+        self.reposition(m);
+        self
+    }
+    fn title(&self) -> Text {
+        if self.data {
+            // Starling: the world's content mods are chosen here too.
+            Text::literal("Select Mods and Data Packs")
+        } else {
+            self.title.clone()
+        }
     }
     fn info(&self, id: &str) -> Option<&PackInfo> {
         self.packs.iter().find(|p| p.id == id)
@@ -578,8 +636,8 @@ impl PackScreen {
     }
     /// The header layout: title, drop info and search box, centred.
     fn header(&self, m: &Measure) -> [(i32, i32); 3] {
-        let tw = m.width(&self.title);
-        let dw = m.width(&tr("pack.dropInfo"));
+        let tw = m.width(&self.title());
+        let dw = m.width(&drop_info(self.data));
         let col = tw.max(dw).max(200);
         let frame = self.width.max(col);
         let lx = (0.5 * (frame - col) as f32) as i32;
@@ -592,6 +650,25 @@ impl PackScreen {
         let x = (0.5 * (frame - 308) as f32) as i32;
         let y = self.height - 33 + (0.5f32 * 13.0).round() as i32;
         [(x, y), (x + 158, y)]
+    }
+    /// A footer button's width: Open Folder shares its slot with Catalog when there is one.
+    fn footer_w(&self, i: usize) -> i32 {
+        match i {
+            0 => open_folder_slot(0.0, self.catalog).0 as i32,
+            _ => 150,
+        }
+    }
+    /// The Catalog button, if it has one: x, y and width.
+    fn catalog_button(&self) -> Option<(i32, i32, i32)> {
+        let (footer_x, y) = self.footer()[0];
+        let (x, width) = open_folder_slot(footer_x as f32, self.catalog).1?;
+        Some((x as i32, y, width as i32))
+    }
+    /// Whether `(x, y)` is on the Catalog button.
+    fn on_catalog(&self, x: f64, y: f64) -> bool {
+        self.catalog_button().is_some_and(|(bx, by, width)| {
+            x >= bx as f64 && y >= by as f64 && x < (bx + width) as f64 && y < (by + 20) as f64
+        })
     }
     /// `repositionElements`.
     fn reposition(&mut self, m: &Measure) {
@@ -717,9 +794,15 @@ impl PackScreen {
         } else {
             self.footer()
         };
-        buttons.into_iter().any(|(bx, by)| {
-            x >= bx as f64 && y >= by as f64 && x < (bx + 150) as f64 && y < (by + 20) as f64
-        })
+        (self.confirm.is_none() && self.on_catalog(x, y))
+            || buttons.into_iter().enumerate().any(|(i, (bx, by))| {
+                let w = if self.confirm.is_none() {
+                    self.footer_w(i)
+                } else {
+                    150
+                };
+                x >= bx as f64 && y >= by as f64 && x < (bx + w) as f64 && y < (by + 20) as f64
+            })
     }
     /// A left click (`Screen.mouseClicked`).
     pub fn click(&mut self, m: &Measure, x: f64, y: f64) -> Action {
@@ -789,7 +872,8 @@ impl PackScreen {
             return Action::None;
         }
         for (i, (bx, by)) in self.footer().into_iter().enumerate() {
-            if x >= bx as f64 && y >= by as f64 && x < (bx + 150) as f64 && y < (by + 20) as f64 {
+            let w = self.footer_w(i);
+            if x >= bx as f64 && y >= by as f64 && x < (bx + w) as f64 && y < (by + 20) as f64 {
                 self.set_focus(Focus::Button(i));
                 return if i == 0 {
                     Action::OpenFolder
@@ -797,6 +881,9 @@ impl PackScreen {
                     Action::Done
                 };
             }
+        }
+        if self.on_catalog(x, y) {
+            return Action::Catalog;
         }
         Action::None
     }
@@ -1036,6 +1123,10 @@ impl PackScreen {
             self.filter(None);
         }
     }
+    /// Whether `(x, y)` (GUI pixels) is on the focused search box.
+    pub fn search_at(&self, x: f32, y: f32) -> bool {
+        self.search_focused() && self.search.contains(f64::from(x), f64::from(y))
+    }
     /// Keeps a browser icon, remembering it so [`Self::release_browser_icons`]
     /// can free it again. The installed packs' own icons are not touched.
     pub fn keep_browser_icon(&mut self, key: String, icon: Arc<[u8]>) {
@@ -1071,6 +1162,26 @@ impl PackScreen {
     pub fn search_focused(&self) -> bool {
         // The browser's own box counts: the game routes typing by this.
         self.browser_typing() || (self.confirm.is_none() && self.focus == Focus::Search)
+    }
+    /// The search box, its text and selection (the on-screen keyboard's editor on Android).
+    pub fn search_field(&self) -> &TextField {
+        &self.search
+    }
+    /// The on-screen keyboard's editor's text, already through the box's filter, and selection
+    /// in the focused search box (Android); the lists filter again when the text changed.
+    pub fn set_search(&mut self, m: &Measure, value: &str, cursor: usize, anchor: usize) {
+        if !self.search_focused() {
+            return;
+        }
+        let changed = value != self.search.value;
+        if changed {
+            self.search.set_value(m, value);
+        }
+        self.search.move_cursor_to(m, anchor, false);
+        self.search.move_cursor_to(m, cursor, true);
+        if changed {
+            self.filter(None);
+        }
     }
     /// Resize (`Screen.init` on a new size: `repositionElements`).
     pub fn resize(&mut self, m: &Measure, width: i32, height: i32) {
@@ -1129,7 +1240,7 @@ impl PackScreen {
                 "packs/confirm",
                 crate::widgets::join_for_narration(&[&c.title.plain(), &c.message.plain()]),
             ),
-            None => crate::widgets::ScreenInfo::new("packs", self.title.plain()),
+            None => crate::widgets::ScreenInfo::new("packs", self.title().plain()),
         });
         if let Some(c) = &self.confirm {
             let ((tx, ty), (lines, mx, my), buttons) = self.confirm_layout(m, c);
@@ -1143,30 +1254,45 @@ impl PackScreen {
             return out;
         }
         let [(tx, ty), (dx, dy), _] = self.header(m);
-        d::string_widget(&mut out, m, &self.title, tx, ty, 0);
+        d::string_widget(&mut out, m, &self.title(), tx, ty, 0);
         d::string_widget(
             &mut out,
             m,
-            &tr("pack.dropInfo").with_color(d::GRAY),
+            &drop_info(self.data).with_color(d::GRAY),
             dx,
             dy,
             0,
         );
-        let hovered =
-            self.browser.is_none() && self.search.contains(f64::from(mouse.0), f64::from(mouse.1));
-        self.search
-            .draw_hovered(&mut out, m, blink_ms, None, hovered);
+        self.search.draw(&mut out, m, blink_ms, None);
+        if self.browser.is_none() && self.search.contains(f64::from(mouse.0), f64::from(mouse.1)) {
+            crate::widgets::text_cursor(true, true);
+        }
         for side in 0..2 {
             self.draw_list(&mut out, m, side, mouse);
         }
-        self.draw_footer(
-            &mut out,
-            m,
-            mouse,
-            now_ms,
-            [&tr("pack.openFolder"), &tr("gui.done")],
-        );
+        let open_folder = if self.catalog {
+            tr(SHORT_OPEN_FOLDER)
+        } else {
+            tr("pack.openFolder")
+        };
+        self.draw_footer(&mut out, m, mouse, now_ms, [&open_folder, &tr("gui.done")]);
         self.draw_browser(&mut out, m, mouse, now_ms);
+        if let Some((x, y, width)) = self.catalog_button() {
+            let hover = d::inside(mouse, x, y, width, 20);
+            crate::widgets::widget_cursor(hover, true);
+            d::button(
+                &mut out,
+                m,
+                &tr("Catalog"),
+                x,
+                y,
+                width,
+                20,
+                true,
+                hover,
+                now_ms,
+            );
+        }
         out
     }
     /// The Add button and the screen it opens. `None` leaves the click to
@@ -1357,8 +1483,10 @@ impl PackScreen {
         let mut field = self.browser_search.clone();
         field.x = qx;
         field.y = qy;
-        let hovered = field.contains(f64::from(mouse.0), f64::from(mouse.1));
-        field.draw_hovered(out, m, 0, None, hovered);
+        field.draw(out, m, 0, None);
+        if field.contains(f64::from(mouse.0), f64::from(mouse.1)) {
+            crate::widgets::text_cursor(true, true);
+        }
         let (sbx, sby) = self.browser_search_button();
         d::button(
             out,
@@ -1593,7 +1721,8 @@ impl PackScreen {
         labels: [&Text; 2],
     ) {
         for (i, ((bx, by), label)) in self.footer().into_iter().zip(labels).enumerate() {
-            let hover = d::inside(mouse, bx, by, 150, 20);
+            let w = self.footer_w(i);
+            let hover = d::inside(mouse, bx, by, w, 20);
             // The cursor follows the mouse; the highlight also keyboard focus.
             crate::widgets::widget_cursor(hover, true);
             if i == 1 && self.browser.is_none() {
@@ -1609,7 +1738,7 @@ impl PackScreen {
                 label,
                 bx,
                 by,
-                150,
+                w,
                 20,
                 true,
                 hover || self.focus == Focus::Button(i),
@@ -1835,7 +1964,7 @@ impl PackScreen {
                     crate::widgets::Cursor::PointingHand
                 });
             }
-            let sh = l.scroller_thumb();
+            let sh = l.scroller_height().clamp(32, l.height - 8);
             let sy = (l.scroll as i32 * (l.height - sh) / l.max_scroll() + l.y).max(l.y);
             d::sprite(
                 out,
@@ -2245,6 +2374,149 @@ mod click_sound_tests {
 }
 
 #[cfg(test)]
+mod catalog_button_tests {
+    use super::*;
+    use std::path::Path;
+
+    fn atlas() -> HudAtlas {
+        HudAtlas::build(&horizon_assets::resource_source::ResourceSource::directory(
+            Path::new("/nonexistent/horizon-test-assets").to_path_buf(),
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn it_takes_the_right_half_of_open_folders_slot_at_a_phones_gui_sizes() {
+        let atlas = atlas();
+        let m = Measure(&atlas.font);
+        for (w, h) in [(427, 240), (533, 240), (600, 270), (800, 360), (1200, 540)] {
+            let packs = Vec::new();
+            let mut screen = PackScreen::new(&m, tr("resourcePack.title"), w, h, false, packs, &[]);
+            screen.catalog = true;
+            let (x, y, width) = screen.catalog_button().expect("room for it");
+            let [(footer_x, footer_y), (done_x, _)] = screen.footer();
+            assert_eq!(y, footer_y, "on the footer's row at {w}x{h}");
+            assert!(
+                x >= footer_x + screen.footer_w(0),
+                "clear of Open Pack Folder at {w}x{h}"
+            );
+            assert!(x + width <= footer_x + 150, "inside the slot at {w}x{h}");
+            assert!(x + width < done_x, "clear of Done at {w}x{h}");
+            assert!(y >= screen.lists[0].bottom(), "below the lists at {w}x{h}");
+            assert!(screen.button_at(&m, x as f64 + 1.0, y as f64 + 1.0));
+            assert_eq!(
+                screen.click(&m, x as f64 + 1.0, y as f64 + 1.0),
+                Action::Catalog
+            );
+        }
+    }
+
+    #[test]
+    fn the_labels_fit_half_a_button() {
+        let atlas = atlas();
+        let m = Measure(&atlas.font);
+        for label in [SHORT_OPEN_FOLDER, "Catalog"] {
+            assert!(m.width(&tr(label)) <= HALF_BUTTON as i32 - 4, "{label}");
+        }
+    }
+
+    #[test]
+    fn the_slot_splits_in_two_halves_with_a_gap_and_keeps_its_width() {
+        assert_eq!(open_folder_slot(100.0, false), (150.0, None));
+        let (open, catalog) = open_folder_slot(100.0, true);
+        let (x, width) = catalog.unwrap();
+        assert_eq!((open, width), (73.0, 73.0));
+        assert_eq!(x, 177.0);
+        // The same 150 from the left of Open Folder to the right of Catalog.
+        assert_eq!(x + width, 100.0 + 150.0);
+        assert!(x - (100.0 + open) > 0.0);
+    }
+
+    #[test]
+    fn a_screen_without_it_draws_nothing_there_and_a_click_there_is_nothing() {
+        let atlas = atlas();
+        let m = Measure(&atlas.font);
+        let packs = Vec::new();
+        let mut screen = PackScreen::new(&m, tr("resourcePack.title"), 800, 360, false, packs, &[]);
+        let (x, y) = (screen.footer()[0].0 + 77, screen.footer()[0].1);
+        let drawn_at = |screen: &PackScreen| {
+            screen
+                .draw(&m, (0, 0), 0, 0)
+                .iter()
+                .any(|d| matches!(d, Draw::Sprite { x: dx, y: dy, .. } if (*dx, *dy) == (x, y)))
+        };
+        assert!(!drawn_at(&screen));
+        // Open Folder keeps its whole button.
+        assert_eq!(
+            screen.click(&m, x as f64 + 1.0, y as f64 + 1.0),
+            Action::OpenFolder
+        );
+        screen.catalog = true;
+        assert!(drawn_at(&screen));
+        assert_eq!(
+            screen.click(&m, x as f64 + 1.0, y as f64 + 1.0),
+            Action::Catalog
+        );
+        // Open Folder's half still opens the folder.
+        let (fx, fy) = screen.footer()[0];
+        assert_eq!(
+            screen.click(&m, fx as f64 + 1.0, fy as f64 + 1.0),
+            Action::OpenFolder
+        );
+    }
+
+    #[test]
+    fn a_confirmation_over_the_screen_hides_it() {
+        let atlas = atlas();
+        let m = Measure(&atlas.font);
+        let packs = Vec::new();
+        let mut screen = PackScreen::new(&m, tr("resourcePack.title"), 800, 360, false, packs, &[]);
+        screen.catalog = true;
+        screen.confirm = Some(Confirm {
+            action: ConfirmAction::Select("incompatible".into()),
+            title: Text::literal("Confirm"),
+            message: Text::literal("Use this pack?"),
+        });
+        let (x, y, _) = screen.catalog_button().unwrap();
+        assert!(!screen.button_at(&m, x as f64 + 1.0, y as f64 + 1.0));
+        assert_eq!(
+            screen.click(&m, x as f64 + 1.0, y as f64 + 1.0),
+            Action::None
+        );
+    }
+
+    #[test]
+    fn a_phones_line_names_the_folder_of_the_build_it_is() {
+        let info = |data, folder: &str| phone_drop_info(data, Some(Path::new(folder)));
+        assert_eq!(
+            info(false, "/storage/emulated/0/Starling"),
+            "Put packs in Starling/resourcepacks"
+        );
+        assert_eq!(
+            info(false, "/storage/emulated/0/StarlingPreview"),
+            "Put packs in StarlingPreview/resourcepacks"
+        );
+        assert_eq!(
+            info(true, "/storage/emulated/0/StarlingPreview"),
+            "Put data packs in StarlingPreview/datapacks, mods in StarlingPreview/horizon-mods"
+        );
+        // Another user's storage: the whole path, the root isn't what a file manager opens on.
+        assert_eq!(
+            info(false, "/storage/emulated/10/Starling"),
+            "Put packs in /storage/emulated/10/Starling/resourcepacks"
+        );
+    }
+
+    #[test]
+    fn a_game_in_the_apps_own_files_points_at_the_folder_button() {
+        assert_eq!(
+            phone_drop_info(false, None),
+            "In the app's own files: Open Pack Folder to reach them"
+        );
+    }
+}
+
+#[cfg(test)]
 mod footer_label_tests {
     use super::*;
     use crate::lang::{self, Language};
@@ -2327,7 +2599,7 @@ mod footer_label_tests {
     /// the crash of #6129) it scrolls. A local `Language` per file: the global
     /// language stays as it was.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "requires prepared language data in HORIZON_TEST_RESOURCES or .local/horizon-client/26.3"]
     fn the_footer_draws_in_every_language_file() {
         let root = std::env::var_os("HORIZON_TEST_RESOURCES")
             .map(std::path::PathBuf::from)
@@ -2472,28 +2744,6 @@ mod icon_slot_tests {
             packs(count),
             &[],
         )
-    }
-
-    /// A 120 px window leaves a 38 px pack list, under the 32 px scroller
-    /// minimum plus the 8 px margin: the Java clamp keeps the last 8 px of the
-    /// list, and neither drawing nor dragging the bar panics on crossed bounds.
-    #[test]
-    fn a_short_pack_list_keeps_a_whole_scroller() {
-        let atlas = atlas();
-        let m = Measure(&atlas.font);
-        let mut screen = screen(&m, 30, 120);
-        assert_eq!(screen.lists[0].height, 38);
-        assert_eq!(screen.lists[0].scroller_thumb(), 30);
-        assert!(screen.lists[0].scrollable());
-        let max = screen.lists[0].max_scroll() as f64;
-        // The bar is drawn: this used to panic with min 32 and max 30.
-        assert!(!screen.draw(&m, (0, 0), 0, 0).is_empty());
-        // Dragging one pixel moves the list by max_scroll / 8: the 38 px list
-        // minus the 8 px margin, not the 6 px the 32 px minimum would leave.
-        let l = &mut screen.lists[0];
-        l.held = Some(f64::from(l.y + 1));
-        l.drag(f64::from(l.y + 2));
-        assert_eq!(l.scroll, max / 8.0);
     }
 
     /// Every frame sent every drawn icon again (a 128 by 128 RGBA copy each) into the same

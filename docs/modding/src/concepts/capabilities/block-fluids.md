@@ -12,23 +12,9 @@ Use `resource.to_stack(amount)` to create a `FluidStack`, and
 `FluidResource::of(&stack)` to obtain its resource identity. A tank accepts fluid
 when empty or when its contents match both the fluid and components.
 
-`ModFluidTanks::filters` follows the physical order of `tanks`, even when a
-face exposes them in a different order. Each tank can accept a mix of fluid
-ids and fluid tags. For example, `vec!["example:steam".into(), "#minecraft:water".into()]`
-accepts steam and any member of the world's water tag. Bare names use the
-`minecraft` namespace. Both capacity and insertion consult current tag
-membership, so a data pack reload can change what the tank accepts.
-
-A missing or empty list leaves the tank unrestricted. With a non-empty list,
-fluids that match no entry have zero capacity and cannot be inserted.
-Unavailable tags match nothing. Existing contents stay drainable. When the
-game builds the block tables, it warns about unknown fluid ids and tags
-missing from the loaded tables. It keeps those entries so a typo cannot open
-a tank to every fluid. It warns about and ignores lists past the tank count.
-
 | Game provider | Rules |
 | --- | --- |
-| Mod block tanks (`r.block_fluids(&block, tanks)` with `ModFluidTanks`) | Access depends on side. Saved tanks reject fluids with components. A non-empty filter accepts fluids matching any listed id or tag. |
+| Mod block tanks (`r.block_fluids(&block, tanks)` with `ModFluidTanks`) | Access depends on side. Saved tanks reject fluids with components. |
 | Water cauldron | One bucket in three levels; insertion and extraction use whole levels. |
 | Lava cauldron | One bucket, inserted or extracted whole. |
 | Registered cauldron content | Uses the whole levels specified through `register_cauldron_fluid_content`. |
@@ -123,28 +109,3 @@ fallback's fill sound and event also wait for that commit
 (`level.play_fluid_effects(host, pos, fluid, pickup, player, tx)`). An aborted pickup or
 placement leaves the world unchanged, with no drop, sound or event, where NeoForge's may
 leave it changed.
-
-## Dispensing a fluid container
-
-`fluid_util::dispense_container(host, event)` is NeoForge's `DispenseFluidContainer`: a
-dispenser's answer for a fluid container. Return it from the container's `dispense_item`
-part. It is no default, and vanilla's buckets keep their own behaviours.
-
-```rust,ignore
-fn dispense_item(&self, host: &mut dyn ServerHost, event: &mut DispenseItemEvent<'_>)
-    -> Option<Dispensed> {
-    fluid_util::dispense_container(host, event)
-}
-```
-
-The dispensed container runs in a private two-slot copy (`ItemPlace::ScratchSlots`), so an
-empty container may become a full one of another item, as a bucket does. Its handler reaches
-the copy one item at a time (`ItemPlace::OneByOne`), so it sees one container whatever the
-stack. It always tries
-`try_pickup_fluid` on the block in front first (its `FLUIDS` reached from the dispenser's side)
-and places with `try_place_fluid` (unvalidated, as a bucket) only where nothing was picked up.
-A single container is replaced in its slot. From a larger stack the slot keeps the rest and the
-changed container goes into the dispenser's other slots, else out of its front with a second
-click (`host.dispense_with_remainder`). The fluid's sound and game event come before the
-dispenser's click and smoke. Where neither moves anything, nothing changes and one unchanged
-container is dispensed as `DefaultDispenseItemBehavior` does.

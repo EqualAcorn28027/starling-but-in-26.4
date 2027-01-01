@@ -12,19 +12,18 @@ impl Game<'_> {
         self.fire_mod_mismatch(mismatches, resolved);
     }
 
-    /// Before the world in `dir` opens: the saved mods that are missing or loaded at another
-    /// version (`level_mods::problems`) that no `mod_mismatch` listener resolves. Only when one is
-    /// so different do the mods hear the differences here, before the world opens; the open then
-    /// uses this answer instead of asking again (`check_mod_mismatch`). Reads only: nothing in
-    /// `dir` changes.
+    /// Before the world in `dir` opens: the saved mods whose content opening it would lose
+    /// (`level_mods::missing`) that no `mod_mismatch` listener resolves. Only when one is missing
+    /// do the mods hear the differences here, before the world opens; the open then uses this
+    /// answer instead of asking again (`check_mod_mismatch`). Reads only: nothing in `dir` changes.
     pub(in crate::game) fn ask_missing_mods(
         &mut self,
         dir: &std::path::Path,
     ) -> Vec<level_mods::MissingMod> {
         let loaded = level_mods::Loaded::now();
-        let problems = level_mods::problems_in(dir, &loaded);
-        if problems.is_empty() {
-            return problems;
+        let missing = level_mods::missing_in(dir, &loaded);
+        if missing.is_empty() {
+            return missing;
         }
         // Without a saved mod list the hook does not fire (block namespaces alone), but the
         // answer is still kept, for the player's choice to attach to.
@@ -34,9 +33,9 @@ impl Game<'_> {
             self.native_mod_mismatch(mismatches, &mut resolved);
         }
         let mismatches = mismatches.unwrap_or_default();
-        let problems = level_mods::unresolved(problems, &resolved);
+        let missing = level_mods::unresolved(missing, &resolved);
         level_mods::remember_answer(dir, mismatches, resolved);
-        problems
+        missing
     }
 
     /// A server opened a world: its saved code and content mods against the loaded ones.
@@ -113,7 +112,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn existing_lists_fire_on_client_and_dedicated_even_without_differences() {
         struct Listener(Arc<Mutex<usize>>);
         #[mod_api::__subscriptions]
@@ -180,7 +179,7 @@ mod tests {
     /// A listener that resolves the missing mod takes it off the question, so no screen shows;
     /// without one it is asked about. Asking reads the world and writes nothing.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn a_resolved_missing_mod_is_not_asked_about() {
         struct Migrator;
         #[mod_api::__subscriptions]

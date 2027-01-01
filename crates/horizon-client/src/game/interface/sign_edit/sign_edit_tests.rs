@@ -5,7 +5,7 @@
 //! `SignBlock.otherPlayerIsEditingSign`, `SignBlockEntity.tick` and
 //! `SignBlockEntity.updateSignText`.
 use super::*;
-use crate::game::lan::LanHost;
+use crate::game::{Audio, Options, Progress, Settings, lan::LanHost, load_resources};
 use horizon_client::{
     chunk::Chunk,
     items::ItemStack,
@@ -24,28 +24,50 @@ const B_UUID: u128 = 0x5100_0000_0000_000b;
 const SIGN: [i32; 3] = [4, 100, 4];
 
 /// Two players on one world and what each player's client was sent.
-struct Edits<'a> {
-    game: Game<'a>,
+struct Edits {
+    game: Game<'static>,
     inbox: Vec<(u32, mpsc::Receiver<Out>)>,
     sequence: i32,
 }
 
-impl<'a> Edits<'a> {
+impl Edits {
     /// A fresh world: the blocks `setup` names, two players beside `SIGN`
     /// (A at x+2.5, B at x-1.5, one block south).
-    fn new(
-        setup: &[&str],
-        resources: &'a mut Option<std::sync::Arc<crate::game::Resources>>,
-    ) -> Self {
+    fn new(setup: &[&str]) -> Self {
         let root = std::path::PathBuf::from(
             std::env::var_os("HORIZON_TEST_RESOURCES")
                 .expect("set HORIZON_TEST_RESOURCES to prepared resources"),
         );
-        let mut game = crate::game::game_tests::tests::loaded_game(
-            resources,
-            root.clone(),
+        let settings = Settings::default();
+        let loaded = load_resources(
+            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
+            Vec::new(),
+            None,
+            &root,
+            &settings,
+            std::time::Instant::now(),
+            false,
             crate::game::execution_role::ExecutionRole::IntegratedServer,
-        );
+            &Progress::new(),
+            &mut |_, _| unreachable!(),
+        )
+        .unwrap();
+        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
+        options.resources = root.clone();
+        options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
+        let res: &'static _ = Box::leak(Box::new(loaded.resources));
+        let mut game = Game::new(
+            res,
+            loaded.pack,
+            loaded.gui.unwrap(),
+            options,
+            settings,
+            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
+                root.clone(),
+            )),
+            None,
+        )
+        .unwrap();
         game.build_registries();
         game.set_allow_commands(true);
         game.world
@@ -78,7 +100,6 @@ impl<'a> Edits<'a> {
                 max_players: 4,
                 integrated: false,
                 levels: Default::default(),
-                level_seeds: Default::default(),
             },
         )
         .unwrap();
@@ -240,10 +261,9 @@ fn oak_sign() -> &'static str {
 /// `SignBlockEntity.updateSignText` writes only for the sign's own editor,
 /// and `SignBlock.openTextEdit` refuses the click of everyone else.
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn one_sign_belongs_to_one_editor() {
-    let mut resources = None;
-    let mut w = Edits::new(&[oak_sign()], &mut resources);
+    let mut w = Edits::new(&[oak_sign()]);
     w.click(A, SIGN);
     assert!(w.opened(A), "A's click opened no editor");
     // B's click does nothing at all, as in vanilla.
@@ -268,10 +288,9 @@ fn one_sign_belongs_to_one_editor() {
 /// block interaction range plus four blocks, or gone from the world
 /// (`playerIsTooFarAwayToEdit`, `Level.getPlayerByUUID`).
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_sign_lets_its_editor_go_when_they_walk_away_or_leave() {
-    let mut resources = None;
-    let mut w = Edits::new(&[oak_sign()], &mut resources);
+    let mut w = Edits::new(&[oak_sign()]);
     w.click(A, SIGN);
     assert!(w.opened(A));
     // A standing there keeps the sign, tick after tick.
@@ -298,13 +317,11 @@ fn a_sign_lets_its_editor_go_when_they_walk_away_or_leave() {
 /// `SignBlock.useItemOn`: `otherPlayerIsEditingSign` refuses a dye while
 /// somebody edits the sign, so nothing is coloured and no dye is used up.
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_dye_is_refused_while_another_player_edits_the_sign() {
-    let mut resources = None;
-    let mut w = Edits::new(
-        &["setblock 4 100 4 oak_sign{front_text:{messages:[\"hello\",\"\",\"\",\"\"]}}"],
-        &mut resources,
-    );
+    let mut w = Edits::new(&[
+        "setblock 4 100 4 oak_sign{front_text:{messages:[\"hello\",\"\",\"\",\"\"]}}",
+    ]);
     w.click(A, SIGN);
     assert!(w.opened(A));
     w.hold(B, ItemStack::new("minecraft:red_dye", 4));
@@ -327,7 +344,7 @@ fn a_dye_is_refused_while_another_player_edits_the_sign() {
 /// on a side holding anything but plain text, while a style or an empty line
 /// does not count.
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn the_editor_opens_only_on_plain_text() {
     // The first line of the side (`ComponentSerialization.CODEC` in NBT: a
     // string is a literal, a compound carries the contents), and whether
@@ -349,8 +366,7 @@ fn the_editor_opens_only_on_plain_text() {
         })
         .collect();
     let setup: Vec<&str> = setup.iter().map(String::as_str).collect();
-    let mut resources = None;
-    let mut w = Edits::new(&setup, &mut resources);
+    let mut w = Edits::new(&setup);
     for (i, (line, editable)) in cases.iter().enumerate() {
         let pos = [2 + (i as i32) * 2, 100, 4];
         w.click(A, pos);
@@ -361,13 +377,9 @@ fn the_editor_opens_only_on_plain_text() {
 /// `SignBlock.setPlacedBy`: a sign placed with text that is not plain text
 /// keeps it and opens no editor.
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_placed_sign_with_a_translated_line_opens_no_editor() {
-    let mut resources = None;
-    let mut w = Edits::new(
-        &["setblock 4 99 4 stone", "setblock 6 99 4 stone"],
-        &mut resources,
-    );
+    let mut w = Edits::new(&["setblock 4 99 4 stone", "setblock 6 99 4 stone"]);
     // The sign item's text (`DataComponents.SIGN_TEXT_FRONT`, which
     // `SignBlockEntity.applyImplicitComponents` puts on the placed sign).
     let mut stack = ItemStack::new("minecraft:oak_sign", 1);
@@ -392,26 +404,4 @@ fn a_placed_sign_with_a_translated_line_opens_no_editor() {
         "the plain sign"
     );
     assert!(w.opened(A), "a plain placed sign opened no editor");
-}
-
-/// The control tool's `close` on the sign editor closes the editor, which keeps the typed line,
-/// rather than closing a container and leaving the editor open (#19359).
-#[test]
-#[ignore = "daily"]
-fn the_control_close_closes_the_sign_editor() {
-    let mut resources = None;
-    let mut w = Edits::new(&[oak_sign()], &mut resources);
-    let pos = (SIGN[0], SIGN[1], SIGN[2]);
-    w.game.open_sign_editor(pos, true);
-    w.game.sign_input(None, Some("abc"));
-    w.game.station_command(&["close"]).expect("close runs");
-    assert!(
-        w.game.sign_edit.is_none(),
-        "close left the sign editor open"
-    );
-    assert_eq!(
-        w.sign(SIGN).front.lines[0],
-        "abc",
-        "the typed line was lost"
-    );
 }

@@ -1,6 +1,6 @@
 # Design: server read tier for handles
 
-Proposed contract for [arismoko/horizon#2809](https://github.com/arismoko/horizon/issues/2809).
+Proposed contract for [#2809](https://github.com/arismoko/horizon/issues/2809).
 This is a design, not an implemented guarantee. Recommend option A: immutable
 server reads take `&dyn ServerHost`; shared reads retain `&dyn Host`.
 
@@ -26,7 +26,7 @@ Players illustrate the hole: `crates/horizon-mod-vocab/src/host/players.rs:42`
 declares PlayersBackend, and line 48 declares `player_recipe_book_settings` under
 `Side: server`. PlayersServerHost at line 22 supplies services, not a distinct
 immutable handle backend. Moving a label alone cannot change the generated
-receiver. [PR arismoko/horizon#2784](https://github.com/arismoko/horizon/pull/2784) motivates the
+receiver. [PR #2784](https://github.com/arismoko/horizon/pull/2784) motivates the
 level/dimension example, but those additions are not in this main snapshot;
 they must join the same inventory if merged before implementation.
 
@@ -52,9 +52,9 @@ handle count and the total; no build required):
 python3 -c 'exec("import subprocess,re,collections\nc=collections.Counter()\nfor p in subprocess.check_output(['"'"'git'"'"','"'"'ls-tree'"'"','"'"'-r'"'"','"'"'--name-only'"'"','"'"'arismoko/main'"'"','"'"'--'"'"','"'"'crates/horizon-mod-vocab/src/host'"'"'],text=True).splitlines():\n s=subprocess.check_output(['"'"'git'"'"','"'"'show'"'"','"'"'arismoko/main:'"'"'+p],text=True)\n for t in re.finditer(r'"'"'pub trait \\w*Backend\\s*\\{(.*?)\\n\\}'"'"',s,re.S):\n  for m in re.finditer(r'"'"'/// Side: (server|both|client)\\.(.*?)(?=/// Side:|\\Z)'"'"',t[1],re.S):\n   f=re.search(r'"'"'fn\\s+(\\w+)\\s*\\(\\s*&self\\s*,\\s*\\w+\\s*:\\s*(\\w+)'"'"',m[2])\n   if f and m[1]=='"'"'server'"'"' and f[2].endswith(('"'"'Ref'"'"','"'"'Key'"'"')) and f[1].startswith(re.sub(r'"'"'(?<!^)(?=[A-Z])'"'"','"'"'_'"'"',re.sub(r'"'"'(Ref|Key)$'"'"','"'"''"'"',f[2])).lower()+'"'"'_'"'"'): c[f[2]]+=1\nprint(dict(sorted(c.items())));print(sum(c.values()))\n")'
 ```
 
-This gives 255, versus the earlier inventory's 252 across the same 18 handles.
-LevelRef 48 and EntityRef 53 agree; DisplayRef is 24 here versus the earlier inventory's 23.
-The other two differences cannot be attributed without that inventory in full
+This gives 255, versus Dyna's reported 252 across the same 18 handles.
+LevelRef 48 and EntityRef 53 agree; DisplayRef is 24 here versus Dyna's 23.
+The other two differences cannot be attributed without Dyna's full inventory
 and revision. The command pins the counting rule to the fetched ref rather than
 assuming those totals agree. The earlier 204 undercount used semicolons as
 method boundaries; semicolons inside documentation truncated the side label.
@@ -143,7 +143,8 @@ method-name stderr coverage satisfies the issue without that expansion.
 
 ## One scripted clean break
 
-Commit a reproducible implementation script with the eventual clean break. It must parse declarations, require exactly one valid Side for
+Commit a reproducible `tools/refactors/server_read_tier.py` with the eventual
+implementation. It must parse declarations, require exactly one valid Side for
 every read, inventory handles using the generator's recognition rules, and
 move all server reads together. Preserve server/both/client labels; normalize
 missing or contradictory labels only after explicit review, never infer a

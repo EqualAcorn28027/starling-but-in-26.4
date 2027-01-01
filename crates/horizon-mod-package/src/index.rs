@@ -21,8 +21,6 @@ use std::{io::Read, path::Path};
 pub const SCHEMA: u32 = 1;
 /// The biggest file the registry takes (a `.hmod` with content, a `.hpack`).
 pub const MAX_FILE: u64 = 64 << 20;
-/// The shader API line this build serves; the registry reports it from `/healthz`.
-pub const SHADER_API: &str = horizon_shader_api::API;
 /// The biggest native binary build ID, in bytes.
 pub const MAX_NATIVE_BUILD: usize = 128;
 /// Where files may be downloaded from: the registry's release assets.
@@ -38,36 +36,6 @@ pub struct Index {
     pub projects: Vec<Project>,
     #[serde(default)]
     pub revoked: Vec<Revoked>,
-    /// What [`Index::parse`] left out because it breaks a rule, with the reasons: the rest of
-    /// the index still loads. Never written.
-    #[serde(skip)]
-    pub left_out: Vec<LeftOut>,
-}
-
-/// A project, a version or a takedown [`Index::parse`] left out, and why.
-#[derive(Clone, Debug, PartialEq)]
-pub struct LeftOut {
-    pub id: String,
-    /// None: the whole project (or the takedown).
-    pub version: Option<String>,
-    pub reason: String,
-}
-
-impl LeftOut {
-    fn project(p: &Project, reason: String) -> LeftOut {
-        LeftOut {
-            id: p.id.clone(),
-            version: None,
-            reason,
-        }
-    }
-    fn version(id: &str, v: &Version, reason: String) -> LeftOut {
-        LeftOut {
-            id: id.to_string(),
-            version: Some(v.version.clone()),
-            reason,
-        }
-    }
 }
 
 /// What a project is. New kinds (data packs, worlds, themes) can be added
@@ -179,14 +147,6 @@ pub struct Project {
     /// it. None: unsigned (the SHA-256 still pins the reviewed file).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
-    /// The primary project this package is grouped under as a companion
-    /// ([`Index::companions_of`]): the packages of one experience (a data
-    /// pack, a native mod, resources, a shader) keep their own ids, versions
-    /// and installs, and the primary's card lists them. None: a primary
-    /// project. An older reader ignores the field and lists each package
-    /// on its own, so it comes without a new schema.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub companion_of: Option<String>,
     /// Newest first.
     pub versions: Vec<Version>,
     /// Its files' downloads from their releases, all versions together:
@@ -215,18 +175,13 @@ pub struct Version {
     pub api: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub side: Option<Side>,
-    #[serde(default, skip_serializing_if = "Capabilities::is_empty")]
-    pub capabilities: Capabilities,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<Capability>,
     /// The Minecraft version it is for.
     pub game: String,
-    /// A modpack's mods, as its manifest lists them (exact version and SHA-256 pins).
+    /// A modpack's mods, as its manifest lists them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requires: Vec<Requirement>,
-    /// A mod or native mod's required manifest dependencies (unpinned, carrying the manifest's
-    /// semver requirement). Stored separately from `requires` so older launchers that ignore
-    /// unknown fields do not reject mods whose dependencies are backfilled.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub dependencies: Vec<Requirement>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub native_binaries: Vec<NativeBinary>,
     pub file: File,
@@ -256,87 +211,11 @@ impl Version {
             .find(|b| b.build == build && b.target == target)
             .ok_or(NativeBinaryAbsent)
     }
-
-    /// Required dependencies for this version: `dependencies` for mods/native mods when present,
-    /// otherwise `requires` (pinned modpack mods or legacy entries).
-    pub fn requirements(&self) -> &[Requirement] {
-        if !self.dependencies.is_empty() {
-            &self.dependencies
-        } else {
-            &self.requires
-        }
-    }
-}
-
-/// A version's capabilities as the index lists them. A name this build doesn't know (one an older
-/// or a newer Horizon defined) is kept as written: that version is not installable, and the rest
-/// of the index still loads.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "Vec<String>", into = "Vec<String>")]
-pub struct Capabilities {
-    known: Vec<Capability>,
-    unknown: Vec<String>,
-}
-
-impl Capabilities {
-    /// The capabilities this build knows, in the index's order.
-    pub fn known(&self) -> &[Capability] {
-        &self.known
-    }
-    /// The names this build doesn't know, as the index wrote them.
-    pub fn unknown(&self) -> &[String] {
-        &self.unknown
-    }
-    pub fn is_empty(&self) -> bool {
-        self.known.is_empty() && self.unknown.is_empty()
-    }
-    /// Why this build can't install a version with these capabilities, if it can't.
-    pub fn unsupported(&self) -> Option<String> {
-        (!self.unknown.is_empty()).then(|| {
-            format!(
-                "it asks for {}, which this Horizon doesn't have",
-                self.unknown.join(", ")
-            )
-        })
-    }
-}
-
-impl From<Vec<Capability>> for Capabilities {
-    fn from(known: Vec<Capability>) -> Self {
-        Self {
-            known,
-            unknown: Vec::new(),
-        }
-    }
-}
-
-impl From<Vec<String>> for Capabilities {
-    fn from(names: Vec<String>) -> Self {
-        let mut listed = Self::default();
-        for name in names {
-            match serde_json::from_value(serde_json::Value::String(name.clone())) {
-                Ok(capability) => listed.known.push(capability),
-                Err(_) => listed.unknown.push(name),
-            }
-        }
-        listed
-    }
-}
-
-impl From<Capabilities> for Vec<String> {
-    fn from(listed: Capabilities) -> Self {
-        let known = listed.known.iter().map(Capability::to_string);
-        known.chain(listed.unknown).collect()
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Requirement {
     pub id: String,
-    /// The exact version named, with its file's hash. A mod or native mod's own
-    /// requirement instead carries the manifest's version requirement here
-    /// (empty for any version) and leaves `sha256` empty: it asks for a version
-    /// satisfying it, not one particular file.
     pub version: String,
     pub sha256: String,
 }
@@ -375,9 +254,7 @@ pub enum Trust {
 }
 
 impl Index {
-    /// Parses an index and keeps what passes [`Index::check`]'s rules: an entry that breaks one
-    /// is left out with its reason ([`Index::left_out`]). Only text that is not an index, or one
-    /// of a newer schema, fails.
+    /// Parses and checks an index (see [`Index::check`]).
     pub fn parse(text: &str) -> Result<Index, String> {
         Self::parse_with(text, false)
     }
@@ -400,249 +277,168 @@ impl Index {
                 head.schema
             ));
         }
-        let mut index: Index = serde_json::from_str(text).map_err(|e| format!("mod index: {e}"))?;
-        index.keep_valid(local_files);
+        let index: Index = serde_json::from_str(text).map_err(|e| format!("mod index: {e}"))?;
+        index.check_with(local_files)?;
         Ok(index)
     }
 
     /// Every rule a reader relies on: unique valid ids, at least one
     /// version each, plain file names with the kind's extension, `https`
     /// URLs, hex hashes, keys and signatures that decode, and each
-    /// modpack's mods present in the index with the same hash, and each
-    /// companion package grouped under a primary project its owners also
-    /// own ([`Project::companion_of`]).
+    /// modpack's mods present in the index with the same hash.
     pub fn check(&self) -> Result<(), String> {
         self.check_with(false)
     }
 
     fn check_with(&self, local_files: bool) -> Result<(), String> {
         for (i, p) in self.projects.iter().enumerate() {
-            if self.projects[..i].iter().any(|q| q.id == p.id) {
-                return Err(format!("{}: listed twice", p.id));
+            let at = |e: String| format!("{}: {e}", p.id);
+            if !valid_id(&p.id) {
+                return Err(format!("project id {:?} is not [a-z0-9_]{{1,64}}", p.id));
             }
-            check_project(p)?;
+            if self.projects[..i].iter().any(|q| q.id == p.id) {
+                return Err(at("listed twice".into()));
+            }
+            if p.name.trim().is_empty() || p.license.trim().is_empty() {
+                return Err(at("needs a name and a licence".into()));
+            }
+            https(&p.source).map_err(at)?;
+            if let Some(icon) = &p.icon {
+                https(icon).map_err(at)?;
+            }
+            if p.screenshots.len() > page::MAX_SCREENSHOTS {
+                return Err(at(format!(
+                    "{} screenshots, at most {}",
+                    p.screenshots.len(),
+                    page::MAX_SCREENSHOTS
+                )));
+            }
+            for s in &p.screenshots {
+                https(s).map_err(at)?;
+            }
+            if let Some(key) = &p.key {
+                minisign_verify::PublicKey::from_base64(key.trim())
+                    .map_err(|e| at(format!("key: {e}")))?;
+            }
             if p.versions.is_empty() {
-                return Err(format!("{}: has no version", p.id));
+                return Err(at("has no version".into()));
             }
             for (j, v) in p.versions.iter().enumerate() {
-                if p.versions[..j].iter().any(|w| w.version == v.version) {
-                    return Err(format!("{} {}: empty or repeated version", p.id, v.version));
+                let at = |e: String| format!("{} {}: {e}", p.id, v.version);
+                if v.version.trim().is_empty()
+                    || p.versions[..j].iter().any(|w| w.version == v.version)
+                {
+                    return Err(at("empty or repeated version".into()));
                 }
-                check_version(p, v, local_files)?;
-                self.check_requires(p, v)?;
-            }
-        }
-        for p in &self.projects {
-            if let Some(e) = companion_problem(self, p) {
-                return Err(format!("{}: {e}", p.id));
+                let mut pairs = std::collections::HashSet::new();
+                for b in &v.native_binaries {
+                    if b.build.len() > MAX_NATIVE_BUILD
+                        || b.build.bytes().any(|c| c.is_ascii_control())
+                        || b.build.is_empty()
+                        || b.build.trim() != b.build
+                        || b.target.split('-').count() < 3
+                        || !b.target.bytes().all(|c| {
+                            c.is_ascii_lowercase() || c.is_ascii_digit() || b"-_.".contains(&c)
+                        })
+                        || b.target.split('-').any(str::is_empty)
+                    {
+                        return Err(at("invalid native build or canonical target triple".into()));
+                    }
+                    if !pairs.insert((&b.build, &b.target)) {
+                        return Err(at("duplicate native build and target".into()));
+                    }
+                    let f = &b.file;
+                    if !plain_name(&f.name) || f.size == 0 || f.size > MAX_FILE {
+                        return Err(at("invalid native binary file".into()));
+                    }
+                    if !(local_files && f.url.starts_with("file:///")) {
+                        https(&f.url).map_err(at)?;
+                    }
+                    hex64(&f.sha256).map_err(at)?;
+                    let signature = f
+                        .signature
+                        .as_deref()
+                        .ok_or_else(|| at("native binary needs a signature".into()))?;
+                    minisign_verify::Signature::decode(signature)
+                        .map_err(|e| at(format!("native signature: {e}")))?;
+                }
+                let f = &v.file;
+                // Starling: a native mod may also be the `.hnmod` the registry's index publishes and
+                // Starling compiles (0.8.0's extension): one refused entry left the whole catalog
+                // empty.
+                let extension_ok = p
+                    .kind
+                    .extension()
+                    .is_none_or(|e| f.name.ends_with(&format!(".{e}")))
+                    || (p.kind == Kind::NativeMod && f.name.ends_with(".hnmod"));
+                if !plain_name(&f.name) || !extension_ok {
+                    return Err(at(format!(
+                        "{:?} is not a plain file name for a {}",
+                        f.name,
+                        p.kind.name()
+                    )));
+                }
+                if !(local_files && f.url.starts_with("file:///")) {
+                    https(&f.url).map_err(at)?;
+                }
+                hex64(&f.sha256).map_err(at)?;
+                if f.size == 0 || f.size > MAX_FILE {
+                    return Err(at(format!(
+                        "size {} is not 1 byte to {} MiB",
+                        f.size,
+                        MAX_FILE >> 20
+                    )));
+                }
+                match (&p.key, &f.signature) {
+                    (Some(_), None) => {
+                        return Err(at("unsigned, but the project has a key".into()));
+                    }
+                    (None, Some(_)) => return Err(at("signed, but the project has no key".into())),
+                    (Some(_), Some(sig)) => {
+                        minisign_verify::Signature::decode(sig)
+                            .map_err(|e| at(format!("signature: {e}")))?;
+                    }
+                    (None, None) => {}
+                }
+                for r in &v.requires {
+                    let found = self
+                        .project(&r.id)
+                        .and_then(|q| q.versions.iter().find(|w| w.version == r.version));
+                    match found {
+                        Some(w) if w.file.sha256 == r.sha256 => {}
+                        Some(_) => {
+                            return Err(at(format!(
+                                "{} {}: another file than the index's",
+                                r.id, r.version
+                            )));
+                        }
+                        None => {
+                            return Err(at(format!(
+                                "needs {} {}, which is not in the index",
+                                r.id, r.version
+                            )));
+                        }
+                    }
+                }
             }
         }
         for r in &self.revoked {
-            check_revoked(r)?;
-        }
-        Ok(())
-    }
-
-    /// What a reader keeps of an index that fails [`Index::check`]: each project, version and
-    /// takedown that fails its own rule is left out with its reason ([`Index::left_out`]), and
-    /// the rest loads. A modpack version whose mod was left out goes too, and so does a project
-    /// left with no version. An id listed twice leaves out every project with that id. A
-    /// companion link to a project that is gone, is itself a companion, or another
-    /// publisher's is dropped instead: grouping is presentation, so the package
-    /// stays installable on its own.
-    fn keep_valid(&mut self, local_files: bool) {
-        let mut left_out = Vec::new();
-        let mut listed: std::collections::HashMap<String, usize> = Default::default();
-        for p in &self.projects {
-            *listed.entry(p.id.clone()).or_default() += 1;
-        }
-        self.projects.retain(|p| {
-            let reason = match listed[&p.id] {
-                1 => check_project(p).err(),
-                _ => Some(format!("{}: listed twice", p.id)),
-            };
-            if let Some(reason) = &reason {
-                left_out.push(LeftOut::project(p, reason.clone()));
-            }
-            reason.is_none()
-        });
-        for p in &mut self.projects {
-            let mut seen: Vec<String> = Vec::new();
-            for v in std::mem::take(&mut p.versions) {
-                let checked = match seen.contains(&v.version) {
-                    true => Err(format!("{} {}: empty or repeated version", p.id, v.version)),
-                    false => check_version(p, &v, local_files),
-                };
-                seen.push(v.version.clone());
-                match checked {
-                    Ok(()) => p.versions.push(v),
-                    Err(reason) => left_out.push(LeftOut::version(&p.id, &v, reason)),
-                }
-            }
-        }
-        // A modpack names its mods by version: leaving one out leaves out the pack's version,
-        // which another pack may name in turn. Repeat until nothing more goes.
-        loop {
-            let this: &Index = self;
-            let gone: Vec<(usize, usize, String)> = this
-                .projects
-                .iter()
-                .enumerate()
-                .flat_map(|(i, p)| {
-                    p.versions.iter().enumerate().filter_map(move |(j, v)| {
-                        this.check_requires(p, v).err().map(|e| (i, j, e))
-                    })
-                })
-                .collect();
-            if gone.is_empty() {
-                break;
-            }
-            for (i, j, reason) in gone.into_iter().rev() {
-                let v = self.projects[i].versions.remove(j);
-                left_out.push(LeftOut::version(&self.projects[i].id, &v, reason));
-            }
-        }
-        self.projects.retain(|p| {
-            if p.versions.is_empty() {
-                let reason = format!("{}: has no version this Horizon can use", p.id);
-                left_out.push(LeftOut::project(p, reason));
-            }
-            !p.versions.is_empty()
-        });
-        // Grouping is presentation only (see above): drop a link that no
-        // longer names a primary project of the same publisher, judged
-        // against the projects as they now stand, all at once.
-        let ungrouped: Vec<String> = self
-            .projects
-            .iter()
-            .filter(|p| companion_problem(self, p).is_some())
-            .map(|p| p.id.clone())
-            .collect();
-        for p in &mut self.projects {
-            if ungrouped.contains(&p.id) {
-                p.companion_of = None;
-            }
-        }
-        self.revoked.retain(|r| match check_revoked(r) {
-            Ok(()) => true,
-            Err(reason) => {
-                left_out.push(LeftOut {
-                    id: r.id.clone(),
-                    version: None,
-                    reason,
-                });
-                false
-            }
-        });
-        self.left_out = left_out;
-    }
-
-    /// Each mod a modpack or mod version names is in the index, with the same file when pinned.
-    fn check_requires(&self, p: &Project, v: &Version) -> Result<(), String> {
-        let at = |e: String| format!("{} {}: {e}", p.id, v.version);
-        for r in &v.requires {
-            let found = self
-                .project(&r.id)
-                .and_then(|q| q.versions.iter().find(|w| w.version == r.version));
-            match found {
-                Some(w) if w.file.sha256 == r.sha256 => {}
-                Some(_) => {
-                    return Err(at(format!(
-                        "{} {}: another file than the index's",
-                        r.id, r.version
-                    )));
-                }
-                None => {
-                    return Err(at(format!(
-                        "needs {} {}, which is not in the index",
-                        r.id, r.version
-                    )));
-                }
-            }
-        }
-        for r in &v.dependencies {
-            let Some(q) = self.project(&r.id).filter(|q| !q.versions.is_empty()) else {
-                return Err(at(format!("{}: not in the index", r.id)));
-            };
-            if !r.version.is_empty() {
-                let req = semver::VersionReq::parse(&r.version).map_err(|_| {
-                    at(format!("{}: bad version requirement {:?}", r.id, r.version))
-                })?;
-                if req != semver::VersionReq::STAR
-                    && !q.versions.iter().any(|w| {
-                        crate::dependencies::parse_version(&w.version)
-                            .is_ok_and(|ver| req.matches(&ver))
-                    })
-                {
-                    return Err(at(format!(
-                        "needs {} {}, which no version in the index satisfies",
-                        r.id, r.version
-                    )));
-                }
+            if let Some(h) = &r.sha256 {
+                hex64(h).map_err(|e| format!("revoked {}: {e}", r.id))?;
             }
         }
         Ok(())
     }
 
-    /// A project's newest version for Minecraft `game` that wasn't taken down and asks for no
-    /// capability this build doesn't know; a shader pack's, for this build's shader API.
+    /// A project's newest version for Minecraft `game` that wasn't taken down.
     pub fn installable<'a>(&self, project: &'a Project, game: &str) -> Option<&'a Version> {
-        self.installable_for(project, game, &[horizon_shader_api::API])
-    }
-
-    /// [`Index::installable`] for a game that serves the shader API lines `served`
-    /// ([`needs_other_shader_api`]): what a launcher asks for the game it installed.
-    pub fn installable_for<'a>(
-        &self,
-        project: &'a Project,
-        game: &str,
-        served: &[impl AsRef<str>],
-    ) -> Option<&'a Version> {
-        project.versions.iter().find(|v| {
-            v.game == game
-                && v.capabilities.unknown().is_empty()
-                && !needs_other_shader_api(project, v, served)
-                && self.revoked(&project.id, &v.file.sha256).is_none()
-        })
+        project
+            .versions
+            .iter()
+            .find(|v| v.game == game && self.revoked(&project.id, &v.file.sha256).is_none())
     }
     pub fn project(&self, id: &str) -> Option<&Project> {
         self.projects.iter().find(|p| p.id == id)
-    }
-
-    /// The primary project `p` is grouped under: itself when it has no
-    /// companion link, or when the link names no primary project in this
-    /// index ([`Index::parse`] drops such links; a hand-built index may
-    /// still carry one).
-    pub fn primary_project<'a>(&'a self, p: &'a Project) -> &'a Project {
-        p.companion_of
-            .as_deref()
-            .and_then(|id| self.project(id))
-            .filter(|primary| primary.companion_of.is_none())
-            .unwrap_or(p)
-    }
-
-    /// The companion packages grouped under the primary project `primary_id`,
-    /// in the index's order; empty when `primary_id` is no primary project
-    /// here. Each keeps its own id, versions and installs: grouping only
-    /// changes which cards a reader shows.
-    pub fn companions_of<'a>(&'a self, primary_id: &str) -> Vec<&'a Project> {
-        match self.project(primary_id) {
-            Some(primary) if primary.companion_of.is_none() => self
-                .projects
-                .iter()
-                .filter(|p| p.companion_of.as_deref() == Some(primary_id))
-                .collect(),
-            _ => Vec::new(),
-        }
-    }
-
-    /// The group `p` belongs to: its primary project first, then its
-    /// companion packages in the index's order.
-    pub fn group_of<'a>(&'a self, p: &'a Project) -> Vec<&'a Project> {
-        let primary = self.primary_project(p);
-        let mut group = vec![primary];
-        group.extend(self.companions_of(primary.id.as_str()));
-        group
     }
 
     /// Why the file of `id` with this hash was taken down, if it was.
@@ -653,158 +449,6 @@ impl Index {
                     .as_ref()
                     .is_none_or(|h| h.eq_ignore_ascii_case(sha256))
         })
-    }
-}
-
-/// Whether two projects share a publisher: a GitHub login both list as an
-/// owner (logins are case-insensitive). The index carries no owner ids, so
-/// this is the control a reader can check; the registry's review checks
-/// the accounts themselves when a group changes.
-fn same_publisher(a: &Project, b: &Project) -> bool {
-    a.owners
-        .iter()
-        .any(|o| b.owners.iter().any(|p| o.eq_ignore_ascii_case(p)))
-}
-
-/// Why `p`'s companion link is no good in `index`, if it is: the primary
-/// must be another project in the index, must itself be a primary (no
-/// chains, so no cycles), and the two must share a publisher.
-fn companion_problem(index: &Index, p: &Project) -> Option<String> {
-    let primary_id = p.companion_of.as_ref()?;
-    if !valid_id(primary_id) {
-        return Some(format!("companion_of {primary_id:?} is not a project id"));
-    }
-    if primary_id == &p.id {
-        return Some("companion_of is its own id".to_string());
-    }
-    let Some(primary) = index.project(primary_id) else {
-        return Some(format!("companion_of {primary_id} is not in the index"));
-    };
-    if primary.companion_of.is_some() {
-        return Some(format!(
-            "companion_of {primary_id} is itself a companion package"
-        ));
-    }
-    if !same_publisher(p, primary) {
-        return Some(format!(
-            "companion_of {primary_id} does not share an owner with it"
-        ));
-    }
-    None
-}
-
-/// A project's own fields: a valid id, a name and a licence, `https` addresses and a key that
-/// decodes.
-fn check_project(p: &Project) -> Result<(), String> {
-    let at = |e: String| format!("{}: {e}", p.id);
-    if !valid_id(&p.id) {
-        return Err(format!("project id {:?} is not [a-z0-9_]{{1,64}}", p.id));
-    }
-    if p.name.trim().is_empty() || p.license.trim().is_empty() {
-        return Err(at("needs a name and a licence".into()));
-    }
-    https(&p.source).map_err(at)?;
-    if let Some(icon) = &p.icon {
-        https(icon).map_err(at)?;
-    }
-    if p.screenshots.len() > page::MAX_SCREENSHOTS {
-        return Err(at(format!(
-            "{} screenshots, at most {}",
-            p.screenshots.len(),
-            page::MAX_SCREENSHOTS
-        )));
-    }
-    for s in &p.screenshots {
-        https(s).map_err(at)?;
-    }
-    if let Some(key) = &p.key {
-        minisign_verify::PublicKey::from_base64(key.trim()).map_err(|e| at(format!("key: {e}")))?;
-    }
-    Ok(())
-}
-
-/// A version's own rules: a name, valid native binaries, a plain file name with the kind's
-/// extension, an `https` address, a hex hash, a size in bounds and a signature as the project's
-/// key asks.
-fn check_version(p: &Project, v: &Version, local_files: bool) -> Result<(), String> {
-    let at = |e: String| format!("{} {}: {e}", p.id, v.version);
-    if v.version.trim().is_empty() {
-        return Err(at("empty or repeated version".into()));
-    }
-    let mut pairs = std::collections::HashSet::new();
-    for b in &v.native_binaries {
-        if b.build.len() > MAX_NATIVE_BUILD
-            || b.build.bytes().any(|c| c.is_ascii_control())
-            || b.build.is_empty()
-            || b.build.trim() != b.build
-            || b.target.split('-').count() < 3
-            || !b
-                .target
-                .bytes()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"-_.".contains(&c))
-            || b.target.split('-').any(str::is_empty)
-        {
-            return Err(at("invalid native build or canonical target triple".into()));
-        }
-        if !pairs.insert((&b.build, &b.target)) {
-            return Err(at("duplicate native build and target".into()));
-        }
-        let f = &b.file;
-        if !plain_name(&f.name) || f.size == 0 || f.size > MAX_FILE {
-            return Err(at("invalid native binary file".into()));
-        }
-        if !(local_files && f.url.starts_with("file:///")) {
-            https(&f.url).map_err(at)?;
-        }
-        hex64(&f.sha256).map_err(at)?;
-        let signature = f
-            .signature
-            .as_deref()
-            .ok_or_else(|| at("native binary needs a signature".into()))?;
-        minisign_verify::Signature::decode(signature)
-            .map_err(|e| at(format!("native signature: {e}")))?;
-    }
-    let f = &v.file;
-    let extension_ok = p
-        .kind
-        .extension()
-        .is_none_or(|e| f.name.ends_with(&format!(".{e}")));
-    if !plain_name(&f.name) || !extension_ok {
-        return Err(at(format!(
-            "{:?} is not a plain file name for a {}",
-            f.name,
-            p.kind.name()
-        )));
-    }
-    if !(local_files && f.url.starts_with("file:///")) {
-        https(&f.url).map_err(at)?;
-    }
-    hex64(&f.sha256).map_err(at)?;
-    if f.size == 0 || f.size > MAX_FILE {
-        return Err(at(format!(
-            "size {} is not 1 byte to {} MiB",
-            f.size,
-            MAX_FILE >> 20
-        )));
-    }
-    match (&p.key, &f.signature) {
-        (Some(_), None) => {
-            return Err(at("unsigned, but the project has a key".into()));
-        }
-        (None, Some(_)) => return Err(at("signed, but the project has no key".into())),
-        (Some(_), Some(sig)) => {
-            minisign_verify::Signature::decode(sig).map_err(|e| at(format!("signature: {e}")))?;
-        }
-        (None, None) => {}
-    }
-    Ok(())
-}
-
-/// A takedown's hash, when it names one, is hex.
-fn check_revoked(r: &Revoked) -> Result<(), String> {
-    match &r.sha256 {
-        Some(h) => hex64(h).map_err(|e| format!("revoked {}: {e}", r.id)),
-        None => Ok(()),
     }
 }
 
@@ -901,21 +545,6 @@ pub fn check_file(
     version: &Version,
     path: &Path,
 ) -> Result<Trust, String> {
-    check_file_for(index, project, version, path, &[horizon_shader_api::API])
-}
-
-/// [`check_file`] for a game that serves the shader API lines `served`. A shader pack made for
-/// one of them that this build doesn't serve can't go through this build's check
-/// (`horizon_shader_api::check` reads its own line only): it keeps every check of the file and
-/// of what its manifest declares, and the game that serves the line checks the rest when it
-/// loads the pack.
-pub fn check_file_for(
-    index: &Index,
-    project: &Project,
-    version: &Version,
-    path: &Path,
-    served: &[impl AsRef<str>],
-) -> Result<Trust, String> {
     let size = std::fs::metadata(path)
         .map_err(|e| format!("{}: {e}", path.display()))?
         .len();
@@ -946,28 +575,8 @@ pub fn check_file_for(
             project.kind.name()
         ));
     }
-    let another_builds = project.kind == Kind::Shader
-        && version.api != horizon_shader_api::API
-        && served.iter().any(|line| line.as_ref() == version.api);
-    let facts = if another_builds {
-        let declared = horizon_shader_api::Pack::declared(path)?;
-        Facts {
-            id: Some(declared.id),
-            version: Some(declared.version),
-            api: declared.api,
-            ..Facts::default()
-        }
-    } else {
-        inspect(&project.kind, path)?
-    };
-    facts.matches(project, version)?;
+    inspect(&project.kind, path)?.matches(project, version)?;
     Ok(trust)
-}
-
-/// Whether version `v` of `project` is a Horizon shader pack made for a shader API line that
-/// is none of `served`, the lines a game serves: that game refuses its manifest.
-pub fn needs_other_shader_api(project: &Project, v: &Version, served: &[impl AsRef<str>]) -> bool {
-    project.kind == Kind::Shader && !served.iter().any(|line| line.as_ref() == v.api)
 }
 
 /// What a file says about itself, read by its kind's own check
@@ -986,50 +595,21 @@ pub struct Facts {
     /// The Minecraft version, when the file names one (a modpack does).
     pub game: Option<String>,
     pub requires: Vec<Requirement>,
-    /// Required (non-optional) dependencies from a mod's `horizon-mod.toml`.
-    pub dependencies: Vec<Requirement>,
-    /// The licence the bundle's own manifest declares; empty when it declares none (a
-    /// modpack or a zip pack declares none, so there the registry entry's licence is the
-    /// declared one: [`license_notice_warning`] takes whichever the caller has).
-    pub license: String,
-    /// Original Java jars the mod layers, in manifest order.
-    pub jars: Vec<crate::manifest::JarRef>,
 }
 
 impl Facts {
     /// Whether the file is the one `version` of `project` describes.
     pub fn matches(&self, project: &Project, version: &Version) -> Result<(), String> {
-        let (mut caps, mut listed) = (
-            self.capabilities.clone(),
-            version.capabilities.known().to_vec(),
-        );
+        let (mut caps, mut listed) = (self.capabilities.clone(), version.capabilities.clone());
         caps.sort();
         listed.sort();
-        let deps_differ = if matches!(project.kind, Kind::Mod | Kind::NativeMod) {
-            // Legacy index entries published before `dependencies` existed leave it empty;
-            // tolerate those so already-published mods still pass `check_file`.
-            if version.dependencies.is_empty() {
-                false
-            } else {
-                let mut manifest_ids: Vec<&str> =
-                    self.dependencies.iter().map(|r| r.id.as_str()).collect();
-                let mut index_ids: Vec<&str> =
-                    version.dependencies.iter().map(|r| r.id.as_str()).collect();
-                manifest_ids.sort_unstable();
-                index_ids.sort_unstable();
-                manifest_ids != index_ids
-            }
-        } else {
-            self.requires != version.requires
-        };
         let differs = self.id.as_ref().is_some_and(|id| *id != project.id)
             || self.version.as_ref().is_some_and(|v| *v != version.version)
             || self.api != version.api
             || self.side != version.side
             || caps != listed
-            || !version.capabilities.unknown().is_empty()
             || self.game.as_ref().is_some_and(|g| *g != version.game)
-            || deps_differ;
+            || self.requires != version.requires;
         if !differs {
             return Ok(());
         }
@@ -1055,34 +635,20 @@ impl Facts {
     }
 }
 
-/// Required (non-optional) dependencies from a mod's `horizon-mod.toml`, in sorted key order:
-/// each one's declared version requirement, unpinned (no file hash).
-pub(crate) fn manifest_requirements(manifest: &crate::manifest::Manifest) -> Vec<Requirement> {
-    manifest
-        .dependencies
-        .iter()
-        .filter(|(_, dep)| !dep.details().optional)
-        .map(|(id, dep)| Requirement {
-            id: id.clone(),
-            version: dep.details().version.to_string(),
-            sha256: String::new(),
-        })
-        .collect()
-}
-
 /// Reads and checks a file as its kind: a mod's manifest and content, a
 /// modpack's manifest and overrides, a resource pack's `pack.mcmeta` and
 /// paths, a shader pack's `horizon_shader_api::check` (the game's own). Kinds
 /// this build doesn't know are refused: their checks come with their formats.
 pub fn inspect(kind: &Kind, path: &Path) -> Result<Facts, String> {
     match kind {
-        Kind::NativeMod => {
-            let bundle = native::Bundle::read(path)?;
-            crate::Content::read(path, &bundle.manifest)?;
-            let mut facts = bundle.facts();
-            facts.license.clone_from(&bundle.manifest.license);
-            Ok(facts)
-        }
+        Kind::NativeMod => match native::Any::read(path)? {
+            native::Any::Flat(bundle) => {
+                crate::Content::read(path, &bundle.manifest)?;
+                Ok(bundle.facts())
+            }
+            // Starling: the registry's `.hnmod` bundle, as 0.8.0 inspected it.
+            legacy => Ok(legacy.facts()),
+        },
         Kind::Mod => {
             let package = Package::read(path)?;
             if package.is_native() {
@@ -1090,16 +656,12 @@ pub fn inspect(kind: &Kind, path: &Path) -> Result<Facts, String> {
             }
             let m = package.manifest;
             crate::Content::read(path, &m)?;
-            let dependencies = manifest_requirements(&m);
             Ok(Facts {
                 capabilities: m.capabilities,
                 id: Some(m.id),
                 version: Some(m.version),
                 api: m.api,
                 side: Some(m.side),
-                license: m.license,
-                dependencies,
-                jars: m.jar,
                 ..Facts::default()
             })
         }
@@ -1128,11 +690,19 @@ pub fn inspect(kind: &Kind, path: &Path) -> Result<Facts, String> {
                 ));
             }
             let m = pack.manifest;
+            // Players get only what the game draws without a switch, and a line that may
+            // still change in any release would break the packs listed for it.
+            if m.api != horizon_shader_api::Api::V0_1 {
+                return Err(format!(
+                    "it is written for shader API {}, which is experimental: the registry takes \
+                     such packs once the game draws them without a switch",
+                    m.api
+                ));
+            }
             Ok(Facts {
                 id: Some(m.id),
                 version: Some(m.version),
-                api: horizon_shader_api::API.to_owned(),
-                license: m.license.unwrap_or_default(),
+                api: m.api.to_string(),
                 ..Facts::default()
             })
         }
@@ -1146,180 +716,6 @@ pub fn inspect(kind: &Kind, path: &Path) -> Result<Facts, String> {
         }),
         Kind::Other(name) => Err(format!("this Horizon can't read a {name} yet")),
     }
-}
-
-/// SPDX ids of licences that require their notice in every copy of the work (the registry
-/// rule of horizon-rust/horizon-mods#219), so a bundle under one must carry the text itself.
-const NOTICE_LICENSES: [&str; 6] = [
-    "MIT",
-    "BSD-2-Clause",
-    "BSD-3-Clause",
-    "Apache-2.0",
-    "ISC",
-    "zlib",
-];
-/// At most this much of one file is read while looking for a licence text: a notice sits in
-/// a header or a text file, not megabytes in.
-const MAX_NOTICE_FILE: usize = 1 << 20;
-/// At most this much of a bundle in all.
-const MAX_NOTICE_SCAN: u64 = 16 << 20;
-
-/// The warning for a bundle under a licence that requires its notice in copies when the
-/// bundle at `path` has none: no `LICENSE*`, `COPYING*` or `NOTICE*` file, and no text or
-/// source file containing the licence's text. `license` is the declared SPDX expression,
-/// from the bundle's manifest or from its registry entry, whichever the caller has; an
-/// expression that names none of [`NOTICE_LICENSES`] (a copyleft licence, or none declared)
-/// never warns. A bundle that isn't a plain zip doesn't warn either.
-pub fn license_notice_warning(license: &str, path: &Path) -> Option<String> {
-    let license = license.trim();
-    let licences = notice_licenses(license);
-    if licences.is_empty() {
-        return None;
-    }
-    let (mut zip, names) = plain_zip(path).ok()?;
-    if names.iter().any(|name| notice_file(name)) {
-        return None;
-    }
-    let mut scanned = 0u64;
-    for i in 0..zip.len() {
-        if scanned > MAX_NOTICE_SCAN {
-            break;
-        }
-        let Ok(mut entry) = zip.by_index(i) else {
-            continue;
-        };
-        // A binary asset is skipped before it costs any of the scan budget.
-        if entry.is_dir() || names.get(i).is_some_and(|name| binary_file(name)) {
-            continue;
-        }
-        let mut bytes = Vec::new();
-        if (&mut entry)
-            .take(MAX_NOTICE_FILE as u64 + 1)
-            .read_to_end(&mut bytes)
-            .is_err()
-        {
-            continue;
-        }
-        scanned += bytes.len() as u64;
-        let bytes = &bytes[..bytes.len().min(MAX_NOTICE_FILE)];
-        if bytes.contains(&0) {
-            continue;
-        }
-        if notice_text(&String::from_utf8_lossy(bytes), &licences) {
-            return None;
-        }
-    }
-    Some(format!(
-        "warning: the {license} licence requires its notice in copies, but the bundle has \
-         no LICENSE, COPYING or NOTICE file and no file with the licence text; add the \
-         notice to the bundle"
-    ))
-}
-
-/// The [`NOTICE_LICENSES`] an SPDX expression names, in the order it names them: `MIT OR
-/// Apache-2.0` names both, `GPL-3.0-only` neither. Matching is case-insensitive, and a
-/// trailing `+` still names the licence.
-fn notice_licenses(license: &str) -> Vec<&'static str> {
-    let mut found: Vec<&'static str> = Vec::new();
-    for token in
-        license.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+')))
-    {
-        let token = token.trim_end_matches('+');
-        if let Some(id) = NOTICE_LICENSES
-            .iter()
-            .find(|id| id.eq_ignore_ascii_case(token))
-            && !found.contains(id)
-        {
-            found.push(id);
-        }
-    }
-    found
-}
-
-/// File extensions that never hold a licence notice: an asset that happens to start with
-/// a notice word is neither the notice nor worth scanning (it costs none of the scan
-/// budget in [`license_notice_warning`] either).
-const BINARY_EXTENSIONS: [&str; 9] = [
-    "png", "ogg", "wav", "wasm", "so", "dll", "dylib", "class", "jar",
-];
-
-/// Whether `name`'s last part has a [`BINARY_EXTENSIONS`] extension.
-fn binary_file(name: &str) -> bool {
-    let base = name.rsplit('/').next().unwrap_or(name);
-    base.rsplit_once('.').is_some_and(|(_, ext)| {
-        BINARY_EXTENSIONS
-            .iter()
-            .any(|b| b.eq_ignore_ascii_case(ext))
-    })
-}
-
-/// Whether `name` is a licence notice file, by its last part: exactly `LICENSE`,
-/// `COPYING` or `NOTICE`, that word followed by `.` or `-` (`LICENSE.md`, `LICENSE-MIT`),
-/// or by `_` and a shouting suffix (`LICENSE_MIT`). A lookalike asset name
-/// (`license_plate.png`, `notice_board.json`) is not, and neither is a binary file
-/// (`LICENSE.png`).
-fn notice_file(name: &str) -> bool {
-    if binary_file(name) {
-        return false;
-    }
-    let base = name.rsplit('/').next().unwrap_or(name);
-    ["LICENSE", "COPYING", "NOTICE"].iter().any(|word| {
-        let Some(head) = base.get(..word.len()) else {
-            return false;
-        };
-        if !head.eq_ignore_ascii_case(word) {
-            return false;
-        }
-        match base[word.len()..].chars().next() {
-            None | Some('.' | '-') => true,
-            Some('_') => {
-                let suffix = base[word.len() + 1..].split('.').next().unwrap_or("");
-                !suffix.is_empty() && !suffix.bytes().any(|b| b.is_ascii_lowercase())
-            }
-            Some(_) => false,
-        }
-    })
-}
-
-/// Whether `text` holds the operative words of one of `licences`: the permission paragraph
-/// of the MIT licence, the first condition of the BSD licences, and what the Apache-2.0,
-/// ISC and zlib texts say that no other text does. A mere licence name or identifier
-/// (`license = "MIT"`, an SPDX header) is not the notice.
-fn notice_text(text: &str, licences: &[&str]) -> bool {
-    let text = squashed(text);
-    licences
-        .iter()
-        .flat_map(|&id| notice_markers(id))
-        .any(|marker| text.contains(marker))
-}
-
-/// The words of `id`'s text that mark it, squashed as [`squashed`] squashes.
-fn notice_markers(id: &str) -> &'static [&'static str] {
-    match id {
-        "MIT" => &["permissionisherebygrantedfreeofcharge"],
-        "BSD-2-Clause" | "BSD-3-Clause" => &["redistributionanduseinsourceandbinaryforms"],
-        "Apache-2.0" => &["apachelicenseversion20", "licensedundertheapachelicense"],
-        "ISC" => &[
-            "withorwithoutfeeisherebygranted",
-            "permissiontousecopymodifyandordistributethissoftware",
-        ],
-        // Not the bare "software is provided as-is": the MIT and ISC texts open their
-        // warranty the same way, so only the zlib wording of the whole sentence counts.
-        "zlib" => &[
-            "thissoftwareisprovidedasiswithoutanyexpressorimpliedwarranty",
-            "originofthissoftwaremustnotbemisrepresented",
-        ],
-        _ => &[],
-    }
-}
-
-/// `text` lowercased with everything but letters and digits gone, so a notice wrapped in
-/// comment marks and lines still matches whole.
-fn squashed(text: &str) -> String {
-    text.chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .map(|c| c.to_ascii_lowercase())
-        .collect()
 }
 
 /// A resource pack: a zip with `pack.mcmeta` at its root holding a `pack`
@@ -1438,7 +834,6 @@ fn names(caps: &[Capability]) -> String {
 
 pub mod native;
 pub mod page;
-pub mod record;
 pub mod registry;
 #[cfg(test)]
 mod tests;

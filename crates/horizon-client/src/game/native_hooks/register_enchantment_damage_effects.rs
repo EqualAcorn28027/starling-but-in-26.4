@@ -80,7 +80,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources and an isolated process for startup registration"]
     fn custom_enchantment_changes_real_hit_damage_and_observes_hit_context() {
         let reads: Observations = Default::default();
         with_mods(
@@ -185,7 +185,7 @@ mod tests {
                         assert_eq!(before - game.mobs[0].health, expected);
                     }
                     let mut trident = horizon_client::projectiles::Projectile::new(
-                        horizon_client::projectiles::ProjectileKind::Trident { critical: false },
+                        horizon_client::projectiles::ProjectileKind::Trident,
                         Vec3::ZERO,
                         Some(horizon_client::mobs::Who::Player),
                     );
@@ -228,9 +228,7 @@ mod tests {
                     {
                         *critical = true;
                     }
-                    arrow.random.0 = horizon_core::random::EntityRandom::own(
-                        horizon_core::random::LegacyRandom::new(42),
-                    );
+                    arrow.random.0 = horizon_core::random::LegacyRandom::new(42);
                     assert_eq!(
                         game.shot_damage(
                             &mut arrow,

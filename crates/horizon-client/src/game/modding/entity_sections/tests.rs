@@ -231,160 +231,7 @@ fn what_a_listener_moves_waits_for_the_next_telling() {
 }
 
 #[test]
-fn live_section_host_returns_typed_refusals_for_registry_reads() {
-    use crate::mobs::living::section_writes::WriteObserver;
-    use horizon_core::geometry::Vec3;
-    use mod_api::{
-        BiomeKey, BiomeKeyError, BlockEntityTypeKey, BlockKey, DimensionKey, EffectKey,
-        EnchantmentKey, EntityTypeKey, FluidKey, GameEventKey, GameEventKeyError, Identifier,
-        ItemKey, MenuKey, RegistryEntry,
-    };
-
-    #[derive(Clone, Copy)]
-    struct Keys {
-        biome: BiomeKey,
-        game_event: GameEventKey,
-        block: BlockKey,
-        item: ItemKey,
-        effect: EffectKey,
-        fluid: FluidKey,
-        block_entity_type: BlockEntityTypeKey,
-        entity_type: EntityTypeKey,
-        menu: MenuKey,
-        enchantment: EnchantmentKey,
-        dimension: DimensionKey,
-    }
-
-    struct RegistryReadListener {
-        keys: Keys,
-        called: Arc<AtomicBool>,
-    }
-
-    #[mod_api::__subscriptions]
-    impl Hooks for RegistryReadListener {
-        fn entity_entering_section(
-            &self,
-            host: HostSide<'_>,
-            event: &mut EntityEnteringSectionEvent,
-        ) {
-            let HostSide::Server(host) = host else {
-                panic!("live mob writes deliver on the server side");
-            };
-            let item_registry = Identifier::parse("minecraft:item").unwrap();
-            let stone_id = Identifier::parse("minecraft:stone").unwrap();
-            let entry = RegistryEntry::new(item_registry.clone(), stone_id.clone());
-
-            assert_eq!(event.entity.position(host), Some([8.5, 120.0, 8.5]));
-
-            assert_eq!(host.biome_key("minecraft:plains"), None);
-            assert_eq!(host.game_event_key("minecraft:step"), None);
-            assert_eq!(host.block_key("minecraft:stone"), None);
-            assert_eq!(host.item_key(&stone_id), None);
-            assert_eq!(host.effect_key("minecraft:speed"), None);
-            assert_eq!(host.fluid_key("minecraft:water"), None);
-            assert_eq!(
-                host.registry_entry("minecraft:item", "minecraft:stone"),
-                None
-            );
-            assert_eq!(host.registry_entries("minecraft:item"), None);
-            assert_eq!(host.registry_entry_in_tag(&entry, "minecraft:planks"), None);
-            assert_eq!(host.registry_entry_key_slot(&entry), None);
-            assert!(host.block_keys().is_empty());
-            assert!(host.item_keys().is_empty());
-            assert!(host.entity_type_keys().is_empty());
-            assert!(host.menu_keys().is_empty());
-            assert!(host.enchantment_keys().is_empty());
-            assert_eq!(host.registry_protocol_id(&item_registry, &stone_id), None);
-
-            assert_eq!(self.keys.biome.id(host), Err(BiomeKeyError::Unavailable));
-            assert_eq!(
-                self.keys.game_event.id(host),
-                Err(GameEventKeyError::Unavailable)
-            );
-            assert_eq!(self.keys.block.id(host), "");
-            assert_eq!(self.keys.item.id(host), "");
-            assert_eq!(self.keys.effect.id(host), "");
-            assert_eq!(self.keys.effect.category(host), None);
-            assert_eq!(self.keys.fluid.id(host), "");
-            assert_eq!(self.keys.block_entity_type.id(host), "");
-            assert_eq!(self.keys.entity_type.id(host), "");
-            assert_eq!(self.keys.menu.id(host), "");
-            assert_eq!(self.keys.enchantment.id(host), "");
-            assert_eq!(self.keys.dimension.id(host), None);
-
-            self.called.store(true, Ordering::SeqCst);
-        }
-    }
-
-    let menu = mod_api::__private::menu_keys()
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| {
-            mod_api::__private::resolve_menus(["minecraft:generic_9x3"]).unwrap();
-            mod_api::__private::menu_keys()[0]
-        });
-    let enchantment = mod_api::__private::enchantment_keys()
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| {
-            mod_api::__private::resolve_enchantments(["minecraft:sharpness"]).unwrap();
-            mod_api::__private::enchantment_keys()[0]
-        });
-
-    let called = Arc::new(AtomicBool::new(false));
-    let keys_without_game_event = (
-        mod_api::__private::BiomeKeys::new(1, ["minecraft:plains"])
-            .key("minecraft:plains")
-            .unwrap(),
-        mod_api::__private::parts_installation::block_key(0),
-        mod_api::__private::parts_installation::item_key(0),
-        mod_api::__private::parts_installation::effect_key(0),
-        mod_api::__private::parts_installation::fluid_key(0),
-        mod_api::__private::parts_installation::block_entity_type_key(0),
-        mod_api::__private::parts_installation::entity_type_key(0),
-        menu,
-        enchantment,
-        Overworld.key(),
-    );
-
-    let game_event = mod_platform::testing::with_mods(Default::default(), || {
-        mod_platform::__private::part_tests::install_parts_fixture(&[]).unwrap();
-        mod_api::__private::resolve_game_events(["minecraft:step"]).unwrap();
-        mod_api::__private::game_event_key("minecraft:step").unwrap()
-    });
-
-    let keys = Keys {
-        biome: keys_without_game_event.0,
-        game_event,
-        block: keys_without_game_event.1,
-        item: keys_without_game_event.2,
-        effect: keys_without_game_event.3,
-        fluid: keys_without_game_event.4,
-        block_entity_type: keys_without_game_event.5,
-        entity_type: keys_without_game_event.6,
-        menu: keys_without_game_event.7,
-        enchantment: keys_without_game_event.8,
-        dimension: keys_without_game_event.9,
-    };
-
-    let mods = vec![mod_api::ModEntry::new(
-        "section-registry-refusals",
-        Box::new(RegistryReadListener {
-            keys,
-            called: called.clone(),
-        }),
-    )]
-    .into();
-    mod_platform::testing::with_mods(mods, || {
-        let sections = std::sync::Arc::new(std::sync::Mutex::new(EntitySections::default()));
-        let mut observer = LiveSectionObserver::new(sections, scope(Overworld));
-        observer.position_written(42, Vec3::new(8.5, 100.0, 8.5), Vec3::new(8.5, 120.0, 8.5));
-    });
-    assert!(called.load(Ordering::SeqCst));
-}
-
-#[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn no_listener_files_no_entity() {
     with_game(|game| {
         let id = game
@@ -394,13 +241,13 @@ fn no_listener_files_no_entity() {
                 crate::game::creatures::SpawnSite::Plain,
             )
             .unwrap();
-        game.teleport_to(Target::Mob(id), [40.0, 70.0, 3.0], None, true, false);
+        game.teleport_to(Target::Mob(id), [40.0, 70.0, 3.0], None, true);
         assert!(game.native_lifecycle.entity_sections.filed.is_empty());
     });
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_server_mob_moved_twice_in_one_tick_is_told_each_move() {
     observe(|calls| {
         with_game(|game| {
@@ -412,13 +259,13 @@ fn a_server_mob_moved_twice_in_one_tick_is_told_each_move() {
                 )
                 .unwrap();
             // Before its first tick, A -> B -> C by two teleports.
-            game.teleport_to(Target::Mob(id), [-0.25, 70.0, 3.0], None, true, false);
-            game.teleport_to(Target::Mob(id), [-0.25, 130.0, 3.0], None, true, false);
+            game.teleport_to(Target::Mob(id), [-0.25, 70.0, 3.0], None, true);
+            game.teleport_to(Target::Mob(id), [-0.25, 130.0, 3.0], None, true);
             // Out of the section and back: two more.
-            game.teleport_to(Target::Mob(id), [-0.25, 130.0, 20.0], None, true, false);
-            game.teleport_to(Target::Mob(id), [-0.25, 130.0, 3.0], None, true, false);
+            game.teleport_to(Target::Mob(id), [-0.25, 130.0, 20.0], None, true);
+            game.teleport_to(Target::Mob(id), [-0.25, 130.0, 3.0], None, true);
             // Inside the section: none.
-            game.teleport_to(Target::Mob(id), [-8.0, 129.0, 9.0], None, true, false);
+            game.teleport_to(Target::Mob(id), [-8.0, 129.0, 9.0], None, true);
             assert_eq!(
                 calls.lock().unwrap().as_slice(),
                 &[
@@ -469,15 +316,11 @@ impl horizon_client::mobs::goals::Goal for Teleports {
     fn start(
         &mut self,
         m: &mut horizon_client::mobs::Mob,
-        cx: &mut horizon_client::mobs::goals::Cx<'_, '_, '_>,
+        _: &mut horizon_client::mobs::goals::Cx<'_, '_, '_>,
     ) {
         for [x, y, z] in self.0.drain(..) {
             let at = horizon_core::geometry::Vec3::new(x, y, z);
-            horizon_client::mobs::living::teleports::snap_to_with(
-                m,
-                at,
-                cx.w.section_writer.clone(),
-            );
+            horizon_client::mobs::living::teleports::snap_to(m, at);
         }
     }
     fn box_clone(&self) -> Box<dyn horizon_client::mobs::goals::Goal> {
@@ -511,7 +354,7 @@ fn teleport_then_walk(
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_mobs_teleport_and_its_walk_in_one_tick_are_two_crossings() {
     observe(|calls| {
         with_game(|game| {
@@ -532,7 +375,7 @@ fn a_mobs_teleport_and_its_walk_in_one_tick_are_two_crossings() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_real_mob_tick_exposes_each_intermediate_position_to_the_listener() {
     observe_positions(|positions| {
         with_game(|game| {
@@ -620,14 +463,7 @@ fn a_real_mob_tick_tells_inside_each_position_write() {
                     },
                 )
             });
-            // Mob.serverAiStep only scans for new goals on alternating ticks.
-            // The first tick after installing this goal may tick running goals only.
-            for _ in 0..2 {
-                game.tick_creature_entities().unwrap();
-                if callbacks.load(Ordering::SeqCst) != 0 {
-                    break;
-                }
-            }
+            game.tick_creature_entities().unwrap();
             assert!(!failed.load(Ordering::SeqCst));
             assert_eq!(callbacks.load(Ordering::SeqCst), 2);
         })
@@ -635,7 +471,7 @@ fn a_real_mob_tick_tells_inside_each_position_write() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_mobs_teleport_out_and_its_walk_back_in_one_tick_are_two_crossings() {
     observe(|calls| {
         with_game(|game| {
@@ -656,7 +492,7 @@ fn a_mobs_teleport_out_and_its_walk_back_in_one_tick_are_two_crossings() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_mob_that_teleports_twice_in_its_tick_then_walks_is_three_crossings() {
     observe(|calls| {
         with_game(|game| {
@@ -702,7 +538,7 @@ impl horizon_client::mobs::goals::Goal for Grows {
         cx: &mut horizon_client::mobs::goals::Cx<'_, '_, '_>,
     ) {
         self.0 = true;
-        m.refresh_dimensions_after(cx.w, 0.1, 0.1);
+        m.fudge_position_after_size_change(cx.w, 0.1, 0.1);
         m.velocity = horizon_core::geometry::Vec3::new(0.0, 0.6, 0.0);
     }
     fn box_clone(&self) -> Box<dyn horizon_client::mobs::goals::Goal> {
@@ -711,7 +547,7 @@ impl horizon_client::mobs::goals::Goal for Grows {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_size_change_nudge_in_a_mobs_tick_then_its_walk_are_two_crossings() {
     observe(|calls| {
         with_game(|game| {
@@ -745,14 +581,14 @@ fn a_size_change_nudge_in_a_mobs_tick_then_its_walk_are_two_crossings() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_mods_random_teleport_of_a_mob_is_told_at_once() {
     observe(|calls| {
         with_game(|game| {
             crate::game::native_living_position::tests::floor_and_zombies(game);
             // The zombie at (0.5, 64, 0.5) is filed where it stands, then sent to land on the
             // floor at (-3.5, 64, -3.5): one section west and one north.
-            game.teleport_to(Target::Mob(12), [0.5, 64.0, 0.5], None, true, false);
+            game.teleport_to(Target::Mob(12), [0.5, 64.0, 0.5], None, true);
             assert!(calls.lock().unwrap().is_empty());
             let zombie = game.living(game.entity(12).unwrap()).unwrap();
             assert!(game.living_random_teleport(zombie, [-3.5, 66.0, -3.5], None));
@@ -765,7 +601,7 @@ fn a_mods_random_teleport_of_a_mob_is_told_at_once() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_server_entity_that_leaves_is_forgotten() {
     observe(|_| {
         with_game(|game| {
@@ -791,7 +627,7 @@ fn a_server_entity_that_leaves_is_forgotten() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_server_mobs_own_move_is_not_reconstructed_after_its_post() {
     use horizon_core::geometry::Vec3;
     observe(|calls| {
@@ -824,7 +660,7 @@ fn a_server_mobs_own_move_is_not_reconstructed_after_its_post() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_client_is_told_each_teleport_and_where_its_entities_really_are() {
     use horizon_core::geometry::Vec3;
     use horizon_protocol::packets::play::{self, Clientbound as C};
@@ -919,7 +755,7 @@ fn a_client_is_told_each_teleport_and_where_its_entities_really_are() {
 /// recreated entity is filed in the new level untold (its join), this call tells nothing of its
 /// own, and its next move there over a section edge is told once.
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn an_entity_moved_into_another_level_is_told_once_at_its_next_crossing() {
     observe(|calls| {
         with_game(|game| {
@@ -944,7 +780,7 @@ fn an_entity_moved_into_another_level_is_told_once_at_its_next_crossing() {
             );
             game.enter_level(Nether).unwrap();
             let moved = game.dropped[0].id;
-            game.teleport_to(Target::Item(moved), [24.5, 80.0, 8.5], None, true, false);
+            game.teleport_to(Target::Item(moved), [24.5, 80.0, 8.5], None, true);
             assert_eq!(
                 calls.lock().unwrap().as_slice(),
                 &[(false, moved, [0, 5, 0], [1, 5, 0], true)]

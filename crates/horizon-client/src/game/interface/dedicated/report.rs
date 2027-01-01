@@ -1,4 +1,4 @@
-//! `horizon-report [SECONDS]` and `horizon-trace [SECONDS]` on the dedicated server's console, and `HORIZON_TRACE`: record a window of ticks into `reports/profile-<time>Z.hzperf`; the words they take live in `horizon_gameplay::dedicated::report`.
+//! `horizon-report [SECONDS]` and `horizon-trace [SECONDS]` on the dedicated server's console, and `HORIZON_TRACE`: record a window of ticks into `reports/profile-<time>Z.hzperf`.
 use super::super::memory::{MEMORY_EVERY_S, flatten_report};
 use super::super::{
     Dim, Game,
@@ -14,8 +14,6 @@ use horizon_client::server_perf::{
     world::{LevelCounts, MobCost, MobCosts, WorkerJobs},
 };
 use horizon_client::{spans, streaming::job_stats};
-pub(in crate::game) use horizon_gameplay::dedicated::report::LOOSE_ENTITIES;
-pub(super) use horizon_gameplay::dedicated::report::{Command, MAX_SECONDS, parse, parse_trace};
 use horizon_perf_format::{
     files,
     v1::{GpuMode, HorizonOptions, Start, StopReason, Trigger},
@@ -27,6 +25,21 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// The longest window a report records.
+pub(super) const MAX_SECONDS: u32 = 600;
+
+/// What `horizon-report` was asked.
+#[derive(Debug, PartialEq)]
+pub(super) enum Command {
+    Record {
+        seconds: u32,
+        samples: bool,
+        timeline: bool,
+    },
+    Stop,
+    Status,
+}
+
 /// What a capture is asked to record, and how it was asked.
 pub(super) struct Plan {
     pub seconds: u32,
@@ -36,6 +49,65 @@ pub(super) struct Plan {
     pub file: Option<PathBuf>,
     pub trigger: Trigger,
     pub sampler: SamplerOptions,
+}
+
+/// The longest `horizon-trace` records when no seconds are given.
+const TRACE_DEFAULT_SECONDS: u32 = 30;
+
+/// The words after `horizon-trace`: `[SECONDS | stop]`, a timeline-only capture.
+pub(super) fn parse_trace(words: &[&str]) -> Result<Command, ()> {
+    match words {
+        [] => Ok(Command::Record {
+            seconds: TRACE_DEFAULT_SECONDS,
+            samples: false,
+            timeline: true,
+        }),
+        ["stop"] => Ok(Command::Stop),
+        [seconds] => match seconds.parse::<u32>() {
+            Ok(seconds) if (1..=MAX_SECONDS).contains(&seconds) => Ok(Command::Record {
+                seconds,
+                samples: false,
+                timeline: true,
+            }),
+            _ => Err(()),
+        },
+        _ => Err(()),
+    }
+}
+
+/// The words after `horizon-report`: `[SECONDS | stop | status] [--no-samples] [--timeline] [--profile]`, flags anywhere.
+pub(super) fn parse(words: &[&str]) -> Result<Command, ()> {
+    let mut samples = true;
+    let mut timeline = false;
+    let mut positional = Vec::new();
+    for &word in words {
+        match word {
+            "--no-samples" => samples = false,
+            "--timeline" => timeline = true,
+            // Samples are on by default now; the old switch is accepted and does nothing.
+            "--profile" => {}
+            flag if flag.starts_with("--") => return Err(()),
+            word => positional.push(word),
+        }
+    }
+    match positional[..] {
+        [] => Ok(Command::Record {
+            seconds: 60,
+            samples,
+            timeline,
+        }),
+        ["stop"] => Ok(Command::Stop),
+        ["status"] => Ok(Command::Status),
+        [seconds] => match seconds.parse::<u32>() {
+            Ok(seconds) if (1..=MAX_SECONDS).contains(&seconds) => Ok(Command::Record {
+                seconds,
+                samples,
+                timeline,
+            }),
+            _ => Err(()),
+        },
+        _ => Err(()),
+    }
 }
 
 /// Logs the captures whose files are done; with `wait`, every one still being finished.
@@ -61,6 +133,15 @@ pub(in crate::game) fn log_saved(perf: &mut ServerPerf, wait: bool) -> Vec<Done>
         })
         .collect()
 }
+
+/// Registry ids for the loose entities a level counts apart from its mobs: items, orbs, projectiles, minecarts, boats.
+pub(in crate::game) const LOOSE_ENTITIES: [&str; 5] = [
+    "minecraft:item",
+    "minecraft:experience_orb",
+    "horizon:projectile",
+    "minecraft:minecart",
+    "minecraft:boat",
+];
 
 /// A report being recorded: what the game side needs while the capture runs.
 pub(in crate::game) struct Recording {
@@ -283,7 +364,13 @@ impl Game<'_> {
             mods: self.perf_mods(),
             game_rules: Some(server_perf::game_rules(&self.ui.rules)),
             horizon_options: Some(horizon),
-            players: self.perf_players(),
+            players: self.lan.as_ref().map_or(0, |h| {
+                h.hub
+                    .guests
+                    .iter()
+                    .filter(|g| g.participates_online())
+                    .count() as u32
+            }),
             ..Start::default()
         };
         CaptureOptions {
@@ -301,7 +388,7 @@ impl Game<'_> {
         }
     }
 
-    pub(in crate::game) fn active_perf_view(&self) -> super::super::levels::EntityCountView<'_> {
+    fn active_perf_view(&self) -> super::super::levels::EntityCountView<'_> {
         super::super::levels::entity_count_view!(
             self,
             &self.creatures.projectiles,
@@ -315,29 +402,21 @@ impl Game<'_> {
         self.active_perf_view().total()
     }
 
-    pub(in crate::game) fn perf_players(&self) -> u32 {
-        let home = self.lan.as_ref().map_or(0, |h| {
-            h.hub
-                .guests
-                .iter()
-                .filter(|g| g.participates_online())
-                .count()
-        });
-        (home + self.away_status_players().count()) as u32
-    }
-
-    /// The main thread owns only part of each level while regions are resident.
+    /// Health samples count every typed family using lengths only.
     pub(in crate::game) fn perf_world_counts(&self) -> WorldCounts {
-        let (mut chunks, mut entities) = self.resident_totals(self.dim);
-        chunks += self.world.chunks.len();
-        entities += self.perf_entity_count();
-        for (dim, world, view) in self.levels.parked_perf_views() {
-            let (away_chunks, away_entities) = self.resident_totals(dim);
-            chunks += world.chunks.len() + away_chunks;
-            entities += view.total() + away_entities;
+        let (mut chunks, mut entities) = (self.world.chunks.len(), self.perf_entity_count());
+        for (_, world, view) in self.levels.parked_perf_views() {
+            chunks += world.chunks.len();
+            entities += view.total();
         }
         WorldCounts {
-            players: self.perf_players(),
+            players: self.lan.as_ref().map_or(0, |h| {
+                h.hub
+                    .guests
+                    .iter()
+                    .filter(|g| g.participates_online())
+                    .count() as u32
+            }),
             chunks: chunks as u32,
             entities: entities as u32,
         }
@@ -352,19 +431,10 @@ impl Game<'_> {
             for entity in world.block_entities.values() {
                 *block_entities.entry(entity.id().to_owned()).or_default() += 1;
             }
-            let (away_chunks, _) = self.resident_totals(dim);
-            let mut entities = BTreeMap::<String, u32>::from_iter(view.registry_counts());
-            if let Some(set) = self.regions.resident.get(&dim) {
-                for slot in &set.games {
-                    for (id, count) in &slot.entity_types {
-                        *entities.entry(id.clone()).or_default() += count;
-                    }
-                }
-            }
             LevelCounts {
                 dimension: dim.id().to_owned(),
-                chunks: (world.chunks.len() + away_chunks) as u32,
-                entities: entities.into_iter().collect(),
+                chunks: world.chunks.len() as u32,
+                entities: view.registry_counts(),
                 block_entities: block_entities.into_iter().collect(),
             }
         };
@@ -480,6 +550,60 @@ impl Game<'_> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn report_words_pick_the_window_and_the_samples() {
+        let record = |seconds, samples| {
+            Ok(Command::Record {
+                seconds,
+                samples,
+                timeline: false,
+            })
+        };
+        assert_eq!(parse(&[]), record(60, true));
+        assert_eq!(parse(&["120"]), record(120, true));
+        assert_eq!(parse(&["--no-samples", "30"]), record(30, false));
+        assert_eq!(parse(&["30", "--no-samples"]), record(30, false));
+        assert_eq!(parse(&["--profile"]), record(60, true));
+        assert_eq!(
+            parse(&["--timeline", "10"]),
+            Ok(Command::Record {
+                seconds: 10,
+                samples: true,
+                timeline: true
+            })
+        );
+        assert_eq!(parse(&["stop"]), Ok(Command::Stop));
+        assert_eq!(parse(&["status", "--no-samples"]), Ok(Command::Status));
+        for bad in [
+            &["0"][..],
+            &["601"],
+            &["abc"],
+            &["--fast"],
+            &["30", "60"],
+            &["stop", "5"],
+        ] {
+            assert_eq!(parse(bad), Err(()), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn trace_words_pick_a_timeline_only_window() {
+        let trace = |seconds| {
+            Ok(Command::Record {
+                seconds,
+                samples: false,
+                timeline: true,
+            })
+        };
+        assert_eq!(parse_trace(&[]), trace(30));
+        assert_eq!(parse_trace(&["45"]), trace(45));
+        assert_eq!(parse_trace(&["600"]), trace(600));
+        assert_eq!(parse_trace(&["stop"]), Ok(Command::Stop));
+        for bad in [&["0"][..], &["601"], &["x"], &["10", "20"], &["stop", "1"]] {
+            assert_eq!(parse_trace(bad), Err(()), "{bad:?}");
+        }
+    }
+
     /// One tick in four has its mobs timed one by one, starting with the first.
     #[test]
     fn one_tick_in_four_is_sampled() {
@@ -512,27 +636,50 @@ mod tests {
         assert!(mob_ns > 0.0 && mob_ns < 50_000.0, "{mob_ns}");
     }
 
-    fn server_game<'a>(
-        root: &Path,
-        resources: &'a mut Option<std::sync::Arc<crate::game::Resources>>,
-    ) -> Game<'a> {
-        crate::game::game_tests::tests::loaded_game(
-            resources,
-            root.to_path_buf(),
-            crate::game::execution_role::ExecutionRole::IntegratedServer,
+    fn server_game(root: &Path) -> Game<'static> {
+        use super::super::super::{Audio, Options, Progress, Settings, load_resources};
+        let settings = Settings::default();
+        let loaded = load_resources(
+            horizon_assets::resource_source::ResourceRoot::directory(root.to_path_buf()),
+            Vec::new(),
+            None,
+            root,
+            &settings,
+            Instant::now(),
+            false,
+            super::super::super::execution_role::ExecutionRole::IntegratedServer,
+            &Progress::new(),
+            &mut |_, _| unreachable!(),
         )
+        .unwrap();
+        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
+        options.resources = root.to_path_buf();
+        options.execution_role =
+            super::super::super::execution_role::ExecutionRole::IntegratedServer;
+        let resources = Box::leak(Box::new(loaded.resources));
+        Game::new(
+            resources,
+            loaded.pack,
+            loaded.gui.unwrap(),
+            options,
+            settings,
+            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
+                root.to_path_buf(),
+            )),
+            None,
+        )
+        .unwrap()
     }
 
     /// A server that holds a seed, a world name, a player's name, a named mob and a sign writes a capture with none of them.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn a_capture_of_a_server_with_names_text_and_a_seed_holds_none_of_them() {
         use horizon_client::containers::BlockEntity;
         use horizon_client::signs::{SignData, SignText};
         use std::io::Read;
         let root = PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-        let mut resources = None;
-        let mut game = server_game(&root, &mut resources);
+        let mut game = server_game(&root);
         game.level.name = "SecretWorldName".into();
         game.level.seed = 8_675_309;
         game.options.player_name = Some("SteveSecret".into());
@@ -577,7 +724,7 @@ mod tests {
                 spans: vec![spans::Span {
                     name: "tick",
                     ms: 10.0,
-                    cpu_ms: Some(9.0),
+                    cpu_ms: 9.0,
                     depth: 0,
                 }],
             };

@@ -1,4 +1,4 @@
-//! Shears and entity parts (NeoForge's `IShearable`, arismoko/horizon#3351): a player's shears and a dispenser's
+//! Shears and entity parts (NeoForge's `IShearable`, #3351): a player's shears and a dispenser's
 //! ask the mob's entity parts first (`EntityPart::is_shearable`), and a part that says yes
 //! shears it (`EntityPart::on_sheared`) in place of the species' own shearing.
 use super::api_values::{TryIntoApi, TryIntoEngine};
@@ -80,9 +80,7 @@ impl Game<'_> {
             let Ok(stack) = drop.try_into_engine(self.items()) else {
                 continue;
             };
-            let Some((id, _)) = self.spawn_at_location(at, 1.0, stack) else {
-                continue;
-            };
+            self.spawn_at_location(at, 1.0, stack);
             let Some(i) = index else { continue };
             let r = &mut self.mobs[i].random;
             let push = [
@@ -90,7 +88,7 @@ impl Game<'_> {
                 f64::from(r.next_float() * 0.05),
                 f64::from((r.next_float() - r.next_float()) * 0.1),
             ];
-            if let Some(item) = self.dropped_item_mut(id) {
+            if let Some(item) = self.just_spawned_item() {
                 let v = item.velocity;
                 item.velocity = Vec3::new(v.x + push[0], v.y + push[1], v.z + push[2]);
             }
@@ -102,8 +100,7 @@ impl Game<'_> {
     /// `Bogged`), and a shearable mob fires `player_shear_entity`. `Some(consumed)` ends the
     /// interaction: a part's refusal (false), the hook's cancel or a part's shearing (true);
     /// none leaves the shearing to the species' own interaction.
-    pub(super) fn player_shear(&mut self, index_slot: &mut usize) -> Option<bool> {
-        let mut index = *index_slot;
+    pub(super) fn player_shear(&mut self, index: usize) -> Option<bool> {
         let shears = self.held().cloned()?;
         let player = self.native_acting_player();
         let part = self.part_shearable(index, player, &shears);
@@ -126,19 +123,6 @@ impl Game<'_> {
             let off_hand = self.hand == Hand::Off;
             self.native_player_shear_entity(uuid, &name, id as i32, off_hand, &mut cancel);
             if cancel {
-                return Some(true);
-            }
-            // The hook had `&mut self`: find the mob again by id; a mob a mod
-            // removed, or shears it swapped, ends the interaction.
-            let Some(now) = self.mobs.iter().position(|m| m.id == id && !m.removed) else {
-                return Some(true);
-            };
-            index = now;
-            *index_slot = now;
-            let same = self
-                .held()
-                .is_some_and(|h| h.item == shears.item && h.count == shears.count);
-            if !same {
                 return Some(true);
             }
         }
@@ -209,7 +193,7 @@ mod tests {
     /// A dispenser's shears ask the mob's entity parts: a cow whose part says yes drops what
     /// the part returns, and a woolly sheep whose part says no keeps its wool.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES and an isolated process for native mods"]
     fn entity_parts_decide_and_perform_a_dispensers_shearing() {
         use super::super::native_entity_refs::tests::{run_fresh_cases, with_game};
         if run_fresh_cases(

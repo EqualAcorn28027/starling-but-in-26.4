@@ -24,10 +24,6 @@ impl Game<'_> {
             .font
             .split_formatted(&text.resolved(), width as f32)
     }
-
-    pub(in crate::game) fn language_right_to_left(&self) -> bool {
-        horizon_client::lang::bidirectional()
-    }
 }
 
 #[cfg(test)]
@@ -36,7 +32,7 @@ mod tests {
     use crate::game::api_values::TryIntoEngine;
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn plain_text_reads_resolve_current_language_arguments_keys_and_siblings() {
         crate::game::native_entity_refs::tests::with_game(|game| {
             let key = mod_api::Text::new(mod_api::text::TextContent::Keybind(
@@ -51,7 +47,6 @@ mod tests {
                 .push(mod_api::Text::translate("test.tail", vec![]));
             text.children.push(sibling);
             let host: &dyn mod_api::ClientHost = game;
-            let server_host: &dyn mod_api::ServerHost = game;
             for (space, tail, expected) in [
                 ("Space", "tail", "Space / Cake + tail"),
                 ("Espace", "fin", "Espace / Cake + fin"),
@@ -65,41 +60,25 @@ mod tests {
                             ("test.tail".into(), tail.into()),
                         ],
                     ),
-                    || {
-                        assert_eq!(host.text_string(&text).unwrap(), expected);
-                        assert_eq!(server_host.text_string(&text).unwrap(), expected);
-                    },
+                    || assert_eq!(host.text_string(&text).unwrap(), expected),
                 );
             }
             assert_eq!(
                 host.text_string(&mod_api::Text::literal("§aX")).unwrap(),
                 "§aX"
             );
-            assert_eq!(
-                server_host
-                    .text_string(&mod_api::Text::literal("§aX"))
-                    .unwrap(),
-                "§aX"
-            );
             assert_eq!(host.text_string(&mod_api::Text::literal("")).unwrap(), "");
-            assert_eq!(
-                server_host
-                    .text_string(&mod_api::Text::literal(""))
-                    .unwrap(),
-                ""
-            );
             let fallback = mod_api::Text::new(mod_api::text::TextContent::Translatable {
                 key: "test.missing.plain".into(),
                 fallback: Some("Fallback %s".into()),
                 arguments: vec![mod_api::Text::literal("X")],
             });
             assert_eq!(host.text_string(&fallback).unwrap(), "Fallback X");
-            assert_eq!(server_host.text_string(&fallback).unwrap(), "Fallback X");
         });
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn styled_text_reads_use_live_font_language_and_wrapping_outside_drawing() {
         crate::game::native_entity_refs::tests::with_game(|game| {
             let mut text = mod_api::Text::literal("AA AA");
@@ -193,34 +172,6 @@ mod tests {
                     .len(),
                 1
             );
-        });
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn the_active_languages_direction_reads_outside_a_world() {
-        struct RtlPack;
-        impl horizon_client::lang::ResourceSource for RtlPack {
-            fn read(&self, path: &str) -> Option<Vec<u8>> {
-                (path == "pack.mcmeta").then(|| {
-                    br#"{"language":{"ar_sa":{"name":"Arabic","region":"Saudi Arabia","bidirectional":true}}}"#
-                        .to_vec()
-                })
-            }
-        }
-
-        crate::game::native_entity_refs::tests::with_game(|game| {
-            assert!(game.remote.is_none());
-            let host: &dyn mod_api::ClientHost = game;
-            let _ltr = horizon_client::lang::isolate_publication(
-                horizon_client::lang::Language::of("en_us", []),
-            );
-            assert!(!host.language_right_to_left());
-
-            let _rtl = horizon_client::lang::isolate_publication(
-                horizon_client::lang::Language::load(&[&RtlPack], "ar_sa"),
-            );
-            assert!(host.language_right_to_left());
         });
     }
 }

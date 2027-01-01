@@ -30,7 +30,7 @@ fn snapshot(
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn saved_placement_respawn_removal_and_reconnect_publish_player_rows() {
     with_guests(|game| {
         game.world_root = game.save.root.clone();
@@ -97,7 +97,7 @@ fn saved_placement_respawn_removal_and_reconnect_publish_player_rows() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn first_stores_bind_once_and_guest_turns_preserve_the_registration() {
     with_guests(|game| {
         game.options.dedicated = Some(Vec::new());
@@ -137,7 +137,7 @@ fn first_stores_bind_once_and_guest_turns_preserve_the_registration() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn travel_moves_rows_before_guest_callbacks_and_keeps_captured_values() {
     with_guests(|game| {
         game.options.dedicated = Some(Vec::new());
@@ -176,7 +176,7 @@ fn travel_moves_rows_before_guest_callbacks_and_keeps_captured_values() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn queued_level_teleport_moves_the_player_row_and_later_writes_stay_in_the_destination() {
     with_guests(|game| {
         game.options.dedicated = Some(Vec::new());
@@ -188,11 +188,9 @@ fn queued_level_teleport_moves_the_player_row_and_later_writes_stay_in_the_desti
             .push(crate::game::server_travel::LevelTeleport {
                 conn: 12,
                 dim: Dim::Nether,
-                from: None,
                 at: [8.5, 70.0, 8.5],
                 rotation: None,
                 vehicle: None,
-                hurt: None,
             });
         game.run_level_teleports();
         assert!(snapshot(game, Dim::Overworld).is_empty());

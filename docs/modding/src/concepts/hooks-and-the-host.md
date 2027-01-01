@@ -25,9 +25,7 @@ A hook with no receiver gets no `Host`.
 
 ## Explosion membership
 
-`explosion_detonate` version 3 gives listeners the priming player's UUID in
-`tnt_owner` for TNT with a known player owner. All other blasts pass `None`.
-The event exposes mutable `blocks` and `entities` lists
+`explosion_detonate` version 2 exposes mutable `blocks` and `entities` lists
 before an explosion applies its effects. The initial entity query excludes the
 exploding source. Remove entries to spare them, or add live handles to make them
 eligible; additions still obey normal distance, exposure and immunity checks.
@@ -40,17 +38,6 @@ earlier separate passes, while frames and other decorations run last in storage
 order. Block positions are shuffled before destruction. An empty entity list
 spares direct entity effects, not indirect consequences of destroying support
 blocks. With no subscriber the game does not build a target list.
-
-## Server level lifetime
-
-Keep per-level state from `level_load` until `level_unload`. Once opened, the Overworld, Nether and
-End stay open until the server stops or the level is explicitly reset. When the last player leaves,
-unticketed chunks can unload, but a return does not fire another `level_load` or restart the level's
-random stream. Use `chunk_unload` to release per-chunk state.
-
-For level hooks and `LevelRef` random access, use this rule in place of the 300-tick limit in the
-hook notes: **only extra levels close for idleness**, never the Nether or End. For the difference
-between an idle close and an explicit unload, see [runtime levels](../how-to/world/runtime-levels.md).
 
 ## Saving and game events
 
@@ -90,23 +77,13 @@ impl Hooks for Override {
 }
 ```
 
-`priority` is an `i32`, 0 when omitted; mods of equal priority keep dependency order. Each hook's order is fixed once, when the mods are
+`priority` is an `i32`, 0 when omitted; mods of equal priority keep dependency order, as `[[inject]]`
+priorities do ([Injections](injections.md#ordering)). Each hook's order is fixed once, when the mods are
 installed. Every cancellable hook's event has a `cancelled` field: a mod without `receive_cancelled` always sees
 `false`, since it is not called once the event is cancelled. A mod that receives cancelled events and sets it back to
 `false` lets the game's behaviour run, and the mods after it are told again. An event the game hands over already
 cancelled reaches only mods that receive cancelled events. `receive_cancelled` on a hook without a cancel does not
 compile, and `#[listener]` is for a mod's hooks only: a part is called for its own thing, in no order.
-
-A mod that records what happened (a block log, an audit) listens last, `#[listener(priority = i32::MIN)]`, without
-`receive_cancelled`: it is then told only of what every other mod let through, with their rewrites made, such as the
-chat line `server_chat` sends or the lines `sign_changed` writes. A moment after the change, where one exists, is
-safer still: `block_changed_by` for blocks, `armor_stand_manipulated` for an armor stand's items, `player_leaving` for
-a player who is still in the world.
-
-A mod's bulk edit (`edit_blocks`) is heard once it is done, one `block_changed_by` per change in the order the
-changes were written: a position written twice is heard twice, and the second change's `old` is the first one's `new`.
-Only the edit's final blocks can be read then (the host reads the world as it is), so a log keeps the states the events
-carry rather than reading back intermediate ones.
 
 Native and wasm mods use the same listener ordering and cancellation rules. Wasm subscription records carry the hook name, signed priority, and receive-cancelled flag through the shared-memory Wire boundary at load time. The event's `cancelled` field crosses with its other writable fields.
 
@@ -136,8 +113,6 @@ the return value; a collection hook's list is a field (`event.lines`). One event
 sees the changes before it. To exercise dispatch behavior, use the hook's dispatch function
 ([Testing a mod](testing.md)).
 
-To change a hit by a factor rather than an amount, call `event.container.scale_original(factor)`. It multiplies the original and the new damage, leaves the reductions already taken alone, and returns `Err(ScaleRefusal::NotFinite)` or `Err(ScaleRefusal::Negative)` for a factor it refuses, with nothing changed.
-
 The generator validates edited stack-list outputs inside each listener's owning scope. A refused stack
 output retains the immediately preceding accepted value, not the event's initial value. Scalar
 outputs and cancellation still commit; later listeners see the accepted stacks and run independently
@@ -145,42 +120,20 @@ under the usual cancellation rules. Each refused output logs one warning naming 
 output and conversion error. This policy is identical for native and wasm listeners.
 
 Hook methods take `&self` and require `Send + Sync`. The process-wide mod list is installed once, like mixin module statics. One mod instance serves both
-the window's game and the server-thread game, so two hooks of the same mod can run at the same time, and a
-`thread_local!` holds another value on each thread. A hook can also fire again inside
-the same mod: for example, `LevelRef::set_block` fires `block_changed`, so hold no lock across a host call that can
-fire a hook of yours. Mods keep mutable
+the window's game and the server-thread game. A hook can also fire again inside
+the same mod: for example, `LevelRef::set_block` fires `block_changed`. Mods keep mutable
 state with interior mutability so these calls can share the instance safely. Data-load
 hooks can run on any loading thread; item default changes must be identical on every side.
-
-A few hooks do not run on the thread that ticks the world, and their docs say so. The mesher asks the
-`SectionGeometry`, colour resolver and tint source a mod registers (`add_section_geometry`, `register_color_resolvers`,
-`register_block_tint_sources`) on its worker threads, and a `SkinProcessor` (`register_skin_processors`) runs on the
-skin download workers. The worldgen Part methods (`alter_ground`, `mirror`, `rotate`,
-`on_tree_grow`) run on the worldgen worker threads as well as the server thread, and `block_entity_update_tag` runs on
-another thread for a saved chunk sent past the view distance. These get no `Host` that writes, or none at all, so
-keep no mutable state in them that another thread could reach. The worldgen Part methods' `WorldgenHost` reads the
-server's registries, mod settings, `state_with_property` and `block_in_tag` (`BlockState.is(TagKey)` over the merged
-block tags of its last resource load, the ones `LevelHost::block_in_tag` reads), so a plant's `may_place_on_v2` can
-pick its ground by tag as vanilla's plants do.
 
 `Hooks` contains global hooks. Scoped hooks belong to `BlockPart`, `BlockEntityPart`,
 `ItemPart`, `MenuPart` or `FluidPart` and run for the registered object.
 
 ## Level hosts
 
-`Host` itself has the registry lookups that need no level: `block_state_id(name)`, `block_state_string(state)`,
-`block_state_default(block)`, and `block_state_nbt(state)` with `block_state_from_nbt(&nbt)`, which write and read a
-state's saved NBT (`Name` and `Properties`, or a chunk palette's `id`/`properties`, read tolerantly as vanilla's
-reader is: missing properties default and unknown ones are ignored).
-
 Level hooks use access-specific hosts rather than `Host`. `LevelHost` provides
 `block_state` through `LevelAccess::block_state`, client-side detection and
 `state_with_property`. `state_string(state)` serializes the full name and properties, or returns `None`
-for an unknown state; `min_y()` and `height()` read the level's build range. `state_block(state)` and
-`state_property(state, key)` are the same registry lookup split into its two cheap parts: the block a
-state belongs to, and one of its properties (a machine's `facing`), without serializing the whole
-state string first — useful from a hook that only gets a `LevelHost` (`block_signal`,
-`is_signal_source`) and wants to answer from its own blockstate. It also reads light and loaded state, through the game's own queries:
+for an unknown state; `min_y()` and `height()` read the level's build range. It also reads light and loaded state, through the game's own queries:
 `brightness(LightLayer::Block | Sky, pos)` (`getBrightness`, the stored 0 to 15),
 `raw_brightness(pos, sky_darken)` (`getRawBrightness`, which `CropBlock.randomTick` asks with 0)
 and `is_loaded(pos)` (`Level.isLoaded`: inside the build height and in a loaded chunk),
@@ -200,25 +153,12 @@ load or reload, and `ClientPacketReceived { integrated_server }` for a client's 
 integrated client, whose server already updated the shared static data. Installing client tags
 announces the bound defaults; it does not rebind those defaults.
 
-`LevelHost` also carries redstone signal reads (`try_signal`, `try_direct_signal`, `try_direct_signal_to`, `try_best_neighbor_signal`, `try_has_neighbor_signal`) and `collision_shape(pos)`. The existing `LevelTicksHost` signal methods keep their non-optional results. Each `try_` signal read returns `Option`: `Some` on hosts that carry the simulation's ticks (placement, survival, tick, and shape-update hooks) and `None` where the callback's level has no signal view. `collision_shape(pos)` returns the block-local collision boxes at `pos` (empty for no collision; `None` for unloaded positions or outside the build height, without loading a chunk).
-
 `LevelHost` has no random access: a draw from a read-only hook inside a level write would shift the level's random sequence away from vanilla's order. A hook that may draw is given a `LevelRandomHost`.
-`LevelRandomHost::with_random` draws from the level on the side running the hook.
-On the server it advances the same stream as `LevelRef::with_random`. On the client
-it advances the stream used by client effects and local sounds, even in single player.
-Client draws never advance the server's stream, so don't assume both sides draw the
-same value when predicting movement.
-
 `LevelRandomHost` provides vanilla's `Level.random` so
-mod draws come in vanilla's order. Damage listeners (`living_incoming_damage`, `living_damage_pre`, `living_damage_post`) can call `level.hit()` on their `LevelRandomHost` to borrow a `HitHost` with read-only live views of the victim (`HitHost::victim`) and causing entity (`HitHost::causing`) as `LivingView`s, plus read-only access to their attachments via `view.holder()` (writes refuse with `AttachmentError::ReadOnlyHolder`). On wasm, `level.hit()` returns `None`: live bodies cannot cross the guest boundary. `LevelTicksHost` adds scheduling through
+mod draws come in vanilla's order. `LevelTicksHost` adds scheduling through
 `schedule_block_tick` and `schedule_fluid_tick`, while
 `LevelWriteHost` adds random access, `set_block`, `set_block_property`, `play_sound` and
 `send_particles` and `level_event` (`levelEvent`, queued in order with the write's own events).
-In a native `BlockPart::tick_block` callback, call `level.game_time()` on the
-`LevelWriteHost` passed to the callback. It returns `Some(tick)` in game ticks
-since the world started, using the same clock as the scheduler. It returns
-`None` if a host has no level clock. This callback host read is native-only.
-
 Outside a write, a `LevelRef` plays level events, and their global form for every player on the server
 ([Playing level events](../how-to/world/level-events.md)).
 `set_block(pos, state, flags)` is `Level.setBlock` on a whole state, as `LevelRef::set_block` takes it: it
@@ -237,3 +177,9 @@ in `mod_api`. Raw GPU access is native-only, unstable and outside that API, in
 `mod_render::render` (`horizon-mod-render`). Replace its frame functions with native HEAD mixins compiled against the prebuilt game.
 `render_needs` collects requests; `world_drawn` runs before the hand and HUD, and
 `hand_drawn` runs after the hand, on the render thread. Use API draw contexts for API-typed drawing.
+
+## Hooks and injections
+
+A hook is not an injection point: an `[[inject]]` never runs inside a hook's dispatch. A `head` injection that
+cancels the game function which calls a hook keeps that hook from firing at all
+([Injections](injections.md)).

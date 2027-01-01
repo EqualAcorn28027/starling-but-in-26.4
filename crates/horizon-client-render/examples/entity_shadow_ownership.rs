@@ -67,9 +67,10 @@ fn fixture(window: Arc<Window>) -> Result<(), Box<dyn std::error::Error>> {
         panorama,
         None,
         None,
+        None,
         GraphicsApi::Vulkan,
         false,
-        (true, true),
+        true,
         &horizon_client_render::graphics::Graphics::default(),
         Default::default(),
         Default::default(),
@@ -141,9 +142,13 @@ fn fixture(window: Arc<Window>) -> Result<(), Box<dyn std::error::Error>> {
             let mut macros = horizon_shaders::Macros::standard();
             renderer.define_pack_macros(&mut macros);
             let (properties, _) = horizon_shaders::read_properties(&pack, &mut macros);
-            let mut post = renderer
-                .translate_pack(&pack, "", &properties, &macros)
-                .unwrap();
+            let mut post = horizon_shaders::load_post(
+                &pack,
+                "",
+                &properties,
+                &macros,
+                &renderer.pack_inputs(),
+            );
             if name == "failed-translation" {
                 assert!(post.shadow_entities.is_none());
                 assert!(post.notes.iter().any(|note| note.contains("skipped")));

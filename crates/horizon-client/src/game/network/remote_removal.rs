@@ -19,8 +19,8 @@ impl Game<'_> {
             }
         };
         if let Some(r) = &self.remote {
-            for seat in r.passenger_vehicles.values() {
-                include(seat.vehicle);
+            for &id in r.passenger_vehicles.values() {
+                include(id);
             }
         }
         // Shared/server riding paths can also set these links without a
@@ -70,10 +70,12 @@ impl Game<'_> {
                 r.glowing.remove(&id);
                 r.entities.remove(&id);
                 r.passenger_vehicles.remove(&(id as u32));
-                r.forget_interpolation(id);
+                r.lerps.remove(&id);
                 r.cart_lerps.remove(&id);
+                r.stepped.remove(&id);
                 r.head_lerps.remove(&id);
                 r.pending_items.remove(&id);
+                r.names.remove(&id);
             }
         }
         let keep = |id: u32| {
@@ -90,7 +92,7 @@ impl Game<'_> {
         self.tnts.retain(|t| keep(t.id));
         let mut camera_removed = false;
         if let Some(r) = self.remote.as_mut() {
-            r.passenger_vehicles.retain(|_, seat| keep(seat.vehicle));
+            r.passenger_vehicles.retain(|_, v| keep(*v));
             if r.camera.is_some_and(|id| removed.contains(&(id as u32))) {
                 r.camera = None;
                 camera_removed = true;
@@ -107,7 +109,7 @@ impl Game<'_> {
 #[cfg(test)]
 mod tests {
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn remove_entities_detaches_only_removed_vehicles() {
         use crate::game::{
             Audio, Game, Options, Progress, Settings, execution_role::ExecutionRole, load_resources,
@@ -191,15 +193,12 @@ mod tests {
         assert_eq!(game.mobs[0].extra.mount, Some(41));
         assert!(game.mobs[0].extra.passenger);
         assert_eq!(r.passenger_vehicles.get(&42), None);
-        assert_eq!(
-            r.passenger_vehicles.get(&43).map(|seat| seat.vehicle),
-            Some(41)
-        );
+        assert_eq!(r.passenger_vehicles.get(&43), Some(&41));
         assert_eq!(game.falling.iter().map(|e| e.id).collect::<Vec<_>>(), [45]);
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES and scratch homes/cwd"]
     fn add_entity_replaces_falling_block_without_removing_other_ids() {
         use crate::game::{
             Audio, Game, Options, Progress, Settings, execution_role::ExecutionRole, load_resources,
@@ -289,7 +288,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES and scratch homes/cwd"]
     fn remove_entities_filters_mixed_entity_lists() {
         use crate::game::{
             Audio, Game, Options, Progress, Settings, execution_role::ExecutionRole, load_resources,
@@ -356,7 +355,7 @@ mod tests {
                     (0.0, 0.0),
                 ));
             } else {
-                game.spawn_entity(id, u128::from(id as u32), kind, [0.0, 64.0, 0.0], [0.0; 3]);
+                game.spawn_entity(id, kind, [0.0, 64.0, 0.0], [0.0; 3]);
             }
         }
         for id in [49, 50] {

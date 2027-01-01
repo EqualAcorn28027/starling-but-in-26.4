@@ -27,6 +27,19 @@ impl Resources {
             .get()
             .expect("world resources joined before entry")
     }
+    /// Whether the world's resources (items, mobs...) have loaded: menus show before they do.
+    pub(super) fn rest_ready(&self) -> bool {
+        self.rest.get().is_some()
+    }
+    pub(super) fn kinetics(&self) -> &horizon_client::kinetics::KineticTable {
+        &self.rest().kinetics
+    }
+    pub(super) fn create_recipes(&self) -> &kinetic_machines::Recipes {
+        &self.rest().create_recipes
+    }
+    pub(super) fn basin_recipes(&self) -> &basins::BasinRecipes {
+        &self.rest().basin_recipes
+    }
     pub(super) fn facts(&self) -> &BlockFacts {
         &self.core.facts
     }
@@ -135,6 +148,11 @@ pub struct UiResources {
     pub panorama: Arc<horizon_client::gfx::panorama::Faces>,
     /// The title screen's splashes (`horizon_client::splashes::pool`).
     pub splashes: Arc<str>,
+    /// Starling: what it was read from, the packs over the game's own, whose sprites' nine-slice
+    /// metadata and translations the title takes with it (`StartupMenu::set_root`). The loader
+    /// names only the game's own folder, and a 20 x 20 pack button nine-sliced as vanilla's
+    /// 200 x 20 one stretched its ends tenfold. None where it was read from no source.
+    pub source: Option<horizon_assets::resource_source::ResourceSource>,
 }
 
 impl Game<'_> {
@@ -142,14 +160,6 @@ impl Game<'_> {
     pub(crate) fn new_title(&self, saves: PathBuf) -> Title {
         Title::new(saves, &self.options.resources, &self.gui.splashes)
     }
-}
-
-/// Whether the HUD atlas packs the mod image slot (`horizon/modimage`): whenever a client mod is
-/// loaded, native or wasm, since any of them can call `ClientHost::mod_image`, with no mixin and
-/// no opt-in (arismoko/horizon#4437). A game with no mod pays none of its 4 MiB. Read where the atlas is built:
-/// at the first load and on a resource reload.
-pub(in crate::game) fn mod_image_slot() -> bool {
-    !mod_api::__private::mods().is_empty()
 }
 
 impl UiResources {
@@ -164,7 +174,7 @@ impl UiResources {
                     horizon_client::gfx::panorama::Faces::load(root, root)
                 })
             });
-            let mod_image = mod_image_slot();
+            let mod_image = horizon_client_render::render_slots::world_drawn_hooked();
             let atlas = startup::time("ui.atlas", || {
                 HudAtlas::build_over_with_image(root, root, mod_image)
             });
@@ -174,6 +184,7 @@ impl UiResources {
             Ok(Self {
                 atlas: atlas?,
                 panorama: Arc::new(panorama),
+                source: Some(root.clone()),
                 splashes: Arc::from(""),
             })
         })
@@ -194,22 +205,13 @@ impl UiResources {
         Ok(Self {
             atlas: HudAtlas::fonts(root)?,
             panorama: Arc::new(horizon_client::gfx::panorama::Faces::colour([0; 4])),
+            source: Some(root.clone()),
             splashes: Arc::from(""),
         })
     }
 }
 
 impl PackResources {
-    pub(super) fn environment_of(&self, level: &str) -> Option<&Environment> {
-        let environments = self.environments.as_ref()?;
-        match level {
-            "minecraft:overworld" => Some(&environments[0]),
-            "minecraft:the_nether" => Some(&environments[1]),
-            "minecraft:the_end" => Some(&environments[2]),
-            _ => None,
-        }
-    }
-
     /// Everything a pack overlay at `root` provides, over `assets` and `render`
     /// loaded from it.
     pub(super) fn load(
@@ -248,8 +250,6 @@ impl PackResources {
             item_renderer,
             biomes,
             light,
-            item_data.defaults(),
-            true,
         ))
     }
     /// The workers' context over `biomes`: this pack's own when `biomes` is
@@ -266,14 +266,10 @@ impl PackResources {
             biomes,
             light: old.light.clone(),
             hidden_states: old.hidden_states.clone(),
-            part_tables: old.part_tables.clone(),
         })
     }
     /// The pack tables over their parts, which `load_resources` builds on
-    /// separate workers. Without `draws` (a dedicated server) the packs'
-    /// Polytone particles and post effects, which only a client's frames and
-    /// particle spawns read, are left unread.
-    #[allow(clippy::too_many_arguments)]
+    /// separate workers.
     pub(super) fn assemble(
         root: &horizon_assets::resource_source::ResourceRoot,
         assets: Arc<Assets>,
@@ -282,18 +278,13 @@ impl PackResources {
         item_renderer: horizon_client::item_render::ItemRenderer,
         biomes: Arc<Biomes>,
         light: Arc<LightTables>,
-        item_defaults: &horizon_world::item_defaults::ItemDefaults,
-        draws: bool,
     ) -> Self {
         // These pack-local resources do not depend on one another. Decode the
         // images and language map together so a custom-sky pack cannot put all
         // of the pack assembly on the critical path behind its own files.
         let (names, clouds, forcefield, custom_sky, environments, polytone_particles) =
             std::thread::scope(|scope| {
-                let names = named_scope(scope, "pack.names", || {
-                    Names::load(root.source())
-                        .with_item_defaults(item_defaults.entries(), assets.registry.block_names())
-                });
+                let names = named_scope(scope, "pack.names", || Names::load(root.source()));
                 let clouds = named_scope(scope, "pack.clouds", || load_clouds(root.source()));
                 let forcefield =
                     named_scope(scope, "pack.forcefield", || load_forcefield(root.source()));
@@ -302,10 +293,8 @@ impl PackResources {
                 });
                 let environments =
                     named_scope(scope, "pack.environments", || pack_environments(root));
-                let particles = draws.then(|| {
-                    named_scope(scope, "pack.particles", || {
-                        pack_particles(root, assets.registry)
-                    })
+                let particles = named_scope(scope, "pack.particles", || {
+                    pack_particles(root, assets.registry)
                 });
                 (
                     names.join().unwrap(),
@@ -313,20 +302,16 @@ impl PackResources {
                     forcefield.join().unwrap(),
                     custom_sky.join().unwrap(),
                     environments.join().unwrap(),
-                    particles.and_then(|particles| particles.join().unwrap()),
+                    particles.join().unwrap(),
                 )
             });
-        let polytone_post = draws
-            .then(|| {
-                horizon_client::polytone_post::PolytonePost::read(
-                    root.source(),
-                    horizon_client::packs::polytone_configs(
-                        &horizon_client::packs::Source::Opened(root.source().clone()),
-                    ),
-                )
-            })
-            .flatten()
-            .map(Arc::new);
+        let polytone_post = horizon_client::polytone_post::PolytonePost::read(
+            root.source(),
+            horizon_client::packs::polytone_configs(&horizon_client::packs::Source::Opened(
+                root.source().clone(),
+            )),
+        )
+        .map(Arc::new);
         Self {
             layer_names: Arc::new(horizon_client::block_sprites::texture_names(
                 &render.sprite_layers,
@@ -338,18 +323,11 @@ impl PackResources {
                 biomes,
                 light,
                 hidden_states: Arc::from([]),
-                part_tables: Default::default(),
             }),
             block_registries: native_block_states::block_registries(assets.registry),
             assets,
             render,
-            item_renderer: {
-                let renderer = Arc::new(item_renderer);
-                // The pack's own item models baked on a guest-stack worker, before they show in
-                // the world; a pack without models of its own leaves the renderer unshared.
-                let _ = renderer.start_bake_ahead();
-                renderer
-            },
+            item_renderer: Arc::new(item_renderer),
             source: root.source().clone(),
             data_source: root.data().clone(),
             data_changes: root.data_changes().clone(),
@@ -362,7 +340,6 @@ impl PackResources {
             polytone_particles,
             polytone_post,
             polytone_colors: Arc::new(read_colors(root)),
-            packs_override_leaves: root.packs_override_leaves(),
         }
     }
 }

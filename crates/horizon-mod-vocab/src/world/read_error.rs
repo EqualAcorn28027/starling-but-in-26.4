@@ -16,9 +16,3 @@ impl crate::NoBackend for LevelReadError {
         Self::Unavailable
     }
 }
-
-impl crate::AccessRefusal for LevelReadError {
-    fn access_refused() -> Self {
-        Self::Unavailable
-    }
-}

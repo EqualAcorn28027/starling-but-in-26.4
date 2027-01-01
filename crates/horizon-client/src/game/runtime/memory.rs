@@ -28,12 +28,6 @@ fn mb_signed(bytes: i64) -> f64 {
     (bytes as f64 / MB * 10.0).round() / 10.0
 }
 
-fn heap_tag_rows(tags: Vec<(&str, isize)>) -> Vec<(String, f64)> {
-    tags.into_iter()
-        .map(|(tag, bytes)| (tag.to_owned(), mb(bytes)))
-        .collect()
-}
-
 fn vec_bytes<T>(v: &Vec<T>) -> usize {
     v.capacity() * size_of::<T>()
 }
@@ -66,9 +60,6 @@ struct Columns {
     blocks_mb: f64,
     biomes_mb: f64,
     light_mb: f64,
-    /// `light_mb` as `DataLayer`s, the form before rows.
-    light_as_layers_mb: f64,
-    packed_block_sections: usize,
     heightmaps_mb: f64,
     section_records_mb: f64,
     column_records_mb: f64,
@@ -88,8 +79,6 @@ impl Columns {
             blocks_mb: mb(c.block_bytes),
             biomes_mb: mb(c.biome_bytes),
             light_mb: mb(c.light_bytes),
-            light_as_layers_mb: mb(c.light_layer_bytes),
-            packed_block_sections: c.packed_block_sections,
             heightmaps_mb: mb(c.heightmap_bytes),
             section_records_mb: mb(c.section_record_bytes),
             column_records_mb: mb(c.column_bytes),
@@ -238,20 +227,9 @@ struct Allocator {
     live_heap_mb: Option<f64>,
     commit_mb: f64,
     peak_commit_mb: f64,
-    /// Committed minus the pages in use: committed memory no page holds, and any huge block.
+    /// Committed minus the pages in use.
     #[serde(skip_serializing_if = "Option::is_none")]
     overhead_mb: Option<f64>,
-    /// The arenas' address space and commit: what a render distance cycle leaves behind, in the
-    /// one figure that matches a memory map of the process.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    arena_reserved_mb: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    arena_committed_mb: Option<f64>,
-    /// Given back to the OS since the start, cumulative.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    purged_mb: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    arenas: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -267,8 +245,6 @@ struct Gpu {
     allocated_mb: f64,
     reserved_mb: f64,
     by_label_mb: Vec<(String, f64)>,
-    /// Blocks of device memory, largest first: size, bytes used, largest allocations.
-    blocks: Vec<(f64, f64, Vec<String>)>,
 }
 
 #[derive(Serialize)]
@@ -328,50 +304,13 @@ pub(super) struct MemoryReport {
     generation_queue: Option<Queue>,
     far_tiles: Option<FarTiles>,
     renderer: Option<Renderer>,
-    /// The warm tier of block words (horizon-core `paletted/warm.rs`) and the sweep that fills it
-    /// (`terrain_tiers`).
-    terrain_storage: Value,
     /// A build with the `alloc-census` feature: the live heap by the
     /// startup step, span or pool job that allocated it, else its thread.
     heap_by_tag_mb: Option<Vec<(String, f64)>>,
-    /// A build with the `heap-owner` feature: mimalloc's heaps, the thread that made each, and
-    /// the pages big enough to be one object.
-    heaps: Option<Heaps>,
-    /// The shared job pool's workers (`horizon_threads::jobs`): each holds a stack, an allocator heap and
-    /// its sources' buffers while it runs.
-    job_pool: JobPool,
     /// The columns, generation, entities, players, chunk send caches, queues, renderer CPU data and far tiles together.
     named_mb: f64,
     /// Resident memory minus `named_mb`: what no census reaches (it can be negative where the parts overlap).
     unattributed_mb: Option<f64>,
-}
-
-#[derive(Serialize)]
-struct JobPool {
-    max: usize,
-    target: usize,
-    live: usize,
-    peak_live: usize,
-    sleeping: usize,
-    started: u64,
-    ended: u64,
-    busy_s: f64,
-}
-
-impl JobPool {
-    fn now() -> Self {
-        let s = horizon_threads::jobs::pool().stats();
-        Self {
-            max: s.max,
-            target: s.target,
-            live: s.live,
-            peak_live: s.peak_live,
-            sleeping: s.sleeping,
-            started: s.started,
-            ended: s.ended,
-            busy_s: (s.busy.as_secs_f64() * 1000.0).round() / 1000.0,
-        }
-    }
 }
 
 /// `resident - named` in megabytes, None without a resident size.
@@ -379,77 +318,7 @@ fn unattributed(resident: Option<u64>, named: usize) -> Option<f64> {
     resident.map(|r| mb_signed(r as i64 - named as i64))
 }
 
-/// mimalloc's heaps and their big pages, for a build with the `heap-owner` feature.
-#[derive(Serialize)]
-struct Heaps {
-    /// One row per thread that recorded itself: its name and the mimalloc identity its pages carry.
-    threads: Vec<ThreadRow>,
-    /// Pages of 8 MiB and up: where their blocks start, their bytes, and their owner.
-    big: Vec<BigPage>,
-    /// The same for pages no thread's queue holds: freed big pages not yet released.
-    abandoned: Vec<BigPage>,
-}
-
-#[derive(Serialize)]
-struct ThreadRow {
-    thread: String,
-    /// The mimalloc thread identity, as mimalloc writes it into the pages the thread owns.
-    id: String,
-}
-
-#[derive(Serialize)]
-struct BigPage {
-    at: String,
-    owner: String,
-    reserved_mb: f64,
-    committed_mb: f64,
-    /// Blocks in use in the page: one for a page that is a single object.
-    used_blocks: usize,
-    block_kb: usize,
-}
-
-/// The heaps as the report lists them: addresses in hex, so a memory map's regions and the
-/// report's pages can be lined up by eye and by script.
-fn heaps() -> Heaps {
-    let report = horizon_threads::heap_owner::report();
-    Heaps {
-        threads: report
-            .threads
-            .iter()
-            .map(|row| ThreadRow {
-                thread: row.thread.clone(),
-                id: format!("{:#x}", row.id),
-            })
-            .collect(),
-        big: report
-            .big
-            .iter()
-            .map(|area| BigPage {
-                at: format!("{:#x}", area.at),
-                owner: area.owner.clone(),
-                reserved_mb: mb(area.reserved),
-                committed_mb: mb(area.committed),
-                used_blocks: area.used,
-                block_kb: area.block_size / 1024,
-            })
-            .collect(),
-        abandoned: report
-            .abandoned
-            .iter()
-            .map(|area| BigPage {
-                at: format!("{:#x}", area.at),
-                owner: area.owner.clone(),
-                reserved_mb: mb(area.reserved),
-                committed_mb: mb(area.committed),
-                used_blocks: area.used,
-                block_kb: area.block_size / 1024,
-            })
-            .collect(),
-    }
-}
-
-/// `horizon-ctl memory`'s report as a capture's rows: `a.b` paths, `key[name]` for named
-/// lists and `blocks[index]` for GPU blocks in the report's order.
+/// `horizon-ctl memory`'s report as a capture's rows: `a.b` paths, `key[name]` for `[name, value]` lists.
 pub(super) fn flatten_report(report: &Value) -> Vec<(String, f64)> {
     let mut rows = Vec::new();
     flatten(String::new(), report, &mut rows);
@@ -470,27 +339,15 @@ fn flatten(path: String, value: &Value, rows: &mut Vec<(String, f64)>) {
             }
         }
         Value::Array(items) => {
-            for (index, item) in items.iter().enumerate() {
-                match item.as_array().map(Vec::as_slice) {
-                    Some([Value::String(name), count, rest @ ..]) => {
-                        rows.extend(count.as_f64().map(|n| (format!("{path}[{name}]"), n)));
-                        if let Some(mb) = rest.first().and_then(Value::as_f64) {
-                            rows.push((format!("{path}_mb[{name}]"), mb));
-                        }
-                    }
-                    Some([Value::Number(size), Value::Number(used), Value::Array(_)])
-                        if path == "renderer.gpu.blocks" =>
-                    {
-                        rows.extend(
-                            size.as_f64()
-                                .map(|n| (format!("{path}[{index}].size_mb"), n)),
-                        );
-                        rows.extend(
-                            used.as_f64()
-                                .map(|n| (format!("{path}[{index}].used_mb"), n)),
-                        );
-                    }
-                    _ => {}
+            for item in items {
+                let Some([Value::String(name), count, rest @ ..]) =
+                    item.as_array().map(Vec::as_slice)
+                else {
+                    continue;
+                };
+                rows.extend(count.as_f64().map(|n| (format!("{path}[{name}]"), n)));
+                if let Some(mb) = rest.first().and_then(Value::as_f64) {
+                    rows.push((format!("{path}_mb[{name}]"), mb));
                 }
             }
         }
@@ -690,7 +547,6 @@ impl Game<'_> {
     pub(super) fn memory_report(&self) -> MemoryReport {
         let (commit, peak_commit) = horizon_threads::allocator_commit();
         let live = horizon_threads::allocator_stats::live_bytes();
-        let arenas = horizon_threads::allocator_stats::arenas();
         let resident = horizon_threads::process_memory::resident_bytes();
         let dedicated = self.options.dedicated.is_some();
         // The single-player server thread's own levels: a second copy of the
@@ -716,24 +572,17 @@ impl Game<'_> {
             let [arenas, vertices] = r.section_vertex_bytes();
             let cpu = r.cpu_census();
             let cpu_bytes: usize = cpu.iter().map(|(_, v)| *v).sum();
-            let gpu = r.gpu_memory_by_label().map(|m| {
-                let mut blocks: Vec<_> = m.blocks.iter().collect();
-                blocks.sort_by_key(|b| std::cmp::Reverse(b.size));
-                Gpu {
-                    allocated_mb: mb(m.allocated),
-                    reserved_mb: mb(m.reserved),
-                    by_label_mb: m
-                        .labels
+            let gpu = r
+                .gpu_memory_by_label()
+                .map(|(allocated, reserved, labels)| Gpu {
+                    allocated_mb: mb(allocated),
+                    reserved_mb: mb(reserved),
+                    by_label_mb: labels
                         .iter()
                         .take(40)
                         .map(|(label, bytes)| (label.to_string(), mb(*bytes)))
                         .collect(),
-                    blocks: blocks
-                        .iter()
-                        .map(|b| (mb(b.size), mb(b.used), b.names.clone()))
-                        .collect(),
-                }
-            });
+                });
             let renderer = Renderer {
                 section_arenas_mb: mb(arenas),
                 section_vertices_mb: mb(vertices),
@@ -771,10 +620,6 @@ impl Game<'_> {
                 commit_mb: mb(commit),
                 peak_commit_mb: mb(peak_commit),
                 overhead_mb: live.map(|live| mb(commit.saturating_sub(live))),
-                arena_reserved_mb: arenas.map(|a| mb(a.reserved)),
-                arena_committed_mb: arenas.map(|a| mb(a.committed)),
-                purged_mb: arenas.map(|a| mb(a.purged)),
-                arenas: arenas.map(|a| a.count),
             },
             render_distance: self.streaming.radius,
             client_columns: window.as_ref().map(Columns::new),
@@ -789,11 +634,13 @@ impl Game<'_> {
             generation_queue: None,
             far_tiles: far.map(|f| f.0),
             renderer: renderer.map(|r| r.0),
-            terrain_storage: self.terrain_storage(),
-            heap_by_tag_mb: horizon_threads::HEAP_CENSUS
-                .then(|| heap_tag_rows(horizon_threads::heap_census::census())),
-            heaps: horizon_threads::HEAP_OWNER.then(heaps),
-            job_pool: JobPool::now(),
+            heap_by_tag_mb: horizon_threads::HEAP_CENSUS.then(|| {
+                horizon_threads::heap_census::census()
+                    .into_iter()
+                    .take(60)
+                    .map(|(tag, bytes)| (tag.to_string(), mb(bytes.max(0) as u64)))
+                    .collect()
+            }),
             named_mb: mb(named),
             unattributed_mb: unattributed(resident, named),
         };
@@ -813,27 +660,6 @@ impl Game<'_> {
         report
     }
 
-    fn terrain_storage(&self) -> Value {
-        let w = horizon_core::paletted::warm_stats();
-        let reads = w.hits + w.misses;
-        serde_json::json!({
-            "packed_containers": w.live,
-            "packed_mb": mb(w.packed_bytes),
-            "unpacked_equivalent_mb": mb(w.unpacked_bytes),
-            "ratio": (w.unpacked_bytes > 0).then(|| (w.packed_bytes as f64 / w.unpacked_bytes as f64 * 1000.0).round() / 1000.0),
-            "compressed": w.compressed,
-            "skipped": w.skipped,
-            "promoted": w.promoted,
-            "cache_hits": w.hits,
-            "decodes": w.misses,
-            "hit_rate": (reads > 0).then(|| (w.hits as f64 / reads as f64 * 1000.0).round() / 1000.0),
-            "decode_mean_us": (w.misses > 0).then(|| (w.decode_ns as f64 / w.misses as f64 / 10.0).round() / 100.0),
-            "decode_max_us": (w.decode_max_ns as f64 / 10.0).round() / 100.0,
-            "compress_mean_us": (w.compressed + w.skipped > 0).then(|| (w.compress_ns as f64 / (w.compressed + w.skipped) as f64 / 10.0).round() / 100.0),
-            "sweep": self.terrain_tiers.stats,
-        })
-    }
-
     /// The report as JSON, for the control socket and the capture's rows.
     pub(super) fn memory_value(&self) -> Value {
         serde_json::to_value(self.memory_report()).unwrap_or(Value::Null)
@@ -842,24 +668,8 @@ impl Game<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{biggest, flatten_report, heap_tag_rows, unattributed};
+    use super::{biggest, flatten_report, unattributed};
     use serde_json::json;
-
-    #[test]
-    fn the_heap_report_keeps_tags_past_the_largest_sixty() {
-        let names: Vec<_> = (1..=64).rev().map(|mib| format!("tag-{mib}")).collect();
-        let tags = names
-            .iter()
-            .zip((1..=64).rev())
-            .map(|(name, mib)| (name.as_str(), mib << 20))
-            .collect();
-
-        let rows = heap_tag_rows(tags);
-        assert_eq!(rows.len(), 64);
-        assert_eq!(rows[0], ("tag-64".to_owned(), 64.0));
-        assert_eq!(rows[63], ("tag-1".to_owned(), 1.0));
-        assert_eq!(rows.iter().map(|(_, mib)| mib).sum::<f64>(), 2080.0);
-    }
 
     #[test]
     fn unattributed_is_resident_minus_the_named_bytes_and_may_be_negative() {
@@ -884,12 +694,12 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn a_servers_report_names_its_entities_and_players_and_leaves_the_rest_unattributed() {
         use crate::game::test_pos_guest_tests::{GUEST, game};
         use horizon_client::mobs::Mob;
         let mut resources = None;
-        let (mut game, _rx) = game(&mut resources);
+        let mut game = game(&mut resources);
         game.options.dedicated = Some(Vec::new());
         for (id, kind) in [(1, "cow"), (2, "cow"), (3, "pig")] {
             let kind = game
@@ -933,14 +743,13 @@ mod tests {
     }
 
     #[test]
-    fn a_report_flattens_to_paths_named_list_entries_and_gpu_blocks() {
+    fn a_report_flattens_to_paths_and_named_list_entries() {
         let report = json!({
             "process": { "resident_mb": 12.5, "note": "skipped" },
             "render_distance": 16,
             "missing": null,
             "by_label_mb": [["chunks", 3.0], ["bare"]],
             "caches": [["blocks", 7, 1.5]],
-            "renderer": { "gpu": { "blocks": [[16.0, 12.5, ["textures"]], [16.0, 3.0, []]] } },
         });
         let mut rows = flatten_report(&report);
         rows.sort_by(|a, b| a.0.cmp(&b.0));
@@ -950,10 +759,6 @@ mod tests {
             ("caches_mb[blocks]", 1.5),
             ("process.resident_mb", 12.5),
             ("render_distance", 16.0),
-            ("renderer.gpu.blocks[0].size_mb", 16.0),
-            ("renderer.gpu.blocks[0].used_mb", 12.5),
-            ("renderer.gpu.blocks[1].size_mb", 16.0),
-            ("renderer.gpu.blocks[1].used_mb", 3.0),
         ];
         assert_eq!(
             rows.iter()

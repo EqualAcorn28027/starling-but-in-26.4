@@ -50,16 +50,7 @@ impl mod_api::Hooks for BoundBookMod {
                 mod_api::Screen {
                     width: 176.0,
                     height: 166.0,
-                    slots: vec![
-                        Some(mod_api::ScreenSlot {
-                            position: [8.0, 18.0],
-                            no_item_icon: None,
-                        }),
-                        Some(mod_api::ScreenSlot {
-                            position: [80.0, 18.0],
-                            no_item_icon: None,
-                        }),
-                    ],
+                    slots: vec![Some([8.0, 18.0]), Some([80.0, 18.0])],
                     recipe_book: Some(key.clone()),
                     recipe_book_toggle: Some([153.0, 60.0]),
                     ..Default::default()
@@ -69,7 +60,7 @@ impl mod_api::Hooks for BoundBookMod {
     }
 }
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources and isolated homes"]
 fn entering_inventory_requests_catalogue_for_preinstalled_bound_screen() {
     let mods: mod_api::Mods = vec![mod_api::ModEntry::new("bound", Box::new(BoundBookMod))].into();
     mod_platform::testing::with_mods(mods, || {
@@ -86,14 +77,11 @@ fn entering_inventory_requests_catalogue_for_preinstalled_bound_screen() {
             game.mod_screen = Some(OpenNativeScreen {
                 layout_revision: 4,
                 key: (i32::MIN, 0, 0),
-                block_origin: None,
                 window: 1,
-                block: Some("bound:block".into()),
-                player_equipment: false,
+                block: "bound:block".into(),
                 data: Vec::new(),
                 extra: None,
                 screen: mod_api::RecipeBookLayout::registered_screen("bound:menu").unwrap(),
-                slot_icons: Vec::new(),
             });
             // Negotiation completed before the user opened the machine. As in
             // remote_open_screen, the declaration exists before Inventory is shown.
@@ -126,7 +114,7 @@ fn geometry(game: &Game<'_>) -> ((f32, f32), Vec<(usize, [f32; 4])>) {
     (layout.origin, layout.slots.clone())
 }
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources and isolated homes"]
 fn authoritative_custom_book_rebuilds_cached_geometry_without_observe_screen() {
     let mods: mod_api::Mods = vec![mod_api::ModEntry::new("geometry", Box::new(BookMod))].into();
     mod_platform::testing::with_mods(mods, || {
@@ -154,31 +142,21 @@ fn authoritative_custom_book_rebuilds_cached_geometry_without_observe_screen() {
             game.mod_screen = Some(OpenNativeScreen {
                 layout_revision: 0,
                 key: (i32::MIN, 0, 0),
-                block_origin: None,
                 window: 1,
-                block: Some("minecraft:stone".into()),
-                player_equipment: false,
+                block: "minecraft:stone".into(),
                 data: Vec::new(),
                 extra: None,
                 screen: mod_api::Screen {
                     width: 176.0,
                     height: 166.0,
-                    slots: vec![Some(mod_api::ScreenSlot {
-                        position: [8.0, 18.0],
-                        no_item_icon: None,
-                    })],
+                    slots: vec![Some([8.0, 18.0])],
                     inventory_y: 84.0,
                     inventory_x: 8.0,
-                    armor_x: 0.0,
-                    armor_y: 0.0,
-                    offhand_x: 0.0,
-                    offhand_y: 0.0,
                     own_labels: false,
                     own_background: false,
                     recipe_book: Some(key.clone()),
                     recipe_book_toggle: None,
                 },
-                slot_icons: Vec::new(),
             });
             // A snapshot may precede the first draw. The build itself must
             // collect declarations, not wait for the render refresh path.
@@ -318,28 +296,6 @@ fn authoritative_custom_book_rebuilds_cached_geometry_without_observe_screen() {
             assert_eq!(geometry(game), opened);
             game.reset_book_view();
             assert_eq!(geometry(game), closed);
-        });
-    });
-}
-
-#[test]
-#[ignore = "daily"]
-fn blockless_open_native_screen_applies_registered_recipe_book_layout() {
-    let mods: mod_api::Mods = vec![mod_api::ModEntry::new("bound", Box::new(BoundBookMod))].into();
-    mod_platform::testing::with_mods(mods, || {
-        crate::game::native_entity_refs::tests::with_client_game(|game| {
-            mod_api::__private::resolve_menus(["bound:menu"]).unwrap();
-            game.open_native_screen((i32::MIN, 0, 0), None, 1, "bound:menu", None)
-                .unwrap();
-            let screen = game
-                .mod_screen
-                .as_ref()
-                .expect("registered recipe-book layout applied to blockless menu");
-            assert!(screen.block.is_none());
-            assert_eq!(
-                screen.screen,
-                mod_api::RecipeBookLayout::registered_screen("bound:menu").unwrap()
-            );
         });
     });
 }

@@ -1,4 +1,4 @@
-//! Transactional carrier ownership store: slice 2, part A (issue arismoko/horizon#2413).
+//! Transactional carrier ownership store: slice 2, part A (issue #2413).
 //!
 //! The store owns the world's carrier files flat in the existing `data/`
 //! directory — no new folders are ever created:
@@ -28,9 +28,7 @@
 //! This is the storage layer only: nothing here is wired into gameplay,
 //! `Game` or any public API (that is part B and slice 9).
 
-use crate::save::{
-    has_conversion_journal, is_native_world, read_current_level_dat, read_dat, write_dat,
-};
+use crate::save::{read_dat, write_dat};
 use horizon_core::nbt::{self, JavaString, Limits, NamedTag, Tag};
 use horizon_server_files::durable;
 use horizon_world::compression::Compression;
@@ -255,17 +253,6 @@ impl Store {
             }
             return Ok(Opened::NeverUsed);
         };
-        if has_conversion_journal(world_root) {
-            return Err(Refusal::Io(
-                "world has an unfinished chunk storage conversion; re-run the conversion to finish it"
-                    .into(),
-            ));
-        }
-        if is_native_world(world_root) {
-            return Err(Refusal::Io(
-                "carrier recovery requires Anvil chunk storage".into(),
-            ));
-        }
         // A newer schema is reported even when the other slot is valid:
         // the newer record is what the world actually was.
         let mut newest: Option<(u64, &SlotRecord)> = None;
@@ -314,17 +301,6 @@ impl Store {
         data_existed_at_open: bool,
         capacity: usize,
     ) -> Result<Self, FirstUseError> {
-        if has_conversion_journal(world_root) {
-            return Err(FirstUseError::Flag(
-                "world has an unfinished chunk storage conversion; re-run the conversion to finish it"
-                    .into(),
-            ));
-        }
-        if is_native_world(world_root) {
-            return Err(FirstUseError::Flag(
-                "carrier transfers require Anvil chunk storage".into(),
-            ));
-        }
         if !data_existed_at_open {
             return Err(FirstUseError::DataCreatedThisSession);
         }
@@ -1224,7 +1200,9 @@ fn write_chunk_back(
     )
     .map_err(|e| RecoveryRefused::Chunk(e.to_string()))?;
     let path = region_dir.join(format!("r.{}.{}.mca", position.x >> 5, position.z >> 5));
-    // The folders the region goes in are made, and synced at the sync below.
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| RecoveryRefused::Io(e.to_string()))?;
+    }
     let mut region = horizon_world::region::RegionFile::open_writable(&path, true)
         .map_err(|e| RecoveryRefused::Io(e.to_string()))?;
     region
@@ -1246,7 +1224,7 @@ impl fmt::Display for StoreIoError {
 
 /// Whether the `level.dat` flag is set.
 pub fn in_use_flag(world_root: &Path) -> bool {
-    read_current_level_dat(world_root)
+    read_dat(&world_root.join("level.dat"))
         .as_ref()
         .and_then(|root| root.get("Data"))
         .is_some_and(|data| data.get(IN_USE_FLAG).is_some())

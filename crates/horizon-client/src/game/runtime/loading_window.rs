@@ -1,6 +1,20 @@
 //! The window's first renderer and frames: the renderer built from the prepared textures, the
 //! boot screen's frame, and `start_game`, which turns the loaded resources into a `Game`.
 use super::*;
+use std::borrow::Cow;
+
+/// A driver that dies while the first renderer starts leaves this marker behind, and the next
+/// start opens with OpenGL ES (`graphics::RENDERER_MARKER`). A renderer made on a device that
+/// has shown frames already (`previous`) writes none.
+#[cfg(target_os = "android")]
+fn start_marker(previous: Option<&Renderer>) -> Option<std::path::PathBuf> {
+    previous.is_none().then(|| {
+        let marker = Game::options_path().with_file_name(horizon_client::graphics::RENDERER_MARKER);
+        let _ = std::fs::write(&marker, "the renderer was starting\n");
+        horizon_client::graphics::note_start_marker(&marker);
+        marker
+    })
+}
 
 /// CPU mip chains for the block sprites and world border.
 pub(super) fn prepare_renderer_textures(
@@ -33,14 +47,190 @@ pub(super) fn build_renderer(
     api: horizon_client::graphics::GraphicsApi,
     translucent_batching: bool,
     vsync: bool,
-    // HDR picks the frame, with what the window's display reported to the
+    // HDR and Smooth Gradients pick the frame, with what the window's display reported to the
     // renderer before (`display`, `Renderer::new`).
     settings: &horizon_client::graphics::Graphics,
     shader_pack: shader_packs::PickedPack,
     display: horizon_client::gfx::DisplayReading,
     filtering: (i32, i32),
 ) -> Result<Renderer> {
-    let assets = &pack.render;
+    let (mut renderer, _) = RendererParts::new(
+        window,
+        offscreen,
+        pack,
+        gui,
+        gui.atlas.pixels(),
+        prepared,
+        api,
+        translucent_batching,
+        settings,
+        shader_pack,
+        display,
+    )
+    .build(previous, None)?;
+    finish_renderer(
+        &mut renderer,
+        pack,
+        gui,
+        filtering,
+        (vsync, settings.present_mode),
+    )?;
+    Ok(renderer)
+}
+
+/// What the world's renderer is made from (`Renderer::new`): borrowed from the pack and the GUI,
+/// or owned (`into_owned`) so that it is built on a thread of its own while the loading screen
+/// goes on drawing (`Loading::begin_world_renderer`). The GUI's font stays on the main thread,
+/// where `finish_renderer` does the rest.
+pub(super) struct RendererParts<'a> {
+    window: Arc<Window>,
+    offscreen: bool,
+    pack: Cow<'a, PackResources>,
+    // The GUI atlas's RGBA (`HudAtlas::pixels`), its width and its height.
+    atlas: (Cow<'a, [u8]>, u32, u32),
+    glint: (Cow<'a, [u8]>, u32, u32),
+    glint_armor: (Cow<'a, [u8]>, u32, u32),
+    panorama: Arc<horizon_client::gfx::panorama::Faces>,
+    prepared: Option<horizon_client::gfx::PreparedTextures>,
+    api: horizon_client::graphics::GraphicsApi,
+    translucent_batching: bool,
+    settings: Cow<'a, horizon_client::graphics::Graphics>,
+    shader_pack: shader_packs::PickedPack,
+    display: horizon_client::gfx::DisplayReading,
+}
+
+fn borrowed(image: &(Vec<u8>, u32, u32)) -> (Cow<'_, [u8]>, u32, u32) {
+    (Cow::Borrowed(image.0.as_slice()), image.1, image.2)
+}
+
+fn owned(image: (Cow<'_, [u8]>, u32, u32)) -> (Cow<'static, [u8]>, u32, u32) {
+    (Cow::Owned(image.0.into_owned()), image.1, image.2)
+}
+
+impl<'a> RendererParts<'a> {
+    pub(super) fn new(
+        window: Arc<Window>,
+        offscreen: bool,
+        pack: &'a PackResources,
+        gui: &'a UiResources,
+        // `gui`'s atlas pixels: `HudAtlas::pixels`, or the ones taken from it for a thread.
+        atlas_pixels: Cow<'a, [u8]>,
+        prepared: Option<horizon_client::gfx::PreparedTextures>,
+        api: horizon_client::graphics::GraphicsApi,
+        translucent_batching: bool,
+        settings: &'a horizon_client::graphics::Graphics,
+        shader_pack: shader_packs::PickedPack,
+        display: horizon_client::gfx::DisplayReading,
+    ) -> Self {
+        let atlas = &gui.atlas;
+        Self {
+            window,
+            offscreen,
+            pack: Cow::Borrowed(pack),
+            atlas: (atlas_pixels, atlas.width, atlas.height),
+            glint: borrowed(&atlas.glint),
+            glint_armor: borrowed(&atlas.glint_armor),
+            panorama: gui.panorama.clone(),
+            prepared,
+            api,
+            translucent_batching,
+            settings: Cow::Borrowed(settings),
+            shader_pack,
+            display,
+        }
+    }
+
+    /// The same parts, owning what they borrowed: the pack is shared (`PackResources` clones its
+    /// handles), the glint textures and the settings copied, and atlas pixels given owned stay
+    /// as they are.
+    pub(super) fn into_owned(self) -> RendererParts<'static> {
+        RendererParts {
+            window: self.window,
+            offscreen: self.offscreen,
+            pack: Cow::Owned(self.pack.into_owned()),
+            atlas: owned(self.atlas),
+            glint: owned(self.glint),
+            glint_armor: owned(self.glint_armor),
+            panorama: self.panorama,
+            prepared: self.prepared,
+            api: self.api,
+            translucent_batching: self.translucent_batching,
+            settings: Cow::Owned(self.settings.into_owned()),
+            shader_pack: self.shader_pack,
+            display: self.display,
+        }
+    }
+
+    /// `Renderer::new` from these parts, on whichever thread holds them. `previous` is the
+    /// renderer this replaces on the same device; `boot` the loading screen's device
+    /// (`BootRenderer::lend`). The atlas pixels come back with it.
+    pub(super) fn build(
+        self,
+        previous: Option<&Renderer>,
+        boot: Option<horizon_client::gfx::boot::Lent>,
+    ) -> Result<(Renderer, Cow<'a, [u8]>)> {
+        let assets = &self.pack.render;
+        // Made here when the worker did not: the renderer's own fallback has no LabPBR maps.
+        let prepared = Some(
+            self.prepared
+                .unwrap_or_else(|| prepare_renderer_textures(&self.pack)),
+        );
+        #[cfg(target_os = "android")]
+        crate::diagnostics::checkpoint(
+            "renderer_init",
+            || serde_json::json!({"api":format!("{:?}",self.api)}),
+        );
+        #[cfg(target_os = "android")]
+        let marker = start_marker(previous);
+        let (atlas_pixels, atlas_width, atlas_height) = self.atlas;
+        let renderer = pollster::block_on(Renderer::new(
+            self.window,
+            self.offscreen,
+            &assets.pixels.get(),
+            assets.sprite_size,
+            assets.sprite_minimum_size,
+            assets.texture_layers,
+            &assets.sprite_mips,
+            &assets.animations,
+            (&atlas_pixels, atlas_width, atlas_height),
+            (&self.glint.0, self.glint.1, self.glint.2),
+            (&self.glint_armor.0, self.glint_armor.1, self.glint_armor.2),
+            (&self.pack.forcefield.2, self.pack.forcefield.0),
+            self.panorama,
+            prepared,
+            previous,
+            boot,
+            self.api,
+            self.translucent_batching,
+            self.shader_pack.draws_flat,
+            &self.settings,
+            self.shader_pack.frame(),
+            self.display,
+        ))?;
+        #[cfg(target_os = "android")]
+        let renderer = {
+            let mut renderer = renderer;
+            if let Some(marker) = marker {
+                renderer.forget_start_marker(marker);
+            }
+            renderer
+        };
+        // The pipelines it compiled, for the next start (Android's Vulkan).
+        renderer.save_pipeline_cache();
+        Ok((renderer, atlas_pixels))
+    }
+}
+
+/// What a renderer built from `RendererParts` still wants, on the main thread: the pack's models,
+/// sprite animations, shaders, sky and glints, the GUI's font told about its new texture, the
+/// swapchain's present mode (`present`: VSync and the setting's mode) and the mods' pipelines.
+pub(super) fn finish_renderer(
+    renderer: &mut Renderer,
+    pack: &PackResources,
+    gui: &UiResources,
+    filtering: (i32, i32),
+    present: (bool, horizon_client::graphics::PresentMode),
+) -> Result<()> {
     let atlas = &gui.atlas;
     // The new renderer's atlas texture starts from `HudAtlas.pixels`, which
     // holds the textures but never a glyph rasterized at run time. The font's
@@ -50,36 +240,6 @@ pub(super) fn build_renderer(
     // Chinese and Japanese menu labels go blank when the loading screen hands
     // over to the game.
     atlas.font.reset_cache();
-    // Made here when the worker did not: the renderer's own fallback has no LabPBR maps.
-    let prepared = Some(prepared.unwrap_or_else(|| prepare_renderer_textures(pack)));
-    let atlas_pixels = atlas.pixels();
-    let mut renderer = pollster::block_on(Renderer::new(
-        window,
-        offscreen,
-        &assets.pixels.get(),
-        assets.sprite_size,
-        assets.sprite_minimum_size,
-        assets.texture_layers,
-        &assets.sprite_mips,
-        &assets.animations,
-        (&atlas_pixels, atlas.width, atlas.height),
-        (&atlas.glint.0, atlas.glint.1, atlas.glint.2),
-        (
-            &atlas.glint_armor.0,
-            atlas.glint_armor.1,
-            atlas.glint_armor.2,
-        ),
-        (&pack.forcefield.2, pack.forcefield.0),
-        gui.panorama.clone(),
-        prepared,
-        previous,
-        api,
-        translucent_batching,
-        (shader_pack.draws_flat, shader_pack.starts_wide),
-        settings,
-        shader_pack.frame(),
-        display,
-    ))?;
     let (prepared_vertices, prepared_ranges) =
         native_block_entity_draw::StandaloneGeometry::new(pack, gui).prepared_upload();
     renderer.install_prepared_models(
@@ -90,19 +250,20 @@ pub(super) fn build_renderer(
     // The loading renderer may have been built before the saved graphics settings were
     // adopted. Configure the world swapchain before its first gameplay frame instead of
     // waiting for `Game::apply_settings` after the handoff.
-    renderer.set_present_mode(vsync, settings.present_mode);
-    renderer.hud.install_atlas(&renderer.device, atlas);
+    renderer.set_present_mode(present.0, present.1);
+    renderer.hud.sprite_animations = atlas
+        .sprite_animations
+        .iter()
+        .map(|(rect, animation)| (*rect, animation.clone(), (usize::MAX, 0, 0)))
+        .collect();
+    renderer
+        .hud
+        .set_text_shader(&renderer.device, atlas.text_shaders.gui.as_deref());
     pack.item_renderer
         .prepare_glint_atlas(renderer.device.limits().max_texture_dimension_2d, filtering)?;
     renderer.set_lines_shader(atlas.lines_shader.as_deref());
     renderer.set_world_text_shaders(&atlas.text_shaders);
-    renderer.set_sky_shaders(
-        atlas.sky_shader.as_deref(),
-        atlas.stars_shader.as_deref(),
-        atlas.sunrise_shader.as_deref(),
-    );
-    renderer.set_lightmap_shader(atlas.lightmap_shader.as_deref());
-    renderer.set_light_palettes(assets.lightmaps.clone());
+    renderer.set_sky_shaders(atlas.sky_shader.as_deref(), atlas.stars_shader.as_deref());
     renderer.set_custom_sky(&*pack.custom_sky);
     renderer.set_shared_material_maps(&atlas.material_maps);
     let cit_glints = pack.item_renderer.cit.as_ref().map(|c| &c.glint_textures);
@@ -110,31 +271,72 @@ pub(super) fn build_renderer(
         .hud
         .set_cit_glints(&renderer.device, &renderer.queue, cit_glints);
     // Last, so a renderer that fails before this marks none of the pack's pipelines invalid.
-    // Textured pipelines' sprites are looked up in the atlas the renderer was built with.
-    renderer.build_mod_pipelines(&pack.render.mod_pipelines, &|name| {
-        let r = atlas.sprites.get(name)?;
-        Some([r.u0, r.v0, r.u1, r.v1])
-    })?;
-    // After the last fallible step: the item renderer is shared with the renderer this one
-    // replaces, so a failed build must leave its GUI item state alone.
-    let model_lights = horizon_client::item_render::gui::items_flat_lights();
-    let block_lights = horizon_client::item_render::gui::items_3d_lights();
-    pack.item_renderer.install_core_gui(|sheet| {
-        renderer.set_core_model_shaders(
-            atlas,
-            sheet,
-            [
-                [model_lights.0, model_lights.1],
-                [block_lights.0, block_lights.1],
-            ],
-        )
-    });
-    Ok(renderer)
+    renderer.build_mod_pipelines(&pack.render.mod_pipelines)?;
+    Ok(())
 }
 
-/// The loading screen's renderer: one atlas (the boot screen's until the
-/// pack's GUI atlas is ready) over one opaque white block-sprite layer, an
-/// empty border texture and the title panorama once the menu bundle is ready.
+/// The loading screen's own renderer, in place of `loading_renderer` wherever there is a window
+/// to draw on: the same atlas and panorama, and none of the world's pipelines.
+pub(super) fn boot_renderer(
+    window: Arc<Window>,
+    atlas: Option<&horizon_client::hud::HudAtlas>,
+    panorama: Option<&Arc<horizon_client::gfx::panorama::Faces>>,
+    api: horizon_client::graphics::GraphicsApi,
+) -> Result<horizon_client::gfx::boot::BootRenderer> {
+    static EMPTY_HUD: [u8; 4] = [0, 0, 0, 255];
+    let faces = panorama
+        .cloned()
+        .unwrap_or_else(|| Arc::new(horizon_client::gfx::panorama::Faces::colour([0; 4])));
+    let (pixels, width, height) = atlas.map_or((EMPTY_HUD.as_slice(), 1, 1), |a| {
+        (a.pixels.as_slice(), a.width, a.height)
+    });
+    // As `loading_renderer`: a glyph rasterized into an earlier texture is not in these pixels.
+    if let Some(atlas) = atlas {
+        atlas.font.reset_cache();
+    }
+    #[cfg(target_os = "android")]
+    crate::diagnostics::checkpoint(
+        "renderer_init",
+        || serde_json::json!({"api":format!("{:?}",api)}),
+    );
+    // As `loading_renderer`: the marker that sends the next start to OpenGL ES if this one dies
+    // opening the device or in its first frame, removed with that frame.
+    #[cfg(target_os = "android")]
+    let marker = start_marker(None);
+    let boot = pollster::block_on(horizon_client::gfx::boot::BootRenderer::new(
+        window,
+        (pixels, width, height),
+        faces,
+        api,
+    ))?;
+    #[cfg(target_os = "android")]
+    let boot = {
+        let mut boot = boot;
+        if let Some(marker) = marker {
+            boot.forget_start_marker(marker);
+        }
+        boot
+    };
+    Ok(boot)
+}
+
+/// The menu bundle's atlas and title panorama replacing the boot screen's, on the device the
+/// boot renderer already opened.
+pub(super) fn boot_set_ui(
+    boot: &mut horizon_client::gfx::boot::BootRenderer,
+    atlas: &horizon_client::hud::HudAtlas,
+    panorama: &Arc<horizon_client::gfx::panorama::Faces>,
+) -> Result<()> {
+    atlas.font.reset_cache();
+    boot.set_ui(
+        (atlas.pixels.as_slice(), atlas.width, atlas.height),
+        panorama.clone(),
+    )
+}
+
+/// The loading screen's renderer where there is no window to draw on (`--offscreen`): one atlas
+/// (the boot screen's until the pack's GUI atlas is ready) over one opaque white block-sprite
+/// layer, an empty border texture and the title panorama once the menu bundle is ready.
 pub(super) fn loading_renderer(
     window: Arc<Window>,
     offscreen: bool,
@@ -142,8 +344,6 @@ pub(super) fn loading_renderer(
     panorama: Option<&Arc<horizon_client::gfx::panorama::Faces>>,
     previous: Option<&Renderer>,
     api: horizon_client::graphics::GraphicsApi,
-    rays: bool, // The startup pick declares `[ray_tracing]`: the world renderer keeps this device.
-    ray_tracing: horizon_client::graphics::RayTracingMode,
 ) -> Result<Renderer> {
     static FORCEFIELD: [u8; 4] = [0; 4];
     static EMPTY_HUD: [u8; 4] = [0, 0, 0, 255];
@@ -151,9 +351,8 @@ pub(super) fn loading_renderer(
     let panorama = panorama
         .cloned()
         .unwrap_or_else(|| Arc::new(horizon_client::gfx::panorama::Faces::colour([0; 4])));
-    // `pixels()`: the loading screen keeps them compressed once its renderer has them.
-    let (pixels, width, height) = atlas.map_or((EMPTY_HUD.as_slice().into(), 1, 1), |a| {
-        (a.pixels(), a.width, a.height)
+    let (pixels, width, height) = atlas.map_or((EMPTY_HUD.as_slice(), 1, 1), |a| {
+        (a.pixels.as_slice(), a.width, a.height)
     });
     let (glint_pixels, glint_width, glint_height) = atlas
         .map_or((EMPTY_GLINT.as_slice(), 1, 1), |a| {
@@ -165,6 +364,13 @@ pub(super) fn loading_renderer(
     if let Some(atlas) = atlas {
         atlas.font.reset_cache();
     }
+    #[cfg(target_os = "android")]
+    crate::diagnostics::checkpoint(
+        "renderer_init",
+        || serde_json::json!({"api":format!("{:?}",api)}),
+    );
+    #[cfg(target_os = "android")]
+    let marker = start_marker(previous);
     let mut renderer = pollster::block_on(Renderer::new(
         window,
         offscreen,
@@ -174,27 +380,33 @@ pub(super) fn loading_renderer(
         1,
         &[],
         &[],
-        (&pixels, width, height),
+        (pixels, width, height),
         (glint_pixels, glint_width, glint_height),
         (glint_pixels, glint_width, glint_height),
         (&FORCEFIELD[..], 1),
         panorama,
         None,
         previous,
+        None,
         api,
         // It draws no terrain.
         false,
-        (false, false),
+        false,
         // An 8-bit frame, which HDR output takes as well: HDR off until the settings apply.
-        &horizon_client::graphics::Graphics {
-            ray_tracing,
-            ..Default::default()
-        },
-        horizon_client::gfx::FrameRequest::new().with_ray_tracing(rays),
+        &horizon_client::graphics::Graphics::default(),
+        Default::default(),
         previous.map(|r| r.display_reading()).unwrap_or_default(),
     ))?;
+    #[cfg(target_os = "android")]
+    if let Some(marker) = marker {
+        renderer.forget_start_marker(marker);
+    }
     if let Some(atlas) = atlas {
-        renderer.hud.install_atlas(&renderer.device, atlas);
+        renderer.hud.sprite_animations = atlas
+            .sprite_animations
+            .iter()
+            .map(|(rect, animation)| (*rect, animation.clone(), (usize::MAX, 0, 0)))
+            .collect();
     }
     Ok(renderer)
 }
@@ -213,18 +425,15 @@ pub(super) fn loading_frame(hud: &HudBatch) -> Frame<'_> {
         bob: glam::Mat4::IDENTITY,
         spin: glam::Mat4::IDENTITY,
         sky: horizon_client::environment::Sky::default(),
-        celestial_visibility: Default::default(),
         shadow_scene_revision: (0, 0),
         shadow_cache: false,
         distance: 12.0,
         detail_distance: 12.0,
-        world_warp: None,
         depth_far: 1000.0,
         underwater: false,
         water_plane: None,
         cave_culling: false,
         title: true,
-        gui_only: false,
         sky_blocked: false,
         skybox: false,
         end_sky: false,
@@ -237,7 +446,7 @@ pub(super) fn loading_frame(hud: &HudBatch) -> Frame<'_> {
         outline: Vec::new(),
         outline_after_terrain: false,
         outline_high_contrast: false,
-        look: Default::default(),
+        pvp: Default::default(),
         debug_lines: &[],
         debug_lines_on_top: &[],
         debug_crosshair: &[],
@@ -283,6 +492,7 @@ pub(super) fn loading_frame(hud: &HudBatch) -> Frame<'_> {
         chunk_fade: 0.0,
         post_effects: horizon_client::post_chain::Request::none(),
         menu_blur: None,
+        menu_blur_cache: false,
     }
 }
 
@@ -311,7 +521,6 @@ pub(super) fn start_game<'a>(
         Some(settings) => settings,
         None => Settings::load(&Game::options_path()),
     };
-    settings.packs_override_leaves = Some(pack.packs_override_leaves);
     if let Some(d) = options.distance_override {
         settings.render_distance = d;
     }
@@ -319,14 +528,13 @@ pub(super) fn start_game<'a>(
     // here, from the same entity-model document the rest worker read.
     let prepared = match prepared {
         Some(prepared) => Some(prepared),
-        None => Some(GameCpuResources::load_for_side(
+        None => Some(GameCpuResources::load(
             &horizon_assets::resource_source::ResourceRoot::new(
                 options.resources.clone(),
                 packs::cache_dir(),
                 pack.source.clone(),
             ),
             entity_models.as_deref(),
-            options.execution_role.is_logical_server(),
         )?),
     };
     let mut game = Game::new(res, pack, gui, options, settings, audio, prepared)?;
@@ -337,7 +545,7 @@ pub(super) fn start_game<'a>(
     if pack_error.is_some() {
         // Minecraft.clearResourcePacksOnError: the selection is cleared and
         // saved, so the next launch starts without the packs.
-        game.settings.set_resource_packs(Vec::new());
+        game.settings.resource_packs.clear();
         game.settings.save(&Game::options_path());
     }
     if game.options.benchmark.is_some() {
@@ -352,9 +560,6 @@ pub(super) fn start_game<'a>(
     // Benchmarks measure the game alone.
     if game.options.benchmark.is_none() {
         game.start_mods();
-        if game.options.execution_role.is_client() {
-            game.configure_chat_history();
-        }
     }
     // The initial load's client reload listeners, registered and staged by
     // the loader thread, publish now that the game owns the assets.
@@ -371,9 +576,7 @@ pub(super) fn start_game<'a>(
             control.sender(),
             horizon_client::benchmark::Setup {
                 scenario,
-                // The report's startup times count from the process's start, not
-                // from `run`: what `entry` does before it belongs to the start too.
-                started: horizon_client::spans::startup::origin().unwrap_or(started),
+                started,
                 app: horizon_bench::App {
                     name: "horizon-client".into(),
                     version: horizon_client::crash::version(),
@@ -389,6 +592,10 @@ pub(super) fn start_game<'a>(
                 profile: game.options.benchmark_profile,
             },
         );
+    }
+    if let Some(directory) = std::env::var_os("HORIZON_NATIVE_CLIENT_PARTICLES_FIXTURE") {
+        game.run_native_client_particles_fixture(std::path::Path::new(&directory))?;
+        return Ok(None);
     }
     if let Some(directory) = std::env::var_os("HORIZON_BOAT_RIDER_FIXTURE") {
         game.run_boat_rider_fixture(std::path::Path::new(&directory))?;
@@ -420,28 +627,24 @@ pub(super) fn start_game<'a>(
         result?;
         return Ok(None);
     }
+    // Client entity renderer resolution reads the mob types. Mod setup can
+    // also read the items. Join the resource worker before either runs.
+    if game.options.is_client_start()
+        || world_content::next_start().is_some()
+        || world_content::any_loaded()
+    {
+        game.wait_world_rest()?;
+    }
     // The atlases the initial load stitched, the models it baked, then FMLClientSetupEvent: once
     // per process, here in `run`, after the initial load applied.
     // A dedicated server has no client and returned above; a splitscreen guest's `run` is
     // another local player of the same process.
-    game.publish_initial_client_models()?;
+    game.publish_initial_client_models();
     // Finish Setup -> Config -> World before any screen, connection, input or tick hooks.
     game.native_configs_client_start();
-    game.refresh_creative_catalog();
-    // After the World phase: the Host bridge refuses add_particle during Setup, as for a mod.
-    if let Some(directory) = std::env::var_os("HORIZON_NATIVE_CLIENT_PARTICLES_FIXTURE") {
-        game.run_native_client_particles_fixture(std::path::Path::new(&directory))?;
-        return Ok(None);
-    }
     if let Some(error) = pack_error {
         game.open_options_at(true, horizon_client::options_ui::Page::Packs);
         game.ui.options.resource_error = Some(error);
-    } else if !game.mods.content_refused.lock().unwrap().is_empty()
-        && horizon_client::options_ui::HORIZON_EXTRAS.load(std::sync::atomic::Ordering::Relaxed)
-    {
-        // A content mod was refused at load: the Mods page says which and why, as a pack's
-        // failure opens the Packs page.
-        game.open_options_at(true, horizon_client::options_ui::Page::Mods);
     }
     match game.options.world.clone() {
         _ if game.options.server.is_some() => {
@@ -449,7 +652,7 @@ pub(super) fn start_game<'a>(
                 game.options.server.clone().unwrap_or_default(),
                 game.options.player_name(),
             );
-            game.connect_quick_play(&address, &name)?;
+            game.connect_server(&address, &name)?;
             if let Some(report) = std::env::var_os("HORIZON_NET_REPORT") {
                 game.run_net_harness(report.as_ref())?;
                 return Ok(None);
@@ -458,18 +661,14 @@ pub(super) fn start_game<'a>(
         Some(folder) => {
             let (seed, creative) = (game.options.seed, game.options.creative);
             if std::env::var_os("HORIZON_COMMAND_SCRIPT").is_some() {
-                // The command oracle gives its stand-in player temporary DRAGON tickets
-                // for only a 5x5 area. Keep the native harness at that same radius: the
-                // player's normal simulation distance would tick unrelated generated
-                // chunks and let their scheduled ticks consume the level random.
-                if let Some(distance) = std::env::var_os("HORIZON_COMMAND_SIMULATION_DISTANCE")
-                    .and_then(|value| value.to_str()?.parse().ok())
-                {
-                    game.settings.simulation_distance = distance;
-                    game.command_harness_scheduled_tick_range = true;
+                // The loaded-command fixture pins the server's valid minimum.
+                // Client options reject simulationDistance2 (their UI starts at5),
+                // so an options.txt value cannot establish this prerequisite.
+                if std::env::var_os("HORIZON_HARNESS_LOADED_FIXTURE").is_some() {
+                    game.settings.simulation_distance = 2;
                 }
                 // Headless, but with the same server and memory connection as play.
-                game.open_integrated(&folder, None, seed, creative, None)?;
+                game.open_integrated(&folder, None, Some(seed), creative, None)?;
             } else {
                 // Start after the window is handed over, so --world uses the
                 // same responsive initialization path as the title screen.
@@ -480,10 +679,9 @@ pub(super) fn start_game<'a>(
                 game.pending_entry = Some(PendingWorldEntry::Local {
                     folder,
                     name: None,
-                    seed,
+                    seed: Some(seed),
                     creative,
                     create: None,
-                    existing_only: false,
                 });
             }
         }
@@ -494,15 +692,15 @@ pub(super) fn start_game<'a>(
                 .with_user(|| game.options.player_name());
             title.last_server = game.settings.file.string("lastServer");
             title.skip_multiplayer_warning = game.settings.file.bool("skipMultiplayerWarning");
-            // Gui.addInitialScreens: the accessibility onboarding comes first,
-            // and having queued it makes the initial title keep its logo
-            // through the fade-in (`new TitleScreen(true, LogoRenderer(keep))`).
-            let onboarding = game.settings.file.bool("onboardAccessibility");
-            if onboarding {
+            // Gui.addInitialScreens: the accessibility onboarding comes first. Not on Android,
+            // which has no narrator, and whose players' options all still ask for it.
+            if !cfg!(target_os = "android") && game.settings.file.bool("onboardAccessibility") {
                 title.start_onboarding();
             }
-            title.start_title_fade(onboarding);
             game.show_title(title);
+            // Started again for a world's own mods (the start without a loading screen: the
+            // menu's takes it in startup_menu.rs).
+            game.pending_entry = world_content::next_entry();
         }
     }
     if std::env::var_os("HORIZON_COMMAND_SCRIPT").is_some()

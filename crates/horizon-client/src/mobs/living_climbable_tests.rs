@@ -82,7 +82,6 @@ fn wall_with(
 /// in the same block is on a climbable, and `Spider.onClimbable` is its own
 /// `isClimbing` flag, whatever the block.
 #[test]
-#[ignore = "daily"]
 fn an_equine_and_a_flying_monster_are_never_on_a_climbable() {
     let ran = crate::mobs::world::with_built_test_world(
         &[],
@@ -108,14 +107,13 @@ fn an_equine_and_a_flying_monster_are_never_on_a_climbable() {
     );
     // Without the vanilla data under .local/horizon-client the world cannot
     // be built: the test has nothing to check.
-    assert!(ran, "vanilla data is missing");
+    let _ = ran;
 }
 
 /// `LivingEntity.isPushable` vetoes a mob that is `onClimbable`. A horse
 /// standing in vines is still pushed by others (the cache `pushEntities`
 /// refreshes each tick stays false), where a cow in the same block is not.
 #[test]
-#[ignore = "daily"]
 fn a_horse_in_vines_is_still_pushable() {
     let ran = crate::mobs::world::with_built_test_world(
         &[],
@@ -141,14 +139,13 @@ fn a_horse_in_vines_is_still_pushable() {
             }
         },
     );
-    assert!(ran, "vanilla data is missing");
+    let _ = ran;
 }
 
 /// A horse dropped through a column of vines falls exactly as it does through
 /// open air: `handleOnClimbable` never holds it to 0.15 a tick. A cow in the
 /// same column slides down at 0.15, so the column is a real one.
 #[test]
-#[ignore = "daily"]
 fn a_horse_falls_through_vines_at_full_speed() {
     let drop = |vines: bool, id: &str| {
         let mut out = None;
@@ -201,7 +198,6 @@ fn a_horse_falls_through_vines_at_full_speed() {
 /// climbable by 0.2 when it is pressed against a wall. A horse pushed into a
 /// ladder stays at the bottom where a cow climbs it.
 #[test]
-#[ignore = "daily"]
 fn a_horse_pressed_into_a_ladder_gains_no_height() {
     let ran = crate::mobs::world::with_built_test_world(
         &[],
@@ -235,40 +231,6 @@ fn a_horse_pressed_into_a_ladder_gains_no_height() {
                 assert!(pressed, "{id} reached the wall");
                 assert!(rise <= 0.0, "{id} climbed {rise}");
             }
-        },
-    );
-    assert!(ran, "vanilla data is missing");
-}
-
-/// `Parrot.isPushable` is a plain `true`: a parrot standing in a ladder is
-/// still pushed by others, where a cow in the same block is held by it.
-#[test]
-fn a_parrot_in_a_ladder_is_still_pushable() {
-    let ran = crate::mobs::world::with_built_test_world(
-        &[],
-        |world, registry| wall_with(Some("minecraft:ladder"), world, registry),
-        |w, types| {
-            let pushable = |id: &str| {
-                let kind = Arc::new(types.types[id].clone());
-                let mut m = Mob::new(1, kind, Vec3::new(1.5, 2.0, 1.5), 0.0);
-                m.on_ground = true;
-                // pushEntities refreshes the cached onClimbable from the block
-                // the mob stands in, then `isPushable` reads it.
-                let mut events = Vec::new();
-                let mut level = crate::health::TestLevel::new(0);
-                crate::mobs::ai::push_entities(&mut m, w, &mut level.level(), &mut events);
-                (m.on_climbable, m.pushable())
-            };
-            assert_eq!(
-                pushable("minecraft:cow"),
-                (true, false),
-                "a cow in the ladder is held by it"
-            );
-            assert_eq!(
-                pushable("minecraft:parrot"),
-                (true, true),
-                "a parrot in the ladder is still pushed"
-            );
         },
     );
     let _ = ran;

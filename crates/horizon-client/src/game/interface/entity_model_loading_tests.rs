@@ -232,16 +232,13 @@ fn armor_equipment_loads_without_an_entity_model_document() {
     assert!(assets.main.is_none());
     assert!(assets.layers.is_empty());
     assert_eq!(
-        assets.equipment["minecraft:leather"]["humanoid"],
+        assets.equipment_layers["minecraft:leather"]["humanoid"],
         vec![
-            (
-                "entity/equipment/humanoid/leather".into(),
-                Some(0xFF12_3456)
-            ),
+            ("entity/equipment/humanoid/leather".into(), Some(0x123456)),
             ("entity/equipment/humanoid/leather_overlay".into(), None),
         ]
     );
-    assert!(!assets.equipment.contains_key("minecraft:invalid"));
+    assert!(!assets.equipment_layers.contains_key("minecraft:invalid"));
 }
 
 #[test]
@@ -280,7 +277,7 @@ fn equipment_assets_load_from_resource_namespaces_without_a_content_marker() {
     ] {
         let assets = ArmorStandAssets::load(&source, None);
         assert_eq!(
-            assets.equipment["gems:ruby"]["humanoid_leggings"],
+            assets.equipment_layers["gems:ruby"]["humanoid_leggings"],
             vec![("gems:entity/equipment/humanoid_leggings/ruby".into(), None)]
         );
     }
@@ -349,7 +346,7 @@ fn equipment_layers_read_resolved_resources_and_retain_the_source() {
     assets.apply_resources(ArmorStandAssets::load(&source, None));
     assert!(!assets.equipment.contains_key("example:old"));
     assert_eq!(
-        assets.equipment["example:nested/cloth"]["humanoid"][0].0,
+        assets.equipment_layers["example:nested/cloth"]["humanoid"][0].0,
         "example:entity/equipment/humanoid/cloth"
     );
     assert!(assets.root.same_generation(&source));

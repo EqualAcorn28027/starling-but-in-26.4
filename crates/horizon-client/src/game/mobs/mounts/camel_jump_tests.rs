@@ -15,18 +15,41 @@ use std::sync::{Arc, atomic::AtomicI32, mpsc};
 const GUEST: &str = "CamelGuest";
 
 /// A host on a stone floor with one connected, placed guest (conn 2).
-pub(super) fn game<'a>(
-    resources: &'a mut Option<std::sync::Arc<crate::game::Resources>>,
-) -> Game<'a> {
+pub(super) fn game() -> Game<'static> {
     let root = std::path::PathBuf::from(
         std::env::var_os("HORIZON_TEST_RESOURCES")
             .expect("set HORIZON_TEST_RESOURCES to prepared resources"),
     );
-    let mut game = crate::game::game_tests::tests::loaded_game(
-        resources,
-        root.clone(),
-        crate::game::execution_role::ExecutionRole::IntegratedServer,
-    );
+    let settings = Settings::default();
+    let loaded = load_resources(
+        horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
+        Vec::new(),
+        None,
+        &root,
+        &settings,
+        std::time::Instant::now(),
+        false,
+        execution_role::ExecutionRole::IntegratedServer,
+        &Progress::new(),
+        &mut |_, _| unreachable!(),
+    )
+    .unwrap();
+    let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
+    options.resources = root.clone();
+    options.execution_role = execution_role::ExecutionRole::IntegratedServer;
+    let res: &'static _ = Box::leak(Box::new(loaded.resources));
+    let mut game = Game::new(
+        res,
+        loaded.pack,
+        loaded.gui.unwrap(),
+        options,
+        settings,
+        Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
+            root.clone(),
+        )),
+        None,
+    )
+    .unwrap();
     game.native_lifecycle
         .begin_open(mod_api::Authority::IntegratedServer);
     game.build_registries();
@@ -65,7 +88,6 @@ pub(super) fn game<'a>(
             max_players: 2,
             integrated: false,
             levels: Default::default(),
-            level_seeds: Default::default(),
         },
     )
     .unwrap();
@@ -166,10 +188,9 @@ fn selected(game: &mut Game<'_>) -> Option<String> {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_saddled_camels_riding_jump_posts_entity_action() {
-    let mut resources = None;
-    let mut game = game(&mut resources);
+    let mut game = game();
     scene(&mut game, true);
     jump(&mut game, 100);
     // The jump is accepted: Camel.handleStartJump's setDashing(true).
@@ -189,25 +210,22 @@ fn a_saddled_camels_riding_jump_posts_entity_action() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_jump_without_power_or_saddle_posts_nothing() {
-    let mut resources = None;
-    let mut game = game(&mut resources);
+    let mut game = game();
     scene(&mut game, true);
     jump(&mut game, 0);
     assert_eq!(selected(&mut game), None, "no power");
-    let mut resources = None;
-    let mut game = self::game(&mut resources);
+    let mut game = self::game();
     scene(&mut game, false);
     jump(&mut game, 100);
     assert_eq!(selected(&mut game), None, "no saddle");
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn the_scene_sensor_hears_a_mob_beside_it() {
-    let mut resources = None;
-    let mut game = game(&mut resources);
+    let mut game = game();
     scene(&mut game, true);
     assert!(game.run_command("summon pig 11.5 100 10.5 {NoAI:1b,Silent:1b,UUID:[I;51774,0,1,1]}"));
     assert!(game.run_command("damage 0000ca3e-0000-0000-0000-000100000001 1"));
@@ -235,10 +253,9 @@ fn posted_actions(game: &mut Game<'_>, jumps: &[i32]) -> usize {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn control_each_accepted_jump_posts_one_entity_action() {
-    let mut resources = None;
-    let mut game = game(&mut resources);
+    let mut game = game();
     scene(&mut game, true);
     assert_eq!(posted_actions(&mut game, &[0]), 0, "refused: no power");
     assert_eq!(posted_actions(&mut game, &[100]), 1, "one accepted jump");
@@ -247,8 +264,7 @@ fn control_each_accepted_jump_posts_one_entity_action() {
         2,
         "two accepted, one refused"
     );
-    let mut resources = None;
-    let mut game = self::game(&mut resources);
+    let mut game = self::game();
     scene(&mut game, false);
     assert_eq!(posted_actions(&mut game, &[100]), 0, "refused: no saddle");
 }

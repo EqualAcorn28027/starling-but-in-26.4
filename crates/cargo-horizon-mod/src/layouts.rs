@@ -1,5 +1,4 @@
 //! Cached host-side layout probe for packaged mod types.
-use crate::game_pins::GamePins;
 use serde::Deserialize;
 use std::{
     fs,
@@ -92,11 +91,11 @@ type Tool<'a> = &'a dyn Fn(&str) -> Command;
 
 /// Computes layout identities using the mod's resolved dependencies on the host target, with the
 /// launcher's pinned toolchain.
-pub fn build(root: &Path, group_pins: Option<&GamePins>) -> Result<(), String> {
-    build_with(&crate::wasm::pinned, root, group_pins)
+pub fn build(root: &Path) -> Result<(), String> {
+    build_with(&crate::wasm::pinned, root)
 }
 
-fn build_with(tool: Tool, root: &Path, group_pins: Option<&GamePins>) -> Result<(), String> {
+fn build_with(tool: Tool, root: &Path) -> Result<(), String> {
     if !root.join("Cargo.toml").is_file() {
         return Ok(());
     }
@@ -259,45 +258,22 @@ fn build_with(tool: Tool, root: &Path, group_pins: Option<&GamePins>) -> Result<
     source.push_str("println!(\"{}\", serde_json::to_string(&libraries).unwrap()); }\n");
     save(&stage.join("Cargo.toml"), manifest.as_bytes())?;
     save(&stage.join("src/main.rs"), source.as_bytes())?;
-    let project_pins;
-    let pins = match group_pins {
-        Some(pins) => pins,
-        None => {
-            project_pins = GamePins::for_project(&root)?;
-            &project_pins
-        }
-    };
-    save(
-        &stage.join("Cargo.lock"),
-        pins.seed(&metadata.workspace_root.join("Cargo.lock"))?
-            .as_bytes(),
-    )?;
+    let lock = metadata.workspace_root.join("Cargo.lock");
+    if lock.is_file() {
+        save(
+            &stage.join("Cargo.lock"),
+            &fs::read(lock).map_err(|e| e.to_string())?,
+        )?;
+    }
     let rustc = output(tool("rustc").arg("-vV"))?;
     let rustc = String::from_utf8(rustc).map_err(|e| e.to_string())?;
     let host = rustc
         .lines()
         .find_map(|line| line.strip_prefix("host: "))
         .ok_or("rustc did not report its host target")?;
-    let mut cargo = tool("cargo");
-    cargo
-        .arg("metadata")
-        .arg("--manifest-path")
-        .arg(stage.join("Cargo.toml"));
-    let mods = declarations
-        .iter()
-        .map(|(package, id, _)| (package.name.as_str(), id.as_str()))
-        .collect::<Vec<_>>();
-    pins.resolve(cargo, host, &mods)?;
     let bytes = output(
         tool("cargo")
-            .args([
-                "run",
-                "--locked",
-                "--quiet",
-                "--target",
-                host,
-                "--manifest-path",
-            ])
+            .args(["run", "--quiet", "--target", host, "--manifest-path"])
             .arg(stage.join("Cargo.toml"))
             .arg("--target-dir")
             .arg(root.join("target/horizon-mod/probe-target"))
@@ -321,7 +297,7 @@ mod tests {
             "cargo" => Command::new(env!("CARGO")),
             other => Command::new(other),
         };
-        build_with(&tool, root, None)
+        build_with(&tool, root)
     }
 
     /// The probe manifest carries each dependency's resolved features, and a refusal keeps the
@@ -378,7 +354,7 @@ mod tests {
         fs::write(root.join("src/lib.rs"), "pub fn run() {}\n").unwrap();
         let staged = |dependency: &str| {
             fs::write(root.join("Cargo.toml"), format!("[package]\nname = \"addon\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace]\n[dependencies]\nhorizon-mod-api = {{ path = {:?} }}\nlibrary = {{ path = \"library\"{dependency} }}\n", api.to_string_lossy())).unwrap();
-            build_with(&tool, &root, None).unwrap();
+            build_with(&tool, &root).unwrap();
             let manifest =
                 fs::read_to_string(root.join("target/horizon-mod/layout-probe/Cargo.toml"))
                     .unwrap();
@@ -414,7 +390,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            build_with(&tool, &root, None)
+            build_with(&tool, &root)
                 .unwrap_err()
                 .contains("library::Shared")
         );

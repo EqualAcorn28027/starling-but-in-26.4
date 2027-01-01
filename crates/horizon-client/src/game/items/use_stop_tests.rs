@@ -1,7 +1,7 @@
 use super::item_use::interact_vibration_tests::with_game;
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "requires prepared resources"]
 fn spectator_stops_use_at_player_feet() {
     let lines = with_game("minecraft:golden_apple", |game| {
         assert!(game.start_using_item());
@@ -18,48 +18,8 @@ fn spectator_stops_use_at_player_feet() {
     );
 }
 
-/// `LivingEntity.startUsingItem` starts a new `recentKineticEnemies` for a
-/// stack carrying a kinetic weapon, by component: a patched stick resets
-/// the actor's map, a plain stick leaves it.
 #[test]
-#[ignore = "daily"]
-fn a_kinetic_patch_starts_a_new_recent_kinetic_enemies() {
-    use horizon_core::nbt::Tag;
-    with_game("minecraft:stick", |game| {
-        game.stabbed.insert((None, 7), 10);
-        assert!(game.start_using_item());
-        assert!(
-            game.stabbed.contains_key(&(None, 7)),
-            "no kinetic weapon, no new map"
-        );
-    })
-    .expect("prepared resources");
-    with_game("minecraft:stick", |game| {
-        game.held_mut()
-            .as_mut()
-            .expect("the held stick")
-            .data_mut()
-            .set_other(
-                "minecraft:kinetic_weapon",
-                Some(Tag::Compound(horizon_core::nbt::Compound::new())),
-            );
-        game.stabbed.insert((None, 7), 10);
-        game.stabbed.insert((Some(1), 7), 10);
-        assert!(game.start_using_item());
-        assert!(
-            !game.stabbed.contains_key(&(None, 7)),
-            "the actor's map starts new"
-        );
-        assert!(
-            game.stabbed.contains_key(&(Some(1), 7)),
-            "another player's map is untouched"
-        );
-    })
-    .expect("prepared resources");
-}
-
-#[test]
-#[ignore = "daily"]
+#[ignore = "requires prepared resources"]
 fn stopping_spear_use_is_silent() {
     let lines = with_game("minecraft:iron_spear", |game| {
         assert!(game.start_using_item());
@@ -129,7 +89,7 @@ fn guest_action(item: &str, action: u8) -> Vec<String> {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "requires prepared resources"]
 fn guest_swap_stops_at_guest_feet() {
     assert_eq!(
         guest_action("minecraft:golden_apple", 0),
@@ -141,7 +101,7 @@ fn guest_swap_stops_at_guest_feet() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "requires prepared resources"]
 fn guest_hotbar_change_stops_at_guest_feet() {
     assert_eq!(
         guest_action("minecraft:golden_apple", 1),
@@ -153,7 +113,7 @@ fn guest_hotbar_change_stops_at_guest_feet() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "requires prepared resources"]
 fn mod_hotbar_change_stops_at_guest_feet() {
     assert_eq!(
         guest_action("minecraft:golden_apple", 2),
@@ -165,13 +125,13 @@ fn mod_hotbar_change_stops_at_guest_feet() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "requires prepared resources"]
 fn spear_hotbar_change_posts_nothing() {
     assert!(guest_action("minecraft:iron_spear", 1).is_empty());
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "requires prepared resources"]
 fn guest_death_clear_posts_no_finish() {
     assert_eq!(
         guest_action("minecraft:golden_apple", 3),
@@ -183,7 +143,7 @@ fn guest_death_clear_posts_no_finish() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "requires prepared resources"]
 fn axe_disabled_shield_posts_finish() {
     use horizon_client::health::HurtSource;
     use horizon_client::health::{BlockOutcome, NO_ATTACK};
@@ -201,7 +161,6 @@ fn axe_disabled_shield_posts_finish() {
                 knockback: false,
                 canceled: false,
                 dealt: 0.0,
-                shoulders_to_remove: false,
             },
             (None, false),
             HurtSource {
@@ -227,7 +186,7 @@ fn axe_disabled_shield_posts_finish() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "requires prepared resources"]
 fn same_dimension_tp_keeps_use() {
     assert_eq!(
         guest_action("minecraft:golden_apple", 4),
@@ -236,7 +195,7 @@ fn same_dimension_tp_keeps_use() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "requires prepared resources"]
 fn swap_with_emptied_used_slot_clears_silently() {
     use super::native_item_places::tests::{guest, open_to_lan};
     use horizon_client::items::ItemStack;
@@ -269,7 +228,7 @@ fn swap_with_emptied_used_slot_clears_silently() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "requires prepared resources"]
 fn nether_portal_stops_use_in_target_level() {
     use super::native_item_places::tests::{guest, open_to_lan};
     use horizon_client::{chunk::Chunk, items::ItemStack};

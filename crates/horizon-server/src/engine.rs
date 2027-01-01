@@ -2,10 +2,7 @@
 //! game/interface/dedicated/mod.rs). It reads the vanilla files the supervisor writes, takes console commands on stdin and
 //! logs on stdout.
 
-use horizon_platform::mod_package::runtime_leases::Claim;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-use horizon_platform::mod_package::{holder, runtime_leases, selection::LaunchArguments};
-use horizon_server_launch::config::{Entities, ParallelTick, Regions};
+use horizon_server_launch::config::Entities;
 use std::process::Command;
 use std::{
     io::{BufRead, BufReader, Write},
@@ -14,9 +11,6 @@ use std::{
     process::{Child, Stdio},
     time::Duration,
 };
-
-/// Exit code requesting a supervised restart.
-pub const RESTART_EXIT_CODE: i32 = 75;
 
 /// Checks that the game program starts at all: `--help` loads no game files, so it fails only when the
 /// system can't load the program, as on a Linux without the ALSA and udev libraries the full game links
@@ -145,86 +139,26 @@ fn sha256_file(path: &Path) -> std::io::Result<String> {
 }
 
 /// Starts the engine in the server folder, with its console and log piped to the supervisor and its status
-/// on the control endpoint. The returned claims on the folders the game leases must live as long as it
-/// does (empty for a game the launcher does not manage).
+/// on the control endpoint.
 pub fn spawn(
     program: &Path,
     resources: &Path,
     dir: &Path,
     low_memory: bool,
-    parallel_tick: ParallelTick,
+    parallel_tick: bool,
     entities: &Entities,
-    regions: &Regions,
     transfers: Option<&str>,
-) -> Result<(Child, Vec<Claim>), String> {
-    let mut command = command(
+) -> std::io::Result<Child> {
+    command(
         program,
         resources,
         dir,
         low_memory,
         parallel_tick,
         entities,
-        regions,
         transfers,
-    )
-    .map_err(|e| format!("{}: {e}", program.display()))?;
-    let claims = lease(program, &command, dir)?;
-    let child = command
-        .spawn()
-        .map_err(|e| format!("{}: {e}", program.display()))?;
-    Ok((child, claims))
-}
-
-/// What the launcher's launch does for a game it starts, for a game the supervisor starts: the release
-/// it runs from carries its completion marker, and the units the game leases by itself are registered
-/// and held. The supervisor re-reads the release before every start, so this covers the restart an
-/// update switches to; a game installed outside a launcher registry takes no leases, and nothing is
-/// written into its folder.
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-fn lease(program: &Path, command: &Command, dir: &Path) -> Result<Vec<Claim>, String> {
-    let program =
-        std::path::absolute(program).map_err(|e| format!("{}: {e}", program.display()))?;
-    let folder = program
-        .parent()
-        .ok_or_else(|| format!("the game program {} has no folder", program.display()))?;
-    let install = folder
-        .canonicalize()
-        .unwrap_or_else(|_| folder.to_path_buf());
-    // The game looks for the launcher's registry in the folders above its own, and takes no leases
-    // when it finds none.
-    let Some(data) = install
-        .ancestors()
-        .find(|folder| folder.join("run-leases").is_dir())
-        .map(Path::to_path_buf)
-    else {
-        return Ok(Vec::new());
-    };
-    let data = data.canonicalize().unwrap_or(data);
-    let directory = std::path::absolute(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let selection = LaunchArguments::for_command(command).map_err(|e| e.to_string())?;
-    let units =
-        holder::lease_paths(&program, &selection, &data, &directory).map_err(|e| e.to_string())?;
-    // A copied release has no marker of the version it came from; the game opens `.installed` in the
-    // folder it runs from. Only the runtime's own release copies are ours to complete: the marker is
-    // what lists a version as installed, so a version under `versions/` that the cleanup invalidated
-    // keeps it missing even when `[engine] engine.path` starts the game from there.
-    let released = install.starts_with(data.join("server-runtime").join("releases"));
-    if released
-        && units
-            .iter()
-            .any(|(unit, complete)| *complete && *unit == install)
-    {
-        runtime_leases::write_completion(&install)
-            .map_err(|e| format!("{}: {e}", install.display()))?;
-    }
-    runtime_leases::lease_units(&program, &selection, &data, &directory)
-        .map_err(|e| format!("{}: {e}", install.display()))
-}
-
-/// Platforms without the desktop runtime holder take no leases and write no completion markers.
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn lease(_program: &Path, _command: &Command, _dir: &Path) -> Result<Vec<Claim>, String> {
-    Ok(Vec::new())
+    )?
+    .spawn()
 }
 
 /// The command `spawn` runs.
@@ -233,36 +167,17 @@ fn command(
     resources: &Path,
     dir: &Path,
     low_memory: bool,
-    parallel_tick: ParallelTick,
+    parallel_tick: bool,
     entities: &Entities,
-    regions: &Regions,
     transfers: Option<&str>,
 ) -> std::io::Result<Command> {
     let mut command = horizon_server_launch::command_with_transfers(
         program, resources, dir, low_memory, transfers,
     )?;
-    command.env("HORIZON_SUPERVISED", "1");
     // `[engine] parallel_tick`: the game's switch, for a host that cannot set its environment. Off leaves
-    // the variable alone, so one the operator set still works; Auto hands the decision to the game's own
-    // machine, which then shares only the heavy ticks.
-    match parallel_tick {
-        ParallelTick::Off => {}
-        ParallelTick::On => {
-            command.env("HORIZON_PARALLEL_TICK", "1");
-        }
-        ParallelTick::Auto => {
-            command.env("HORIZON_PARALLEL_TICK", "auto");
-        }
-    }
-    // `[regions] enabled`: region ticking has a switch of its own (`HORIZON_REGIONS`), which `parallel_tick` alone
-    // never turns on. It runs on the parallel tick's helpers, so it turns that on too.
-    // A variable the operator already set wins, so `HORIZON_PARALLEL_TICK=0` or `HORIZON_REGIONS=0` still turn it off.
-    if regions.enabled {
-        for (name, value) in [("HORIZON_REGIONS", "1"), ("HORIZON_PARALLEL_TICK", "1")] {
-            if std::env::var_os(name).is_none() {
-                command.env(name, value);
-            }
-        }
+    // the variable alone, so one the operator set still works.
+    if parallel_tick {
+        command.env("HORIZON_PARALLEL_TICK", "1");
     }
     // `[entities] dab`: the game's switch and its three numbers (mobs/dab.rs). Off leaves the variables alone.
     if entities.dab {
@@ -408,9 +323,8 @@ mod tests {
                 &dir,
                 &dir,
                 low_memory,
-                ParallelTick::Off,
+                false,
                 &Entities::default(),
-                &Regions::default(),
                 None,
             )
             .unwrap();
@@ -423,10 +337,8 @@ mod tests {
         assert_eq!(thp(false), None);
     }
 
-    /// `[engine] parallel_tick` reaches the game as its variable: nothing for Off (so one the operator
-    /// set still applies), `1` for On and `auto` for Auto, which the game then decides itself.
     #[test]
-    fn parallel_tick_reaches_the_game_only_when_it_is_set() {
+    fn parallel_tick_reaches_the_game_only_when_it_is_on() {
         let switch = |parallel_tick| {
             let dir = std::env::temp_dir();
             let command = command(
@@ -436,7 +348,6 @@ mod tests {
                 false,
                 parallel_tick,
                 &Entities::default(),
-                &Regions::default(),
                 None,
             )
             .unwrap();
@@ -445,47 +356,8 @@ mod tests {
                 .find(|(k, _)| *k == "HORIZON_PARALLEL_TICK")
                 .and_then(|(_, v)| v.map(|v| v.to_owned()))
         };
-        assert_eq!(switch(ParallelTick::Off), None);
-        assert_eq!(
-            switch(ParallelTick::On).as_deref(),
-            Some(std::ffi::OsStr::new("1"))
-        );
-        assert_eq!(
-            switch(ParallelTick::Auto).as_deref(),
-            Some(std::ffi::OsStr::new("auto"))
-        );
-    }
-
-    #[test]
-    fn regions_reach_the_game_only_when_they_are_on() {
-        let env = |regions: Regions, name: &str| {
-            let dir = std::env::temp_dir();
-            let command = command(
-                Path::new("horizon-client"),
-                &dir,
-                &dir,
-                false,
-                ParallelTick::Off,
-                &Entities::default(),
-                &regions,
-                None,
-            )
-            .unwrap();
-            command
-                .get_envs()
-                .find(|(k, _)| *k == name)
-                .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
-        };
-        let on = Regions {
-            enabled: true,
-            ..Regions::default()
-        };
-        assert_eq!(
-            env(on.clone(), "HORIZON_PARALLEL_TICK").as_deref(),
-            Some("1")
-        );
-        assert_eq!(env(on, "HORIZON_REGIONS").as_deref(), Some("1"));
-        assert_eq!(env(Regions::default(), "HORIZON_REGIONS"), None);
+        assert_eq!(switch(true).as_deref(), Some(std::ffi::OsStr::new("1")));
+        assert_eq!(switch(false), None);
     }
 
     #[test]
@@ -497,9 +369,8 @@ mod tests {
                 &dir,
                 &dir,
                 false,
-                ParallelTick::Off,
+                false,
                 &entities,
-                &Regions::default(),
                 None,
             )
             .unwrap();
@@ -552,9 +423,8 @@ mod tests {
                 &dir,
                 &dir,
                 false,
-                ParallelTick::Off,
+                false,
                 &Entities::default(),
-                &Regions::default(),
                 transfers,
             )
             .unwrap();
@@ -708,20 +578,15 @@ mod tests {
                 &root.join("res"),
                 &server,
                 false,
-                ParallelTick::Off,
+                false,
                 &Entities::default(),
-                &Regions::default(),
                 None,
             ) {
-                Err(e) if e.contains("Text file busy") && tries < 50 => {
+                Err(e) if e.raw_os_error() == Some(26) && tries < 50 => {
                     tries += 1;
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
-                child => {
-                    // The claims stay held until the game this test started is gone.
-                    let (mut child, _claims) = child.unwrap();
-                    break child.wait();
-                }
+                child => break child.unwrap().wait(),
             }
         };
         std::fs::remove_dir_all(&root).unwrap();
@@ -769,87 +634,5 @@ mod tests {
             ))
         );
         std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    /// The launcher's data folder with a registry, a release it copied and the server's folder.
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    fn managed(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
-        let data = root.join("data");
-        std::fs::create_dir_all(data.join("run-leases")).unwrap();
-        let install = data.join("server-runtime/releases/v1");
-        std::fs::create_dir_all(&install).unwrap();
-        std::fs::create_dir_all(data.join("server-runtime/game-files/horizon-client/26.3"))
-            .unwrap();
-        let server = data.join("servers/survival");
-        std::fs::create_dir_all(&server).unwrap();
-        (install, server, data)
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    #[test]
-    fn a_managed_release_gets_its_marker_and_its_units() {
-        let root =
-            std::env::temp_dir().join(format!("horizon-engine-lease-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let (install, server, _data) = managed(&root);
-        let program = install.join("horizon-client.exe");
-        std::fs::write(&program, "game").unwrap();
-        let resources = root.join("data/server-runtime/game-files/horizon-client/26.3");
-        let command = horizon_server_launch::command(&program, &resources, &server, false).unwrap();
-        // An update switches `current` to a release nobody prepared: the start prepares it.
-        let claims = lease(&program, &command, &server).unwrap();
-        assert!(!claims.is_empty(), "the units the game leases are held");
-        assert_eq!(
-            std::fs::metadata(install.join(".installed")).unwrap().len(),
-            0
-        );
-        drop(claims);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn an_unmanaged_install_is_left_alone() {
-        let root =
-            std::env::temp_dir().join(format!("horizon-engine-unmanaged-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let install = root.join("releases/v1");
-        std::fs::create_dir_all(&install).unwrap();
-        let program = install.join("horizon-client.exe");
-        std::fs::write(&program, "game").unwrap();
-        let server = root.join("server");
-        std::fs::create_dir_all(&server).unwrap();
-        let command = horizon_server_launch::command(&program, &install, &server, false).unwrap();
-        // No launcher registry above the game: the game takes no leases, so nothing is written.
-        assert!(lease(&program, &command, &server).unwrap().is_empty());
-        assert!(!install.join(".installed").exists());
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// `[engine] engine.path` may name a launcher version whose marker Windows cleanup removed
-    /// because it couldn't rename the folder. The game still takes its leases there, but the marker
-    /// is what lists the version as installed: only the runtime's own release copies are completed.
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    #[test]
-    fn a_launcher_version_keeps_the_marker_the_cleanup_removed() {
-        let root =
-            std::env::temp_dir().join(format!("horizon-engine-version-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let data = root.join("data");
-        std::fs::create_dir_all(data.join("run-leases")).unwrap();
-        let install = data.join("versions/26.3");
-        std::fs::create_dir_all(&install).unwrap();
-        let program = install.join("horizon-client.exe");
-        std::fs::write(&program, "game").unwrap();
-        let server = data.join("servers/survival");
-        std::fs::create_dir_all(&server).unwrap();
-        let command = horizon_server_launch::command(&program, &install, &server, false).unwrap();
-        let claims = lease(&program, &command, &server).unwrap();
-        assert!(
-            !claims.is_empty(),
-            "the units the game leases are still held"
-        );
-        assert!(!install.join(".installed").exists());
-        drop(claims);
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

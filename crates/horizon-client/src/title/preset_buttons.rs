@@ -1,14 +1,6 @@
 use super::*;
 impl Title {
     pub(super) fn buttons(&self, w: f32, h: f32) -> Vec<Button> {
-        let mut buttons = self.raw_buttons(w, h);
-        if !self.removed_children.is_empty() {
-            buttons.retain(|b| !self.is_child_removed(&self.child_id(b)));
-        }
-        buttons
-    }
-
-    pub(super) fn raw_buttons(&self, w: f32, h: f32) -> Vec<Button> {
         // The game rules draw and press their own.
         if self.rules.borrow().is_some() {
             return Vec::new();
@@ -19,10 +11,8 @@ impl Title {
             y,
             w,
             label: label.into(),
-            label_key: None,
             enabled,
             id,
-            agent_id: None,
             icon: None,
             trailing: None,
             action: None,
@@ -30,14 +20,7 @@ impl Title {
         match &self.mode {
             Mode::Main => {
                 let cx = (w / 2.0).floor();
-                let added = self.added_buttons();
-                let extra = added.len() as f32;
-                let mut y = (h / 4.0).floor() + 48.0;
-                if !added.is_empty() {
-                    // Lift on short screens so Options/Quit stay clear of the copyright line.
-                    y = y.min(h - 128.0 - extra * 24.0);
-                }
-                let shift = extra * 24.0;
+                let y = (h / 4.0).floor() + 48.0;
                 let mut buttons = vec![
                     b(
                         cx - 100.0,
@@ -46,9 +29,7 @@ impl Title {
                         &lang::get_or("menu.singleplayer", "Singleplayer"),
                         true,
                         1,
-                    )
-                    .identified("singleplayer")
-                    .key("menu.singleplayer"),
+                    ),
                     b(
                         cx - 100.0,
                         y + 24.0,
@@ -56,9 +37,7 @@ impl Title {
                         &lang::get_or("menu.multiplayer", "Multiplayer"),
                         self.allows_multiplayer,
                         4,
-                    )
-                    .identified("multiplayer")
-                    .key("menu.multiplayer"),
+                    ),
                     b(
                         cx - 100.0,
                         y + 48.0,
@@ -68,46 +47,35 @@ impl Title {
                         // multiplayer is.
                         self.allows_multiplayer,
                         8,
-                    )
-                    .identified("minecraft-realms")
-                    .key("menu.online"),
-                ];
-                for (i, (id, button)) in added.into_iter().enumerate() {
-                    let mut added = b(
+                    ),
+                    b(
                         cx - 100.0,
-                        y + 72.0 + i as f32 * 24.0,
-                        200.0,
-                        &lang::get(button.label()),
+                        y + 96.0,
+                        98.0,
+                        &lang::get_or("menu.options", "Options..."),
                         true,
-                        id,
+                        3,
                     )
-                    .key(button.label());
-                    if matches!(button.opens(), horizon_hooks::title::Opens::Mods) && i == 0 {
-                        added = added.identified("mods");
-                    }
-                    buttons.push(added);
-                }
+                    .does(crate::widgets::Action::Options),
+                    b(
+                        cx + 2.0,
+                        y + 96.0,
+                        98.0,
+                        &lang::get_or("menu.quit", "Quit Game"),
+                        true,
+                        2,
+                    )
+                    .does(crate::widgets::Action::Exit),
+                ];
                 // CommonButtons' icon buttons; Horizon's Join a Friend (an
-                // invite code) sits behind vanilla's Friends button.
-                for (i, (key, plain, agent_id, id, icon)) in [
-                    (
-                        "gui.friends.open",
-                        "Friends",
-                        "friends",
-                        5,
-                        "friends/friends",
-                    ),
-                    (
-                        "options.language",
-                        "Language...",
-                        "language",
-                        6,
-                        "icon/language",
-                    ),
+                // invite code) sits behind vanilla's Friends button. Starling keeps its Mods in
+                // Options > Mods (the switches and Compile), as in 0.8.0: three icons, centred.
+                for (i, (key, plain, id, icon)) in [
+                    ("gui.friends.open", "Friends", 5, "friends/friends"),
+                    ("options.language", "Language...", 6, "icon/language"),
                     (
                         "options.accessibility",
                         "Accessibility Settings...",
-                        "accessibility-settings",
                         7,
                         "icon/accessibility",
                     ),
@@ -117,43 +85,22 @@ impl Title {
                 {
                     let mut button = b(
                         cx - 34.0 + i as f32 * 24.0,
-                        y + 72.0 + shift,
+                        y + 72.0,
                         20.0,
                         &lang::get_or(key, plain),
                         id != 5 || crate::net::joins_friends(),
                         id,
-                    )
-                    .identified(agent_id)
-                    .key(key);
+                    );
                     button.icon = Some((icon, 15.0));
                     buttons.push(button);
                 }
-                buttons.push(
-                    b(
-                        cx - 100.0,
-                        y + 96.0 + shift,
-                        98.0,
-                        &lang::get_or("menu.options", "Options..."),
-                        true,
-                        3,
-                    )
-                    .identified("options")
-                    .key("menu.options")
-                    .does(crate::widgets::Action::Options),
-                );
-                buttons.push(
-                    b(
-                        cx + 2.0,
-                        y + 96.0 + shift,
-                        98.0,
-                        &lang::get_or("menu.quit", "Quit Game"),
-                        true,
-                        2,
-                    )
-                    .identified("quit-game")
-                    .key("menu.quit")
-                    .does(crate::widgets::Action::Exit),
-                );
+                // Starling's account, where the game signs in itself: in the top left corner,
+                // clear of the logo, so vanilla's buttons stay as they are.
+                if crate::accounts::in_game() {
+                    buttons.push(b(4.0, 4.0, 120.0, &account::main_label(), true, 80));
+                }
+                // Starling on Android: the way back to the launcher is the control hub's "H"
+                // (android_control_ui's Launcher), from any screen.
                 buttons
             }
             Mode::Select { worlds, selected } => {
@@ -161,21 +108,12 @@ impl Title {
                 // SelectWorldScreen.updateButtonStatus: primaryActionMessage, canEdit, canRecreate.
                 let corrupted = world.is_some_and(|w| w.corrupted);
                 let editable = world.is_some_and(WorldEntry::can_edit);
-                let (play, play_id) = if corrupted {
-                    (
-                        lang::get_or("recover_world.button", "Attempt to Recover"),
-                        "attempt-to-recover",
-                    )
+                let play = if corrupted {
+                    lang::get_or("recover_world.button", "Attempt to Recover")
                 } else if world.is_some_and(|w| w.file_fixing) {
-                    (
-                        lang::get_or("selectWorld.upgrade_and_play", "Upgrade and Play"),
-                        "upgrade-and-play",
-                    )
+                    lang::get_or("selectWorld.upgrade_and_play", "Upgrade and Play")
                 } else {
-                    (
-                        lang::get_or("selectWorld.select", "Play Selected World"),
-                        "play-selected-world",
-                    )
+                    lang::get_or("selectWorld.select", "Play Selected World")
                 };
                 vec![
                     b(
@@ -185,8 +123,7 @@ impl Title {
                         &play,
                         world.is_some_and(WorldEntry::can_play),
                         10,
-                    )
-                    .identified(play_id),
+                    ),
                     b(
                         (w / 2.0).floor() + 4.0,
                         h - 52.0,
@@ -194,8 +131,7 @@ impl Title {
                         &lang::get_or("selectWorld.create", "Create New World"),
                         true,
                         11,
-                    )
-                    .identified("create-new-world"),
+                    ),
                     b(
                         (w / 2.0).floor() - 154.0,
                         h - 28.0,
@@ -203,8 +139,7 @@ impl Title {
                         &lang::get_or("selectWorld.edit", "Edit"),
                         editable,
                         13,
-                    )
-                    .identified("edit"),
+                    ),
                     b(
                         (w / 2.0).floor() - 75.0,
                         h - 28.0,
@@ -212,8 +147,7 @@ impl Title {
                         &lang::get_or("selectWorld.delete", "Delete"),
                         selected.is_some(),
                         14,
-                    )
-                    .identified("delete"),
+                    ),
                     b(
                         (w / 2.0).floor() + 4.0,
                         h - 28.0,
@@ -221,8 +155,7 @@ impl Title {
                         &lang::get_or("selectWorld.recreate", "Re-Create"),
                         editable,
                         15,
-                    )
-                    .identified("re-create"),
+                    ),
                     b(
                         (w / 2.0).floor() + 83.0,
                         h - 28.0,
@@ -231,7 +164,6 @@ impl Title {
                         true,
                         12,
                     )
-                    .identified("back")
                     .does(crate::widgets::Action::Back),
                 ]
             }
@@ -249,7 +181,6 @@ impl Title {
                     true,
                     94,
                 )
-                .identified("done")
                 .does(crate::widgets::Action::Done),
                 b(
                     w / 2.0 + 5.0,
@@ -259,7 +190,6 @@ impl Title {
                     true,
                     95,
                 )
-                .identified("cancel")
                 .does(crate::widgets::Action::Back),
             ],
             Mode::Edit {
@@ -316,8 +246,7 @@ impl Title {
                         top + 214.0,
                         98.0,
                         &lang::get_or("selectWorld.edit.save", "Save"),
-                        // EditWorldScreen: `renameButton.active = !StringUtil.isBlank(name)`.
-                        !horizon_core::java_character::is_blank(name),
+                        !name.trim().is_empty(),
                         35,
                     ),
                     b(
@@ -330,7 +259,7 @@ impl Title {
                     )
                     .does(crate::widgets::Action::Cancel),
                 ];
-                // Horizon's opt-in (arismoko/horizon#2554), in the row vanilla leaves empty above Save.
+                // Horizon's opt-in (#2554), in the row vanilla leaves empty above Save.
                 if *adopt_regions {
                     buttons.push(b(
                         x,
@@ -389,51 +318,6 @@ impl Title {
                         38,
                     )
                     .does(crate::widgets::Action::Cancel),
-                ]
-            }
-            Mode::WorldRequest { .. } => {
-                let area = world_request_layout((w, h));
-                vec![
-                    b(
-                        area.yes_x,
-                        area.buttons_y,
-                        area.button_w,
-                        &lang::get_or("gui.yes", "Yes"),
-                        true,
-                        104,
-                    ),
-                    b(
-                        area.no_x,
-                        area.buttons_y,
-                        area.button_w,
-                        &lang::get_or("gui.no", "No"),
-                        true,
-                        105,
-                    ),
-                ]
-            }
-            // ConfirmScreen's Yes and No under the question.
-            Mode::ConfirmCreation { .. } => {
-                let y = confirm_top(h, self.message_lines.get())
-                    + 41.0
-                    + self.message_lines.get() as f32 * 9.0;
-                vec![
-                    b(
-                        (w / 2.0).floor() - 152.0,
-                        y,
-                        150.0,
-                        &lang::get_or("gui.yes", "Yes"),
-                        true,
-                        106,
-                    ),
-                    b(
-                        (w / 2.0).floor() + 2.0,
-                        y,
-                        150.0,
-                        &lang::get_or("gui.no", "No"),
-                        true,
-                        107,
-                    ),
                 ]
             }
             Mode::LowDiskSpace { .. } => {
@@ -738,6 +622,11 @@ impl Title {
                     .collect()
             }
             Mode::Backup { .. } => Vec::new(),
+            Mode::Account(screen) => screen
+                .buttons(w, h)
+                .into_iter()
+                .map(|(x, y, bw, label, enabled, id)| b(x, y, bw, &label, enabled, id))
+                .collect(),
             Mode::Multiplayer(screen) => screen
                 .buttons(w, h)
                 .into_iter()

@@ -1,4 +1,4 @@
-//! `register_entity_renderers` for living types (arismoko/horizon#860 stage 3): a renderer registered for a type
+//! `register_entity_renderers` for living types (#860 stage 3): a renderer registered for a type
 //! drawn as a mob draws in place of the type's model and vanilla layers, reading the living
 //! frame; the mods' layers and the render hook pair still run around it, a canceled
 //! `render_living_pre` skips it, and a failing renderer leaves the type its own model until a
@@ -20,7 +20,6 @@ use std::sync::{
 struct Heard {
     events: Vec<String>,
     cancel: Vec<u32>,
-    posed: Vec<u32>,
 }
 
 type Shared = Arc<Mutex<Heard>>;
@@ -108,10 +107,6 @@ impl Hooks for Scene {
     ) {
         let zombie = Arc::new(Zombie(self.heard.clone()));
         event.renderers.register("minecraft:zombie".into(), zombie);
-        let cube = Arc::new(Zombie(self.heard.clone()));
-        event
-            .renderers
-            .register("minecraft:sulfur_cube".into(), cube);
         let skeleton = self.skeleton.clone();
         event
             .renderers
@@ -146,13 +141,6 @@ impl Hooks for Scene {
             .events
             .push(format!("living_post {}", event.entity.id));
     }
-    fn living_model_posed(
-        &self,
-        _: &dyn mod_api::LoopContext,
-        event: &mut mod_api::LivingModelPosedEvent<'_>,
-    ) {
-        self.heard.lock().unwrap().posed.push(event.entity.id);
-    }
 }
 
 /// The camera, south of the entity and looking at it.
@@ -178,9 +166,9 @@ fn frame(game: &mut Game<'_>, kind: &str, id: u32) -> Vec<Vertex> {
     (mob.body_yaw, mob.previous_body_yaw) = (30.0, 30.0);
     game.mobs.clear();
     game.mobs.push(mob);
-    game.prepare_entity_culling(glam::DVec3::ZERO);
+    game.prepare_entity_culling();
     let mut out = Vec::new();
-    game.joined_geometry(CAMERA, 1.0, None, &mut out, &mut Vec::new());
+    game.mob_geometry(CAMERA, 1.0, &mut out);
     out
 }
 
@@ -223,7 +211,7 @@ fn in_scene(test: &str, check: impl FnOnce(&mut Game<'_>, &Shared, &Flaky)) {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_registered_living_type_draws_its_renderer_in_place_of_its_model() {
     in_scene(
         "a_registered_living_type_draws_its_renderer_in_place_of_its_model",
@@ -252,115 +240,7 @@ fn a_registered_living_type_draws_its_renderer_in_place_of_its_model() {
 }
 
 #[test]
-#[ignore = "daily"]
-fn an_invisible_sulfur_cube_carrying_a_block_runs_a_registered_renderer() {
-    in_scene(
-        "an_invisible_sulfur_cube_carrying_a_block_runs_a_registered_renderer",
-        |game, heard, _| {
-            let kind = game
-                .res
-                .mob_types()
-                .get("minecraft:sulfur_cube")
-                .unwrap()
-                .clone();
-            let at = horizon_core::geometry::Vec3::new(0.5, 64.0, 0.5);
-            let mut cube = Mob::new(97, kind, at, 30.0);
-            (cube.body_yaw, cube.previous_body_yaw) = (30.0, 30.0);
-            cube.invisible = true;
-            cube.extra.set_body(Some("minecraft:tnt".into()));
-            game.mobs.clear();
-            game.mobs.push(cube);
-            game.prepare_entity_culling(glam::DVec3::ZERO);
-            let mut out = Vec::new();
-            game.joined_geometry(CAMERA, 1.0, None, &mut out, &mut Vec::new());
-            assert_eq!(
-                quads(&out),
-                [100.0],
-                "the registered renderer takes ownership and suppresses the vanilla contained block"
-            );
-            assert_eq!(
-                events(heard),
-                [
-                    "living_pre 97",
-                    "renderer 97 body 30 baby false Standing",
-                    "living_post 97"
-                ]
-            );
-        },
-    );
-}
-
-#[test]
-#[ignore = "daily"]
-fn a_screens_entity_keeps_the_layers_beside_a_registered_renderer() {
-    in_scene(
-        "a_screens_entity_keeps_the_layers_beside_a_registered_renderer",
-        |game, heard, _| {
-            let kind = game
-                .res
-                .mob_types()
-                .get("minecraft:zombie")
-                .unwrap()
-                .clone();
-            let at = horizon_core::geometry::Vec3::new(0.5, 64.0, 0.5);
-            let zombie = Mob::new_remote(93, kind, at, 0.0);
-            let mut out = Vec::new();
-            game.gui_entity_geometry(&zombie, &mut out);
-            // Seen from its feet: the renderer's quad 100 up, then the layer's 200 up.
-            let heights: Vec<f32> = out
-                .chunks(4)
-                .map(|q| q.iter().map(|v| v.pos[1]).fold(f32::MAX, f32::min).round())
-                .collect();
-            assert_eq!(
-                heights,
-                [100.0, 200.0],
-                "both geometries, and no vanilla model"
-            );
-            let heard = events(heard);
-            assert_eq!(heard.len(), 2, "{heard:?}");
-            assert!(heard[0].starts_with("renderer 93 "), "{heard:?}");
-            assert_eq!(heard[1], "layer 93 parts false");
-        },
-    );
-}
-
-#[test]
-#[ignore = "daily"]
-fn a_screens_local_player_draw_reports_the_server_id_to_living_model_posed() {
-    in_scene(
-        "a_screens_local_player_draw_reports_the_server_id_to_living_model_posed",
-        |game, heard, _| {
-            game.player = Some(
-                horizon_client::motion::PlayerMotion::new(
-                    game.motion,
-                    horizon_core::geometry::Vec3::new(0.5, 64.0, 0.5),
-                )
-                .expect("a player"),
-            );
-            game.player.as_mut().expect("a player").entity_id = 77;
-            let kind = game
-                .res
-                .player_type()
-                .clone()
-                .expect("a player type");
-            let at = horizon_core::geometry::Vec3::new(0.5, 64.0, 0.5);
-            // The local player's own model as a screen draws it: synthetic id 0.
-            let local = Mob::new(0, kind, at, 0.0);
-            let mut out = Vec::new();
-            game.gui_entity_geometry(&local, &mut out);
-            assert!(!out.is_empty(), "the player model draws");
-            let posed = heard.lock().unwrap().posed.clone();
-            assert!(!posed.is_empty(), "a posed body reports to the listener");
-            assert!(
-                posed.iter().all(|&id| id == 77),
-                "the synthetic id 0 is told as the server id: {posed:?}"
-            );
-        },
-    );
-}
-
-#[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_canceled_living_pre_skips_a_registered_renderer() {
     in_scene(
         "a_canceled_living_pre_skips_a_registered_renderer",
@@ -376,7 +256,7 @@ fn a_canceled_living_pre_skips_a_registered_renderer() {
 /// A failing renderer leaves the type its model and is asked no more; only a reload's fresh table
 /// asks it again.
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_failed_renderer_draws_the_types_model_until_a_resource_reload() {
     in_scene(
         "a_failed_renderer_draws_the_types_model_until_a_resource_reload",
@@ -400,7 +280,7 @@ fn a_failed_renderer_draws_the_types_model_until_a_resource_reload() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_sleeping_or_baby_frame_reads_as_the_model_lays_it() {
     super::native_entity_refs::tests::with_client_game(|game| {
         let kind = game
@@ -424,7 +304,7 @@ fn a_sleeping_or_baby_frame_reads_as_the_model_lays_it() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn own_yaw_is_independent_of_body_rotation_across_a_wrap() {
     super::native_entity_refs::tests::with_client_game(|game| {
         let kind = game
@@ -452,7 +332,7 @@ fn own_yaw_is_independent_of_body_rotation_across_a_wrap() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn extracted_living_signs_death_time_and_hurt_overlay_are_literal() {
     super::native_entity_refs::tests::with_client_game(|game| {
         let kind = game

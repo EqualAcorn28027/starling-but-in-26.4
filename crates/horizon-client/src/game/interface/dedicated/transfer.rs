@@ -16,13 +16,10 @@ use serde_json::{Value, json};
 use std::time::Instant;
 
 impl Game<'_> {
-    /// A player control request returns one JSON line, `{"ok": true, ...}` or
-    /// `{"error": "..."}`. Each proxy transfer writes one line to the log with what became of it
+    /// A proxy's `player-*` request; the reply is one JSON line, `{"ok": true, ...}` or
+    /// `{"error": "..."}`. Each request writes one line to the log with what became of it
     /// (`arrivals::request_log`): a hand-over that failed leaves a trace.
     pub(super) fn player_request(&mut self, verb: &str, args: &str) -> Value {
-        if verb == "view-center" {
-            return self.control_view_center(args);
-        }
         // The name is read before the request runs: a release or a drop takes the player away.
         let name = args
             .split_whitespace()
@@ -43,42 +40,6 @@ impl Game<'_> {
         reply
     }
 
-    /// Controls targeting a player a region holds are sent to that region as a task it runs at
-    /// its next tick, between two of its ticks as here, and answered from there. False when this game answers.
-    pub(super) fn forward_player_request(
-        &mut self,
-        verb: &str,
-        args: &str,
-        reply: &std::sync::mpsc::Sender<String>,
-    ) -> bool {
-        if !matches!(verb, "player-export" | "player-release" | "view-center") {
-            return false;
-        }
-        let Some(uuid) = args
-            .split_whitespace()
-            .next()
-            .and_then(arrivals::parse_uuid)
-        else {
-            return false;
-        };
-        if !self.away_player(uuid) {
-            return false;
-        }
-        let (verb, args) = (verb.to_owned(), args.to_owned());
-        let (reply, gone) = (reply.clone(), reply.clone());
-        self.regions.tasks.entity(
-            uuid,
-            move |owner| {
-                let answer = owner.player_request(&verb, &args);
-                let _ = reply.send(answer.to_string());
-            },
-            Some(Box::new(move |_| {
-                let _ = gone.send(json!({ "error": "the player is not here" }).to_string());
-            })),
-        );
-        true
-    }
-
     /// Once a stop has begun (`/stop` from the console, a player or the control endpoint, or a stop
     /// signal), the transfers know it before the next request is answered: what would bring a player
     /// in is refused from then on, and the ways out stay open (`arrivals::Transfers::stopping`).
@@ -94,11 +55,6 @@ impl Game<'_> {
     /// (`arrivals::StopWait`), every login refused, the server ticking on. A second `stop` ends the
     /// wait; a second signal ends the process (`horizon_threads::catch_stop_signals`).
     pub(super) fn stop_now(&mut self, state: &super::ServerState) -> bool {
-        // A panic on another thread ends the process once this run has saved
-        // (`dedicated::EmergencyStop`): no transfer wait holds it back.
-        if self.stopped_by_a_crash() {
-            return true;
-        }
         let asked = std::mem::take(&mut state.lists.lock().unwrap().stop);
         let stop = asked || horizon_threads::stop_requests() > 0;
         let Some(host) = self.lan.as_mut() else {
@@ -226,8 +182,6 @@ impl Game<'_> {
             Ok(v) => v,
             Err(e) => return json!({ "error": format!("the request is not JSON: {e}") }),
         };
-        // The record's stacks are built against this world's item prototypes.
-        let prototypes = self.items().component_defaults.clone();
         let Some(host) = self.lan.as_mut() else {
             return json!({ "error": "the server is not open to players" });
         };
@@ -250,7 +204,6 @@ impl Game<'_> {
         let result = horizon_client::lan::import::import_player(
             &mut host.hub,
             &self.motion.attributes,
-            &prototypes,
             uuid,
             &request,
         );
@@ -358,28 +311,15 @@ impl Game<'_> {
         let host = self.lan.as_mut().expect("server host is present");
         let i = host.hub.imported_arrival(uuid, id)?;
         let g = host.hub.guests.take_for_save(i);
-        let provenance = host.hub.provenance_on();
         let written =
-            horizon_client::lan::playerdata::save_now_disk(&g, &self.world_root, provenance)
-                .and_then(|()| {
-                    self.write_arrival_records(
-                        self.lan.as_ref().expect("server host is present"),
-                        &g,
-                    )
-                });
+            horizon_client::lan::playerdata::save_now(&g, &self.world_root).and_then(|()| {
+                self.write_arrival_records(self.lan.as_ref().expect("server host is present"), &g)
+            });
         let name = g.name.clone();
         let host = self.lan.as_mut().expect("server host is present");
         host.hub.guests.insert(i, g);
         written?;
         let announced = host.hub.confirm_arrival(uuid, id)?;
-        if let Some(conn) = self
-            .lan
-            .as_ref()
-            .and_then(|host| host.hub.guests.iter().find(|g| g.uuid == uuid))
-            .map(|g| g.conn)
-        {
-            self.send_held_initial_tree(conn);
-        }
         let directory = horizon_client::lan::playerdata::directory(&self.world_root);
         self.native_player_save_to_file(uuid, &name, &directory);
         self.arrival_placed(uuid, &name, announced);
@@ -418,12 +358,11 @@ impl Game<'_> {
         // The menu closes in the player's own level, as when it leaves (`game/network/lan/mod.rs`'s close of
         // every guest): a chest's lid, a villager's trade and a dropped cursor stack belong there.
         let back = self.dim;
-        let level = Dim::from_name(host.hub.guests[i].dimension);
+        let level = Dim::from_id(&host.hub.guests[i].dimension);
         if let Err(e) = self.enter_level(level) {
             return json!({ "error": format!("the player's level could not be opened: {e}") });
         }
-        // Nothing is sent to the client by this: it is for a player who is leaving. A dead
-        // player's stacks drop where it died instead of going with it (`lan_place_back`).
+        // Nothing is sent to the client by this: it is for a player who is leaving.
         self.guest_close_all(conn);
         // The inventory's own 2x2 grid too (`InventoryMenu.removed`): `guest_close_all` empties it
         // only with a real `ContainerClose(0)`, and a frozen client's is dropped. Its items are

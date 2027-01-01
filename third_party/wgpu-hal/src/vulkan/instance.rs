@@ -1,6 +1,6 @@
 use alloc::{borrow::ToOwned as _, boxed::Box, ffi::CString, string::String, sync::Arc, vec::Vec};
 use core::{
-    ffi::{c_void, CStr},
+    ffi::{CStr, c_void},
     marker::PhantomData,
     slice,
     str::FromStr,
@@ -9,11 +9,7 @@ use std::thread;
 
 use arrayvec::ArrayVec;
 use ash::{ext, khr, vk};
-use wgpu_sync::RwLock;
-
-/// Name of the `VK_OHOS_surface` extension. Used with [`super::Instance::create_surface_ohos`].
-#[cfg(target_env = "ohos")]
-const OHOS_SURFACE_EXTENSION_NAME: &CStr = c"VK_OHOS_surface";
+use parking_lot::RwLock;
 
 unsafe extern "system" fn debug_utils_messenger_callback(
     message_severity: vk::DebugUtilsMessageSeverityFlagsEXT,
@@ -80,22 +76,6 @@ unsafe extern "system" fn debug_utils_messenger_callback(
     // https://github.com/gfx-rs/wgpu/issues/7696
     const VUID_STANDALONESPIRV_NONE_10684: i32 = 0xb210f7c2_u32 as i32;
     if cd.message_id_number == VUID_STANDALONESPIRV_NONE_10684 {
-        return vk::FALSE;
-    }
-
-    // The validation layers deliver the output of a shader's `debugPrintf` through the
-    // regular debug messenger callback, rather than through a dedicated channel.
-    //the layers tag them with this magic `messageIdNumber`, which they document precisely so that
-    // callbacks like this one can pick them out.
-    // See https://github.com/KhronosGroup/Vulkan-ValidationLayers/blob/main/docs/debug_printf.md
-    const DEBUG_PRINTF_MESSAGE_ID: i32 = 0x4fe1fef9;
-    if cd.message_id_number == DEBUG_PRINTF_MESSAGE_ID {
-        // SAFETY: Vulkan keeps the null-terminated message valid for this callback.
-        let message =
-            unsafe { cd.message_as_c_str() }.map_or(Cow::Borrowed(""), CStr::to_string_lossy);
-
-        log::info!("[shader debugPrintf] {}", message);
-
         return vk::FALSE;
     }
 
@@ -178,69 +158,7 @@ unsafe extern "system" fn debug_utils_messenger_callback(
         crate::VALIDATION_CANARY.add(message.to_string());
     }
 
-    // We disable this on Apple because there are numerous issues, some of
-    // which raise generic errors that we can't match by VUID. See
-    // <https://github.com/gfx-rs/wgpu/issues/9184> and
-    // <https://github.com/gfx-rs/wgpu/issues/9187>.
-    #[cfg(all(
-        debug_assertions,
-        feature = "internal_error_panic",
-        not(target_vendor = "apple")
-    ))]
-    if level == log::Level::Error
-        && message_type.contains(vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION)
-        && !cts_error_is_waived(cd.message_id_number)
-    {
-        use alloc::string::ToString as _;
-        panic!("{}", message.to_string());
-    }
-
     vk::FALSE
-}
-
-/// Validation errors known to fire when running the CTS.
-///
-/// These waivers are keyed off the `WGPU_CTS_XTASK` environment variable, which
-/// is set in `xtask/src/cts.rs`.
-#[cfg(all(
-    debug_assertions,
-    feature = "internal_error_panic",
-    not(target_vendor = "apple")
-))]
-fn cts_error_is_waived(message_id_number: i32) -> bool {
-    use wgpu_sync::Lazy;
-
-    static WGPU_CTS_XTASK: Lazy<bool> = Lazy::new(|| std::env::var_os("WGPU_CTS_XTASK").is_some());
-
-    if !*WGPU_CTS_XTASK {
-        return false;
-    }
-
-    const WAIVED_MESSAGE_IDS: &[i32] = &[
-        // VUID-SampleMask-SampleMask-04359
-        // e.g. webgpu:api,validation,render_pipeline,inter_stage:max_variables_count,*
-        0x34d444b2_u32 as i32,
-        // VUID-vkCmdCopyImage-srcImage-01728
-        // e.g. webgpu:api,validation,encoding,cmds,copyTextureToTexture:*
-        0x6b654496_u32 as i32,
-        // VUID-StandaloneSpirv-OpImageQuerySizeLod-04659
-        // e.g. webgpu:shader,execution,expression,call,builtin,textureNumLayers:*
-        0x82396078_u32 as i32,
-        // VUID-RuntimeSpirv-Location-06272
-        // e.g. webgpu:api,validation,render_pipeline,inter_stage:max_variables_count,*
-        0xa3614f8b_u32 as i32,
-        // VUID-VkViewport-width-01770
-        // e.g. webgpu:api,validation,encoding,cmds,render,dynamic_state:*
-        0xa4164ba5_u32 as i32,
-        // VUID-VkImageViewCreateInfo-image-04441
-        // e.g. webgpu:api,validation,createView:texture_view_usage:*
-        0xb75da543_u32 as i32,
-        // VUID-VkBufferCreateInfo-None-09500
-        // e.g. webgpu:api,validation,buffer,create:usage,*
-        0xf6d454db_u32 as i32,
-    ];
-
-    WAIVED_MESSAGE_IDS.contains(&message_id_number)
 }
 
 impl super::DebugUtilsCreateInfo {
@@ -269,6 +187,25 @@ impl super::InstanceShared {
 
     pub fn extensions(&self) -> &[&'static CStr] {
         &self.extensions[..]
+    }
+}
+
+/// A custom libvulkan's `vkGetInstanceProcAddr` (Starling's custom GPU driver on Android),
+/// set before `init`: `init_with_callback` loads the entry points through it instead of the
+/// system's libvulkan. 0 (the default) loads the system driver.
+static CUSTOM_GET_INSTANCE_PROC_ADDR: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Use `addr` (`vkGetInstanceProcAddr` resolved from an already loaded libvulkan) for the
+/// next Vulkan instances instead of the system's libvulkan. Starling's custom GPU driver.
+pub fn set_custom_get_instance_proc_addr(addr: usize) {
+    CUSTOM_GET_INSTANCE_PROC_ADDR.store(addr, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn custom_get_instance_proc_addr() -> Option<usize> {
+    match CUSTOM_GET_INSTANCE_PROC_ADDR.load(std::sync::atomic::Ordering::SeqCst) {
+        0 => None,
+        addr => Some(addr),
     }
 }
 
@@ -323,10 +260,7 @@ impl super::Instance {
         if cfg!(all(
             unix,
             not(target_os = "android"),
-            not(target_os = "macos"),
-            // NOTE: OpenHarmony (`target_env = "ohos"`) reports `target_os = "linux"` and is
-            // unix, but has neither X11 nor Wayland.
-            not(target_env = "ohos")
+            not(target_os = "macos")
         )) {
             // VK_KHR_xlib_surface
             extensions.push(khr::xlib_surface::NAME);
@@ -338,11 +272,6 @@ impl super::Instance {
         if cfg!(target_os = "android") {
             // VK_KHR_android_surface
             extensions.push(khr::android_surface::NAME);
-        }
-        #[cfg(target_env = "ohos")]
-        {
-            // VK_OHOS_surface: surfaces are created from an XComponent's `OHNativeWindow`.
-            extensions.push(OHOS_SURFACE_EXTENSION_NAME);
         }
         if cfg!(target_os = "windows") {
             // VK_KHR_win32_surface
@@ -362,7 +291,7 @@ impl super::Instance {
             extensions.push(khr::get_display_properties2::NAME);
         }
 
-        if flags.intersects(wgt::InstanceFlags::DEBUG | wgt::InstanceFlags::DEBUG_PRINTF) {
+        if flags.contains(wgt::InstanceFlags::DEBUG) {
             // VK_EXT_debug_utils
             extensions.push(ext::debug_utils::NAME);
         }
@@ -414,8 +343,6 @@ impl super::Instance {
         flags: wgt::InstanceFlags,
         memory_budget_thresholds: wgt::MemoryBudgetThresholds,
         has_nv_optimus: bool,
-        swapchain_kind: wgt::VulkanSwapchainKind,
-        #[cfg_attr(not(windows), allow(unused))] agility_sdk: Option<wgt::Dx12AgilitySDK>,
         drop_callback: Option<crate::DropCallback>,
     ) -> Result<Self, crate::InstanceError> {
         log::debug!("Instance version: 0x{instance_api_version:x}");
@@ -459,22 +386,6 @@ impl super::Instance {
 
         let drop_guard = crate::DropGuard::from_option(drop_callback);
 
-        // Resolve the swapchain kind: DXGI kinds are Windows-only, and even there fall back to
-        // `Native` when DXGI is unavailable (see `init_dxgi_instance`).
-        #[cfg(windows)]
-        let (swapchain_kind, dxgi_instance) =
-            super::swapchain::init_dxgi_instance(swapchain_kind, agility_sdk.as_ref(), flags);
-        #[cfg(not(windows))]
-        let swapchain_kind = if swapchain_kind == wgt::VulkanSwapchainKind::Native {
-            swapchain_kind
-        } else {
-            log::warn!(
-                "VulkanSwapchainKind::{swapchain_kind:?} is only supported on Windows; \
-                 using the native Vulkan swapchain"
-            );
-            wgt::VulkanSwapchainKind::Native
-        };
-
         Ok(Self {
             shared: Arc::new(super::InstanceShared {
                 raw: raw_instance,
@@ -488,9 +399,6 @@ impl super::Instance {
                 has_nv_optimus,
                 instance_api_version,
                 android_sdk_version,
-                swapchain_kind,
-                #[cfg(windows)]
-                dxgi_instance,
             }),
         })
     }
@@ -515,13 +423,8 @@ impl super::Instance {
                 .dpy(dpy);
 
             unsafe { xlib_loader.create_xlib_surface(&info, None) }
-        }
-        .map_err(|err| {
-            crate::InstanceError::with_source(
-                String::from("XlibSurface::create_xlib_surface() failed"),
-                err,
-            )
-        })?;
+                .expect("XlibSurface::create_xlib_surface() failed")
+        };
 
         Ok(self.create_surface_from_vk_surface_khr(surface, None))
     }
@@ -545,13 +448,8 @@ impl super::Instance {
                 .connection(connection);
 
             unsafe { xcb_loader.create_xcb_surface(&info, None) }
-        }
-        .map_err(|err| {
-            crate::InstanceError::with_source(
-                String::from("XcbSurface::create_xcb_surface() failed"),
-                err,
-            )
-        })?;
+                .expect("XcbSurface::create_xcb_surface() failed")
+        };
 
         Ok(self.create_surface_from_vk_surface_khr(surface, None))
     }
@@ -575,21 +473,10 @@ impl super::Instance {
                 .display(display)
                 .surface(surface);
 
-            unsafe { w_loader.create_wayland_surface(&info, None) }
-        }
-        .map_err(|err| {
-            crate::InstanceError::with_source(String::from("WaylandSurface failed"), err)
-        })?;
+            unsafe { w_loader.create_wayland_surface(&info, None) }.expect("WaylandSurface failed")
+        };
 
-        // Horizon: a Wayland surface is marked, for its acquire fence on NVIDIA
-        // (swapchain/native.rs, `acquire_on_cpu`).
-        let native_surface =
-            crate::vulkan::swapchain::NativeSurface::from_vk_surface_khr(self, surface, None)
-                .on_wayland();
-        Ok(super::Surface {
-            swapchain: RwLock::new(None),
-            inner: Box::new(native_surface),
-        })
+        Ok(self.create_surface_from_vk_surface_khr(surface, None))
     }
 
     fn create_surface_android(
@@ -609,101 +496,8 @@ impl super::Instance {
                 .flags(vk::AndroidSurfaceCreateFlagsKHR::empty())
                 .window(window);
 
-            unsafe { a_loader.create_android_surface(&info, None) }
-        }
-        .map_err(|err| {
-            crate::InstanceError::with_source(String::from("AndroidSurface failed"), err)
-        })?;
-
-        Ok(self.create_surface_from_vk_surface_khr(surface, None))
-    }
-
-    /// OpenHarmony window-system integration, using the `VK_OHOS_surface` extension.
-    ///
-    /// `ash` has no bindings for this, so we create bindings ad-hoc as needed. See also:
-    ///
-    /// - <https://docs.vulkan.org/refpages/latest/refpages/source/VK_OHOS_surface.html>
-    /// - [`vulkan_ohos.h`](https://github.com/KhronosGroup/Vulkan-Headers/blob/e3b1eec08173d6b825cd3ac88c885a63b621504a/include/vulkan/vulkan_ohos.h)
-    ///
-    /// `window` is the `OHNativeWindow*` handed out by an XComponent.
-    #[cfg(target_env = "ohos")]
-    fn create_surface_ohos(
-        &self,
-        window: *mut c_void,
-    ) -> Result<super::Surface, crate::InstanceError> {
-        // - Upstream docs:
-        // <https://docs.vulkan.org/refpages/latest/refpages/source/VkSurfaceCreateInfoOHOS.html>
-        #[repr(C)]
-        struct VkSurfaceCreateInfoOHOS {
-            s_type: vk::StructureType,
-            p_next: *const c_void,
-            flags: vk::Flags,
-            window: *mut c_void,
-        }
-
-        // - Upstream docs: Search for term `VK_STRUCTURE_TYPE_SURFACE_CREATE_INFO_OHOS` in
-        // <https://docs.vulkan.org/refpages/latest/refpages/source/VkStructureType.html>.
-        const S_TYPE_SURFACE_CREATE_INFO_OHOS: vk::StructureType =
-            vk::StructureType::from_raw(1000685000);
-
-        // - Upstream docs:
-        // <https://docs.vulkan.org/refpages/latest/refpages/source/vkCreateSurfaceOHOS.html>
-        type PfnCreateSurfaceOHOS = unsafe extern "system" fn(
-            vk::Instance,
-            *const VkSurfaceCreateInfoOHOS,
-            *const vk::AllocationCallbacks,
-            *mut vk::SurfaceKHR,
-        ) -> vk::Result;
-
-        if !self
-            .shared
-            .extensions
-            .contains(&OHOS_SURFACE_EXTENSION_NAME)
-        {
-            return Err(crate::InstanceError::new(String::from(
-                "Vulkan driver does not support VK_OHOS_surface",
-            )));
-        }
-
-        let raw_instance = self.shared.raw.handle();
-
-        // SAFETY: This is safe because:
-        //
-        // - `raw_instance` is a valid Vulkan instance, and the string we're asking for is
-        //   properly encoded and NUL-terminated.
-        let create = unsafe {
-            self.shared
-                .entry
-                .get_instance_proc_addr(raw_instance, c"vkCreateSurfaceOHOS".as_ptr())
+            unsafe { a_loader.create_android_surface(&info, None) }.expect("AndroidSurface failed")
         };
-        let create =
-            // SAFETY: This function is safe, because we `transmute` between two function pointers
-            // with the same ABI, with the same validity, size, and alignment before and after.
-            unsafe { core::mem::transmute::<vk::PFN_vkVoidFunction, Option<PfnCreateSurfaceOHOS>>(create) };
-        let Some(create) = create else {
-            return Err(crate::InstanceError::new(String::from(
-                "vkCreateSurfaceOHOS not exposed by Vulkan driver",
-            )));
-        };
-
-        let info = VkSurfaceCreateInfoOHOS {
-            s_type: S_TYPE_SURFACE_CREATE_INFO_OHOS,
-            p_next: core::ptr::null(),
-            flags: 0,
-            window,
-        };
-        let mut surface = vk::SurfaceKHR::null();
-        // SAFETY: This is safe because:
-        //
-        // - This function signature is specced to match the signature we casted it to.
-        // - During the previous `transmute` operation, we took care to keep the same ABI (see also
-        // <https://doc.rust-lang.org/nightly/std/primitive.fn.html#abi-compatibility>).
-        let result = unsafe { create(raw_instance, &info, core::ptr::null(), &mut surface) };
-        if result != vk::Result::SUCCESS {
-            return Err(crate::InstanceError::new(format!(
-                "vkCreateSurfaceOHOS failed: {result:?}"
-            )));
-        }
 
         Ok(self.create_surface_from_vk_surface_khr(surface, None))
     }
@@ -713,35 +507,6 @@ impl super::Instance {
         hinstance: vk::HINSTANCE,
         hwnd: vk::HWND,
     ) -> Result<super::Surface, crate::InstanceError> {
-        // A DXGI swapchain kind routes HWND surfaces to the DXGI interop surface instead of
-        // `VK_KHR_win32_surface`.
-        #[cfg(windows)]
-        match self.shared.swapchain_kind {
-            wgt::VulkanSwapchainKind::Native => {}
-            kind @ (wgt::VulkanSwapchainKind::DxgiFromHwnd
-            | wgt::VulkanSwapchainKind::DxgiFromVisual) => {
-                use windows::Win32::Foundation::HWND;
-                let hwnd = HWND(hwnd as _);
-                let target = match kind {
-                    wgt::VulkanSwapchainKind::DxgiFromHwnd => {
-                        crate::auxil::dxgi::swapchain::SurfaceTarget::WndHandle(hwnd)
-                    }
-                    _ => crate::auxil::dxgi::swapchain::SurfaceTarget::VisualFromWndHandle {
-                        handle: hwnd,
-                        dcomp_state: wgpu_sync::Mutex::new(Default::default()),
-                    },
-                };
-                return Ok(super::Surface {
-                    swapchain: RwLock::new(None),
-                    inner: Box::new(super::swapchain::DxgiSurface::new(
-                        Arc::clone(&self.shared),
-                        target,
-                        crate::auxil::dxgi::hdr::DxgiHdrSource::new(hwnd),
-                    )),
-                });
-            }
-        }
-
         if !self.shared.extensions.contains(&khr::win32_surface::NAME) {
             return Err(crate::InstanceError::new(String::from(
                 "Vulkan driver does not support VK_KHR_win32_surface",
@@ -755,11 +520,12 @@ impl super::Instance {
                 .hwnd(hwnd);
             let win32_loader =
                 khr::win32_surface::Instance::new(&self.shared.entry, &self.shared.raw);
-            unsafe { win32_loader.create_win32_surface(&info, None) }
-        }
-        .map_err(|err| {
-            crate::InstanceError::with_source(String::from("Unable to create Win32 surface"), err)
-        })?;
+            unsafe {
+                win32_loader
+                    .create_win32_surface(&info, None)
+                    .expect("Unable to create Win32 surface")
+            }
+        };
 
         // Wrap ash's `isize` `HWND` in `WindowHandle`; on Windows the
         // `NativeSurface` builds its DXGI HDR source from it.
@@ -828,17 +594,34 @@ impl super::Instance {
 
         let entry = unsafe {
             profiling::scope!("Load vk library");
-            // ohos support is already fixed on ash main, but it's unclear when
-            // a new release can happen.
-            #[cfg(target_env = "ohos")]
-            let loaded = ash::Entry::load_from("libvulkan.so");
-            #[cfg(not(target_env = "ohos"))]
-            let loaded = ash::Entry::load();
-            loaded
-        }
-        .map_err(|err| {
-            crate::InstanceError::with_source(String::from("missing Vulkan entry points"), err)
-        })?;
+            match custom_get_instance_proc_addr() {
+                // Starling's custom GPU driver (Android): its `vkGetInstanceProcAddr`, set
+                // before the instance is made, instead of the system's libvulkan.
+                Some(addr) => ash::Entry::from_static_fn(ash::StaticFn {
+                    // SAFETY: the address this setter took is `vkGetInstanceProcAddr`
+                    // resolved from a loaded libvulkan.
+                    get_instance_proc_addr: core::mem::transmute::<
+                        usize,
+                        vk::PFN_vkGetInstanceProcAddr,
+                    >(addr),
+                }),
+                None => {
+                    // ohos support is already fixed on ash main, but it's unclear when
+                    // a new release can happen.
+                    #[cfg(target_env = "ohos")]
+                    let loaded = ash::Entry::load_from("libvulkan.so");
+                    #[cfg(not(target_env = "ohos"))]
+                    let loaded = ash::Entry::load();
+                    loaded
+                }
+                .map_err(|err| {
+                    crate::InstanceError::with_source(
+                        String::from("missing Vulkan entry points"),
+                        err,
+                    )
+                })?,
+            }
+        };
         let version = {
             profiling::scope!("vkEnumerateInstanceVersion");
             unsafe { entry.try_enumerate_instance_version() }
@@ -934,20 +717,6 @@ impl super::Instance {
             .flags
             .intersects(wgt::InstanceFlags::GPU_BASED_VALIDATION)
             && validation_features_are_enabled;
-
-        // Debug printf is implemented on top of the same shader instrumentation as
-        // GPU-assisted validation, so it needs the validation layers to be present. Older
-        // validation layers refused to run the two at once; current ones don't, so we ask
-        // for both if both were requested and let the layers sort it out.
-        let should_enable_debug_printf = desc.flags.intersects(wgt::InstanceFlags::DEBUG_PRINTF)
-            && validation_features_are_enabled;
-
-        if desc.flags.intersects(wgt::InstanceFlags::DEBUG_PRINTF) && !should_enable_debug_printf {
-            log::warn!(
-                "InstanceFlags::DEBUG_PRINTF was requested, but shader debug printf output will \
-                 not be captured: it requires the validation layers, which are not available."
-            );
-        }
 
         let has_nv_optimus = find_layer(&instance_layers, c"VK_LAYER_NV_optimus").is_some();
 
@@ -1077,7 +846,7 @@ impl super::Instance {
 
             // Enable explicit validation features if available
             let mut validation_features;
-            let mut validation_feature_list: ArrayVec<_, 4>;
+            let mut validation_feature_list: ArrayVec<_, 3>;
             if validation_features_are_enabled {
                 validation_feature_list = ArrayVec::new();
 
@@ -1090,11 +859,6 @@ impl super::Instance {
                     validation_feature_list.push(vk::ValidationFeatureEnableEXT::GPU_ASSISTED);
                     validation_feature_list
                         .push(vk::ValidationFeatureEnableEXT::GPU_ASSISTED_RESERVE_BINDING_SLOT);
-                }
-
-                // Only capture shader `debugPrintf` output if requested.
-                if should_enable_debug_printf {
-                    validation_feature_list.push(vk::ValidationFeatureEnableEXT::DEBUG_PRINTF);
                 }
 
                 validation_features = vk::ValidationFeaturesEXT::default()
@@ -1114,9 +878,6 @@ impl super::Instance {
             })?
         };
 
-        let swapchain_kind = desc.backend_options.vulkan.swapchain_kind;
-        let agility_sdk = desc.backend_options.vulkan.agility_sdk.clone();
-
         unsafe {
             Self::from_raw(
                 entry,
@@ -1128,8 +889,6 @@ impl super::Instance {
                 desc.flags,
                 desc.memory_budget_thresholds,
                 has_nv_optimus,
-                swapchain_kind,
-                agility_sdk,
                 None,
             )
         }
@@ -1186,8 +945,6 @@ impl crate::Instance for super::Instance {
             (Rwh::AndroidNdk(handle), _) => {
                 self.create_surface_android(handle.a_native_window.as_ptr())
             }
-            #[cfg(target_env = "ohos")]
-            (Rwh::OhosNdk(handle), _) => self.create_surface_ohos(handle.native_window.as_ptr()),
             (Rwh::Win32(handle), _) => {
                 let hinstance = handle.hinstance.ok_or_else(|| {
                     crate::InstanceError::new(String::from(
@@ -1269,42 +1026,6 @@ impl crate::Instance for super::Instance {
                             exposed.adapter.private_caps.can_present = false;
                         }
                     }
-                }
-            }
-        }
-
-        // When a DXGI swapchain is selected, an adapter that lacks the interop prerequisites
-        // (a valid LUID, timeline semaphores, both external-memory/semaphore win32 extensions, and
-        // D3D12 fence import) cannot present through the DXGI path, and there is no per-surface
-        // native fallback. Back buffer formats are checked per surface.
-        #[cfg(windows)]
-        if self.shared.swapchain_kind != wgt::VulkanSwapchainKind::Native {
-            for exposed in exposed_adapters.iter_mut() {
-                let interop_capable = exposed.adapter.private_caps.device_luid.is_some()
-                    && exposed.adapter.private_caps.timeline_semaphores
-                    && exposed
-                        .adapter
-                        .phd_capabilities
-                        .supports_extension(khr::external_memory_win32::NAME)
-                    && exposed
-                        .adapter
-                        .phd_capabilities
-                        .supports_extension(khr::external_semaphore_win32::NAME)
-                    && self.shared.instance_api_version >= vk::API_VERSION_1_1
-                    && super::swapchain::supports_d3d12_fence_import(
-                        &self.shared.raw,
-                        exposed.adapter.raw,
-                    );
-                if !interop_capable {
-                    log::warn!(
-                        "Presentation is disabled on adapter '{}' because it lacks a DXGI \
-                         swapchain requirement (LUID, timeline semaphores, \
-                         VK_KHR_external_memory_win32, VK_KHR_external_semaphore_win32, Vulkan \
-                         1.1 or D3D12 fence import); to present, {}",
-                        exposed.info.name,
-                        super::swapchain::USE_NATIVE_HINT
-                    );
-                    exposed.adapter.private_caps.can_present = false;
                 }
             }
         }

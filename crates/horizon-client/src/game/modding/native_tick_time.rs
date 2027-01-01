@@ -24,7 +24,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn a_server_has_time_until_its_tick_deadline_passes() {
         with_game(|game| {
             game.server_tick_deadline = None;
@@ -37,7 +37,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn a_client_level_always_has_time() {
         with_client_game(|game| {
             game.server_tick_deadline = Some(Instant::now() - Duration::from_millis(1));
@@ -66,7 +66,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn the_tick_listeners_see_the_deadline_through_the_host() {
         let heard = Arc::new(Mutex::new(Vec::new()));
         let mods = vec![ModEntry::new("spare", Box::new(Spare(heard.clone())))].into();
@@ -99,73 +99,6 @@ mod tests {
                     );
                 }
             });
-        });
-    }
-
-    /// A mod that reads the dimension in `level_tick_pre` the way a mod like chunky does
-    /// (`event.level.dimension_id()` on the server side, nothing else registered at load).
-    struct Dims(Arc<Mutex<Vec<String>>>);
-    #[mod_api::__subscriptions]
-    impl Hooks for Dims {
-        fn level_tick_pre(&self, host: HostSide, event: &mut LevelTickPreEvent) {
-            if let HostSide::Server(_) = host {
-                self.0
-                    .lock()
-                    .unwrap()
-                    .push(event.level.dimension_id().to_owned());
-            }
-        }
-    }
-
-    /// `level_tick_pre` reaches a listener once per tick for every level the server ticks (one with a
-    /// player in it, a forced chunk, ...), registered before any of them was open and keyed by nothing:
-    /// the Overworld with a guest in it, then the Nether once the guest is there. A level nobody is in is
-    /// not ticked, so it hears nothing (a mod that needs it must not wait for the hook).
-    #[test]
-    #[ignore = "daily"]
-    fn a_level_tick_pre_listener_hears_each_ticked_level_by_its_dimension_id() {
-        use crate::game::{
-            Dim,
-            view_pass::tests::{host_a_viewer, open_game},
-        };
-        let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-        let home = std::env::var_os("HORIZON_HOME")
-            .map_or_else(std::env::temp_dir, std::path::PathBuf::from)
-            .join("level-tick-pre-dims");
-        let _ = std::fs::remove_dir_all(&home);
-        let heard = Arc::new(Mutex::new(Vec::new()));
-        let mods = vec![ModEntry::new("dims", Box::new(Dims(heard.clone())))].into();
-        mod_platform::testing::with_mods(mods, || {
-            let mut resources = None;
-            let mut game = open_game(&mut resources, &root, &home);
-            let _rx = host_a_viewer(&mut game);
-            // `observe_level` of the server tick: a hosted game, as a dedicated server is.
-            game.options.dedicated = Some(Vec::new());
-            let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
-            game.native_lifecycle
-                .begin_open(mod_api::Authority::IntegratedServer);
-            for _ in 0..3 {
-                game.tick_server(false).unwrap();
-            }
-            let overworld = std::mem::take(&mut *heard.lock().unwrap());
-            assert!(
-                overworld.len() >= 3 && overworld.iter().all(|d| d == "minecraft:overworld"),
-                "overworld pass: {overworld:?}"
-            );
-            game.lan
-                .as_mut()
-                .unwrap()
-                .hub
-                .guests
-                .update(0, |guest| guest.dimension = Dim::Nether.id().into());
-            for _ in 0..3 {
-                game.tick_server(false).unwrap();
-            }
-            let later = std::mem::take(&mut *heard.lock().unwrap());
-            assert!(
-                later.iter().any(|d| d == "minecraft:the_nether"),
-                "nether pass: {later:?}"
-            );
         });
     }
 }

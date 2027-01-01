@@ -78,7 +78,7 @@ impl From<mod_api::Difficulty> for LocalDifficulty {
     }
 }
 /// `DimensionType.MOON_BRIGHTNESS_PER_PHASE`.
-pub use horizon_world::dimension_type::MOON_BRIGHTNESS_PER_PHASE as MOON_BRIGHTNESS;
+pub const MOON_BRIGHTNESS: [f32; 8] = [1.0, 0.75, 0.5, 0.25, 0.0, 0.25, 0.5, 0.75];
 impl LocalDifficulty {
     /// `calculateDifficulty` from the difficulty id (0 peaceful to 3 hard),
     /// the overworld clock, the chunk's inhabited time and the moon.
@@ -124,15 +124,30 @@ pub fn bred_offspring(m: &mut Mob) {
     remove_modifier(m, Attr::FollowRange, "minecraft:random_spawn_bonus");
     m.extra.left_handed = false;
 }
-#[cfg(test)]
-#[path = "spawn_group_variant_tests.rs"]
-mod spawn_group_variant_tests;
+/// VillagerType.byBiome
+pub fn villager_type(b: &BiomeFacts) -> u8 {
+    if b.desert {
+        1
+    } else if b.jungle {
+        2
+    } else if b.snowy {
+        4
+    } else if b.swamp {
+        5
+    } else if b.climate == Climate::Warm {
+        3
+    } else if b.climate == Climate::Cold && b.temperature < 0.4 {
+        6
+    } else {
+        0
+    }
+}
 #[cfg(test)]
 pub(in crate::mobs) mod tests {
     use super::*;
     use crate::mobs::finalize::{Attr, has_modifier, value};
 
-    pub(in crate::mobs) fn types() -> Option<crate::mobs::MobTypes> {
+    fn types() -> Option<crate::mobs::MobTypes> {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../.local/horizon-client")
             .join(horizon_core::VANILLA_VERSION);
@@ -189,15 +204,6 @@ pub(in crate::mobs) mod tests {
         }
     }
     pub(in crate::mobs) fn run_finalize(m: &mut Mob, difficulty: LocalDifficulty) {
-        run_finalize_in(m, difficulty, None);
-    }
-    /// [`run_finalize`] for a member of a pack: `group` is the `SpawnGroupData` the previous
-    /// member returned (`None` for the first), and the result is what this one returns.
-    pub(in crate::mobs) fn run_finalize_in(
-        m: &mut Mob,
-        difficulty: LocalDifficulty,
-        group: Option<crate::mobs::finalize::Group>,
-    ) -> Option<crate::mobs::finalize::Group> {
         static LEVEL: std::sync::OnceLock<std::sync::Mutex<Level>> = std::sync::OnceLock::new();
         let mut level = LEVEL
             .get_or_init(|| {
@@ -226,7 +232,7 @@ pub(in crate::mobs) mod tests {
             created: Vec::new(),
             jockey_rider: None,
         };
-        cx.finalize(m, crate::mobs::spawn_rules::Reason::Natural, group)
+        cx.finalize(m, crate::mobs::spawn_rules::Reason::Natural, None);
     }
 
     fn spawn(types: &crate::mobs::MobTypes, kind: &str, id: u32) -> Mob {

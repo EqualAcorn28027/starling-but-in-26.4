@@ -83,10 +83,10 @@ fn shown(
     let frame = hdr.frame(device, SIZE);
     let mut encoder = device.create_command_encoder(&Default::default());
     paint(&mut encoder, &frame);
-    hdr.hud_backdrop(&mut encoder, None);
+    hdr.keep_world(&mut encoder, None);
     super::super::hud_coverage::clear(&mut encoder, &hdr.coverage_view().unwrap());
     let image = if screenshot {
-        hdr.capture(device, queue, &mut encoder).unwrap()
+        hdr.capture(device, queue, &mut encoder, true).unwrap()
     } else {
         let image = device.create_texture(&wgpu::TextureDescriptor {
             label: None,
@@ -97,9 +97,8 @@ fn shown(
             format: hdr.output.format(),
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
-            texture_binding_view_dimension: None,
         });
-        hdr.present(queue, &mut encoder, &image, None);
+        hdr.present(queue, &mut encoder, &image, true, None);
         image
     };
     let row = SIZE[0] * image.format().block_copy_size(None).unwrap();
@@ -240,7 +239,7 @@ fn hdr10s_dither_keeps_both_ends_exact_and_leans_to_them_in_their_last_code() {
     };
     // Software adapters need not preserve the sub-code precision this dither check measures.
     if gpu.0.adapter_info().device_type == wgpu::DeviceType::Cpu {
-        crate::gfx::test_gpu::skip_or_fail("software adapter");
+        eprintln!("skipped: software adapter");
         return;
     }
     let mut hdr = float_hdr(&gpu, Output::Pq);

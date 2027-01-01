@@ -39,13 +39,10 @@
 
 use glam::Mat4;
 
-use super::super::world_warp::WarpedMotion;
-
 /// One real frame's inputs.
 pub struct Inputs<'a> {
     /// This frame's colour without the hand and HUD: `display` size, a filterable
-    /// float texture (gamma-encoded RGB: the swapchain's values, or the float frame's light
-    /// past 1, which the blend keeps) that can be copied from.
+    /// float texture (gamma-encoded RGB, the swapchain's values) that can be copied from.
     pub color: &'a wgpu::TextureView,
     /// This frame's depth: `Depth32Float` at `render_size`, reversed (1 at the near
     /// plane, 0 at the far one), finite, jittered by `jitter`.
@@ -58,8 +55,6 @@ pub struct Inputs<'a> {
     /// `world_post::reprojection`): the motion vectors are the camera's, from this and
     /// the depth.
     pub reproject: Mat4,
-    /// The same through a world warp, used when either frame is bent.
-    pub motion: WarpedMotion,
     /// What moved on its own: `motion::FORMAT` at `render_size`, xy its motion vector
     /// (FSR's convention, in UV) where z is 1, used over the camera's.
     pub object_motion: &'a wgpu::TextureView,
@@ -90,7 +85,6 @@ struct Params {
     tan_half_fov: f32,
     level_size: [i32; 2],
     _pad: [u32; 2],
-    motion: WarpedMotion,
 }
 
 /// The game vector field pyramid's levels (`LoadInpaintedGameFieldMv`) and the
@@ -175,7 +169,6 @@ fn texture(
             | wgpu::TextureUsages::TEXTURE_BINDING
             | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
-        texture_binding_view_dimension: None,
     })
 }
 
@@ -305,18 +298,12 @@ fn device_to_view(near: f32, far: f32, fov_y: f32, aspect: f32) -> [f32; 4] {
     [-q, q * f_min, aspect / cot_half_fov, 1.0 / cot_half_fov]
 }
 
-/// interpolation.wgsl with the world warp's functions, which the camera motion reprojects
-/// through.
-fn shader() -> String {
-    super::super::world_warp::with_warp(include_str!("interpolation.wgsl"))
-}
-
 impl Interpolation {
     /// For frames of `display` size; the render size may change between dispatches.
     pub fn new(device: &wgpu::Device, display: [u32; 2]) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Frame interpolation"),
-            source: wgpu::ShaderSource::Wgsl(shader().into()),
+            source: wgpu::ShaderSource::Wgsl(include_str!("interpolation.wgsl").into()),
         });
         let pipeline = |entry: &str| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -405,7 +392,6 @@ impl Interpolation {
                 format: color.format(),
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
-                texture_binding_view_dimension: None,
             }));
             reset = true;
         }
@@ -442,7 +428,6 @@ impl Interpolation {
             tan_half_fov: (0.5 * inputs.fov_y).tan() * render[0] as f32 / render[1].max(1) as f32,
             level_size: [0; 2],
             _pad: [0; 2],
-            motion: inputs.motion,
         };
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&base));
         let level_params = |buffers: &[wgpu::Buffer], sizes: &[[u32; 2]]| {
@@ -663,7 +648,7 @@ mod tests {
 
     #[test]
     fn shader_validates() {
-        let module = naga::front::wgsl::parse_str(&shader()).unwrap();
+        let module = naga::front::wgsl::parse_str(include_str!("interpolation.wgsl")).unwrap();
         naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
             naga::valid::Capabilities::empty(),
@@ -708,7 +693,6 @@ mod tests {
             format: wgpu::TextureFormat::Depth32Float,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
-            texture_binding_view_dimension: None,
         });
         let depth = depth.create_view(&Default::default());
         let mut encoder = device.create_command_encoder(&Default::default());
@@ -739,7 +723,6 @@ mod tests {
             format: super::super::motion::FORMAT,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
-            texture_binding_view_dimension: None,
         });
         if let Some(mv) = object {
             let texel = [mv[0], mv[1], 1.0, 0.0].map(|v| half::f16::from_f32(v).to_bits());
@@ -778,7 +761,6 @@ mod tests {
                         | wgpu::TextureUsages::COPY_DST
                         | wgpu::TextureUsages::COPY_SRC,
                     view_formats: &[],
-                    texture_binding_view_dimension: None,
                 });
                 queue.write_texture(
                     t.as_image_copy(),
@@ -795,7 +777,7 @@ mod tests {
             .collect();
         for (i, (color, _)) in frames.iter().enumerate() {
             let mut encoder = device.create_command_encoder(&Default::default());
-            flow.dispatch(&device, &queue, &mut encoder, color, None, i == 0);
+            flow.dispatch(&device, &queue, &mut encoder, color, i == 0);
             interpolation.dispatch(
                 &device,
                 &queue,
@@ -806,7 +788,6 @@ mod tests {
                     render_size: size,
                     jitter: [0.0; 2],
                     reproject: if i == 0 { Mat4::IDENTITY } else { reproject },
-                    motion: bytemuck::Zeroable::zeroed(),
                     object_motion: &object_motion,
                     near: 0.05,
                     far: 512.0,

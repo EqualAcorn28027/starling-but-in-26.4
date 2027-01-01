@@ -10,20 +10,14 @@ use horizon_launcher::packs::{self, Kind as PackKind, Pack};
 use horizon_theme::glass::{fill, ink, radius};
 
 impl Launcher {
-    /// Home's Resource packs or Shaders tab: the selected instance's packs of that `kind`.
-    pub(super) fn glass_packs(
-        &mut self,
-        kind: PackKind,
-        cx: &mut Context<Self>,
-    ) -> Option<Stateful<Div>> {
+    /// Home's Packs tab: the selected instance's resource packs, then its shader packs.
+    pub(super) fn glass_packs(&mut self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let t = self.theme;
         let instance = self.selected_instance()?;
         let (home, name) = (instance.home.clone(), instance.name.clone());
-        self.load_packs_list(home.clone(), cx);
-        let (resource, shader) = match kind {
-            PackKind::Resource => (self.game_packs.resource.clone(), Vec::new()),
-            PackKind::Shader => (Vec::new(), self.game_packs.shader.clone()),
-        };
+        self.load_packs_list(home.clone());
+        let resource = self.game_packs.resource.clone();
+        let shader = self.game_packs.shader.clone();
         let count = resource.len() + shader.len();
         // The whole tab takes dropped packs, lit as a row under the pointer while one is over it.
         let mut body = div()
@@ -52,15 +46,10 @@ impl Launcher {
                     ui::empty()
                         .flex()
                         .gap(px(4.))
-                        .child(match kind {
-                            PackKind::Resource => {
-                                tr("No resource packs. Find them on the Mods page under Modrinth.")
-                            }
-                            PackKind::Shader => {
-                                tr("No shaders. Find them on the Mods page under Modrinth.")
-                            }
-                        })
-                        .child(ui::link("packs-add", tr("Add pack…"), &t).on_click(add())),
+                        .child(tr(
+                            "No resource packs. Find them on the Mods page under Modrinth.",
+                        ))
+                        .child(ui::link("packs-add", tr("Add pack…")).on_click(add())),
                 ),
             );
         }
@@ -71,7 +60,7 @@ impl Launcher {
                 &[("count", &count.to_string()), ("name", &name)],
             ),
         };
-        let folder = home.join(kind.folder());
+        let folder = home.join(PackKind::Resource.folder());
         body = body.child(
             ui::list_head(note).child(
                 div()
@@ -164,7 +153,6 @@ impl Launcher {
                     false,
                     &t,
                 )
-                .tooltip(ui::tip(tr("Remove this pack")))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.game_packs.confirm_remove = Some(confirm.clone());
                     cx.notify();
@@ -245,7 +233,6 @@ impl Launcher {
                             false,
                             &t,
                         )
-                        .tooltip(ui::tip(tr("Open the screenshots folder")))
                         .on_click(move |_, _, cx| {
                             let _ = std::fs::create_dir_all(&folder);
                             crate::glass_toast::open(cx, &folder);

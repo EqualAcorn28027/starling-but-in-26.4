@@ -1,4 +1,4 @@
-//! arismoko/horizon#3717: a block sharing volume with one of a player's collision exclusions is no wall: the
+//! #3717: a block sharing volume with one of a player's collision exclusions is no wall: the
 //! server's `isInWall` doesn't count it, and the client doesn't push its player out of it.
 use crate::game::Game;
 use horizon_core::geometry::Vec3;
@@ -34,7 +34,7 @@ fn exclude(game: &mut Game<'_>, boxes: &[[f64; 6]]) {
 const OPENING: [[f64; 6]; 1] = [[3.0, 64.0, 5.0, 4.0, 66.0, 6.0]];
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_block_in_a_players_exclusions_does_not_suffocate_it() {
     crate::game::native_guest_turn_tests::with_guests(|game| {
         walled(game);
@@ -62,7 +62,7 @@ fn a_block_in_a_players_exclusions_does_not_suffocate_it() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_block_in_a_players_exclusions_does_not_push_it_out() {
     crate::game::native_guest_turn_tests::with_guests(|game| {
         walled(game);
@@ -70,7 +70,7 @@ fn a_block_in_a_players_exclusions_does_not_push_it_out() {
             horizon_client::motion::PlayerMotion::new(game.motion, Vec3::new(3.5, 64.0, 5.5))
                 .unwrap();
         let nudge = |game: &Game<'_>, body: &horizon_client::motion::PlayerMotion| {
-            crate::game::closest_space_nudge(body, &game.world, game.res.facts(), game.res.collision())
+            crate::game::closest_space_nudge(body, &game.world, game.res.facts())
         };
         // Every corner is in the stone; east is the nearest free side: 0.1 a tick east.
         assert_eq!(nudge(game, &body), [Some(0.1), None]);

@@ -39,15 +39,14 @@ impl<'b> Lane<'b> {
         }
     }
     /// `spawnForChunk` for the categories already filtered: each category's pack the chunk
-    /// proposes. `make` creates the mob for a request and its box, or refuses it; it draws on the
-    /// chunk's random, between the position draws, as finalizeSpawn does.
+    /// proposes. `make` creates the mob for a request and its box, or refuses it.
     pub fn chunk<L: NaturalLevel, R: RandomSource, M>(
         &mut self,
         l: &L,
         random: &mut R,
         categories: &[Category],
         chunk: (i32, i32),
-        make: &mut dyn FnMut(&L, &SpawnRequest, &mut R) -> Option<(Spawned, M)>,
+        make: &mut dyn FnMut(&L, &SpawnRequest) -> Option<(Spawned, M)>,
     ) -> Vec<Pack<M>> {
         let mut packs = Vec::new();
         for &category in categories {
@@ -55,9 +54,9 @@ impl<'b> Lane<'b> {
                 continue;
             }
             let mut members = Vec::new();
-            let mut spawn = |l: &L, r: &SpawnRequest, rng: &mut R| {
+            let mut spawn = |l: &L, r: &SpawnRequest, _: &mut R| {
                 let kind = l.mob_type(r.entity)?;
-                let (spawned, made) = make(l, r, rng)?;
+                let (spawned, made) = make(l, r)?;
                 members.push(Member {
                     entity: r.entity.to_owned(),
                     species: r.species,

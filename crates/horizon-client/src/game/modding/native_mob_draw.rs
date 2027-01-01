@@ -5,58 +5,31 @@
 //! the helpers block entities draw with; then its model and vanilla layers, or in their place the
 //! renderer a mod registered for its type (`register_entity_renderers`); after them, the layers mods added
 //! to its type or player model (`register_entity_layers`, `EntityRenderersEvent.AddLayers`), then
-//! `render_living_post` and `render_player_post`. A canceled pre hook skips the entity's model,
-//! name tag, and leash this frame (they ask [`Game::render_canceled`], which the frame's entity
-//! pass starts afresh), while flames and entity shadows are still submitted.
+//! `render_living_post` and `render_player_post`. A canceled pre hook skips all of the entity's
+//! drawing this frame, the later passes' name tag, shadow, flames and leash included: they ask
+//! [`Game::render_canceled`], which the frame's entity pass starts afresh.
 pub use mod_api::game::{MobRender, PlayerRender};
+// Starling: the old names mods made for the old hooks use (native_compat.rs).
+#[allow(unused_imports)]
+pub use horizon_client::starling_mod_api::{NativeMobRender, NativePlayerRender};
 
 use super::{Game, native_block_entity_draw::BlockEntityDraw};
 use glam::{DVec3, Mat4};
 use horizon_client::{
     block_entity_render::diffuse_lights,
-    fast_hash::{FxHashMap, FxHashSet},
+    fast_hash::FxHashSet,
     mesher::Vertex,
-    mobs::{Mob, anim, render},
+    mobs::{Mob, Species, anim, render, villager},
 };
-use mod_api::{
-    EntityRenderState, EquipmentRender, FirstPersonBody, HiddenParts, HookId, PosedParts,
-};
+use mod_api::{EntityRenderState, HiddenParts, HookId, PosedParts};
 use std::cell::RefCell;
 
-/// Which of the four mob/player render hooks have at least one listener this frame.
-#[derive(Clone, Copy, Default)]
-pub(in crate::game) struct MobRenderHooks {
-    living_pre: bool,
-    living_post: bool,
-    player_pre: bool,
-    player_post: bool,
-}
-
-impl MobRenderHooks {
-    #[inline]
-    pub(in crate::game) fn any_pre(self) -> bool {
-        self.living_pre || self.player_pre
-    }
-    #[inline]
-    pub(in crate::game) fn any_post(self) -> bool {
-        self.living_post || self.player_post
-    }
-    #[inline]
-    pub(in crate::game) fn any_post_for(self, is_player: bool) -> bool {
-        self.living_post || (is_player && self.player_post)
-    }
-}
-
-/// What the frame's entity pass decided about the mods' render hooks: which hooks have
-/// listeners (asked once a frame), whether any listens to `render_worn_equipment`, and the
-/// entities a pre hook canceled.
+/// What the frame's entity pass decided about the mods' render hooks: whether any mod listens to
+/// the pair (asked once a frame), and the entities a pre hook canceled.
 #[derive(Default)]
 struct EntityFrame {
-    listened: MobRenderHooks,
-    equipment: bool,
-    model_posed: bool,
+    listened: bool,
     canceled: FxHashSet<u32>,
-    mob_states: FxHashMap<(usize, usize, u32, u32), EntityRenderState>,
 }
 
 thread_local! {
@@ -64,23 +37,19 @@ thread_local! {
     static FRAME: RefCell<EntityFrame> = RefCell::default();
 }
 
-/// Starts a frame's entity pass: asks once which render hooks have listeners, and
+/// Starts a frame's entity pass: asks once whether any mod listens to the render hook pair, and
 /// forgets the last frame's canceled entities.
 pub(in crate::game) fn begin_entity_frame() {
-    let hooks = MobRenderHooks {
-        living_pre: mod_api::__private::listened(HookId::RenderLivingPre),
-        living_post: mod_api::__private::listened(HookId::RenderLivingPost),
-        player_pre: mod_api::__private::listened(HookId::RenderPlayerPre),
-        player_post: mod_api::__private::listened(HookId::RenderPlayerPost),
-    };
-    let equipment = mod_api::__private::listened(HookId::RenderWornEquipment);
-    let model_posed = mod_api::__private::listened(HookId::LivingModelPosed);
+    let hooks = [
+        HookId::RenderLivingPre,
+        HookId::RenderLivingPost,
+        HookId::RenderPlayerPre,
+        HookId::RenderPlayerPost,
+    ];
+    let listened = hooks.into_iter().any(mod_api::__private::listened);
     FRAME.with_borrow_mut(|frame| {
-        frame.listened = hooks;
-        frame.equipment = equipment;
-        frame.model_posed = model_posed;
+        frame.listened = listened;
         frame.canceled.clear();
-        frame.mob_states.clear();
     });
 }
 
@@ -89,8 +58,8 @@ pub(in crate::game) fn begin_entity_frame() {
 /// `own_id` instead of the model's 0; every other entity carries its own id.
 fn render_id(mob_id: u32, local: bool, own_id: i32) -> u32 {
     match local {
-        true if own_id != 0 => super::wire_entity_id_to_u32(own_id),
-        _ => mob_id,
+        true => u32::try_from(own_id).unwrap_or(mob_id),
+        false => mob_id,
     }
 }
 
@@ -123,7 +92,44 @@ pub(super) fn mob_render<'a>(m: &'a Mob, id: u32, partial: f32) -> MobRender<'a>
 /// The frame of `m` at `partial` an entity renderer or layer reads, told as entity `id`:
 /// `LivingEntityRenderer.extractRenderState`'s `LivingEntityRenderState`.
 pub(super) fn entity_render_state(m: &Mob, id: u32, partial: f32) -> EntityRenderState {
-    render::entity_render_state(m, id, partial)
+    let body_rot = anim::body_rot(m, partial);
+    let pose = anim::state(m, partial);
+    // `isEntityUpsideDown` turns the head's angles over with the body.
+    let upside_down = anim::upside_down(m);
+    let flip = if upside_down { -1.0 } else { 1.0 };
+    let baby = m.is_baby();
+    let living = mod_api::__private::built::LivingRenderState {
+        body_rot,
+        y_rot: pose.y_rot * flip,
+        x_rot: pose.x_rot * flip,
+        death_time: if m.death_time > 0 {
+            m.death_time as f32 + partial
+        } else {
+            0.0
+        },
+        walk_animation_pos: pose.pos,
+        walk_animation_speed: pose.speed,
+        scale: m.model_scale(),
+        age_scale: if baby { 0.5 } else { 1.0 },
+        is_upside_down: upside_down,
+        is_baby: baby,
+        is_in_water: m.fluids.in_water,
+        has_red_overlay: render::red_overlay(m),
+        pose: m.pose(),
+        // A sleeping villager, or a player or mannequin lying in a bed, as the model lays it.
+        bed_orientation: (m.species() == Species::Villager || render::avatar(m))
+            .then(|| villager::bed_orientation(m))
+            .flatten(),
+    };
+    mod_api::__private::built::EntityRenderState {
+        id,
+        partial,
+        age: pose.age,
+        yaw: m.previous_yaw + horizon_client::mobs::living::wrap(m.yaw - m.previous_yaw) * partial,
+        pitch: pose.x_rot,
+        living: Some(living.into()),
+    }
+    .into()
 }
 
 /// The pose a mod's mob model starts from: at the feet, `at` (relative to the
@@ -134,94 +140,19 @@ pub(super) fn mob_pose(at: DVec3, body_yaw: f32) -> Mat4 {
 }
 
 impl Game<'_> {
-    pub(super) fn modified_entity_render_state(
-        &self,
-        mob: &Mob,
-        id: u32,
-        partial: f32,
-    ) -> EntityRenderState {
-        if !super::native_entity_render_state_modifiers::enabled() {
-            return entity_render_state(mob, id, partial);
-        }
-        let key = (
-            self as *const _ as usize,
-            mob as *const Mob as usize,
-            id,
-            partial.to_bits(),
-        );
-        if let Some(state) = FRAME.with_borrow(|frame| frame.mob_states.get(&key).cloned()) {
-            return state;
-        }
-        let state = self.modified_entity_render_state_uncached(mob, id, partial);
-        FRAME.with_borrow_mut(|frame| {
-            frame.mob_states.insert(key, state.clone());
-        });
-        state
-    }
-
-    pub(super) fn modified_entity_render_state_uncached(
-        &self,
-        mob: &Mob,
-        id: u32,
-        partial: f32,
-    ) -> EntityRenderState {
-        let mut state = entity_render_state(mob, id, partial);
-        if let Some(entity) = self.entity(id) {
-            super::native_entity_render_state_modifiers::apply(
-                self,
-                entity,
-                mob.kind.id.as_str(),
-                &mut state,
-            );
-        }
-        state
-    }
-
-    pub(in crate::game) fn clear_entity_render_state_cache() {
-        FRAME.with_borrow_mut(|frame| frame.mob_states.clear());
-    }
-
-    /// Ask before the local player's span is classified as world-visible or shadow-only.
-    pub(super) fn first_person_body(&self, partial: f32) -> Option<FirstPersonBody> {
-        if self.own_body_in_view()
-            || self.spectator()
-            || !mod_api::__private::listened(HookId::RenderFirstPersonBody)
-            || !self
-                .player
-                .as_ref()
-                .is_some_and(|p| !p.health.dead_or_dying())
-        {
-            return None;
-        }
-        let mob = self.player_model.as_ref()?;
-        let player = self.modified_entity_render_state(
-            mob,
-            render_id(mob.id, true, self.own_entity_id()),
-            partial,
-        );
-        let mut body = FirstPersonBody::default();
-        self.native_render_first_person_body(&player, self.riding.is_some(), &mut body);
-        if !body.offset.into_iter().all(f32::is_finite) {
-            body.offset = [0.0; 3];
-        }
-        body.show.then_some(body)
-    }
-
-    /// Which of the four render hooks have listeners this frame (asked once, when the frame's
-    /// entity pass began): with none for a phase, nothing is posed or built for it per entity.
-    pub(super) fn mob_render_listened(&self) -> MobRenderHooks {
+    /// Whether a mod listens to the render hook pair this frame (asked once, when the frame's
+    /// entity pass began): with none, nothing is posed or built for the hooks per entity.
+    pub(super) fn mob_render_listened(&self) -> bool {
         FRAME.with_borrow(|frame| frame.listened)
     }
-    /// Whether a mod's pre hook canceled the drawing of entity `id` this frame: the model, name
-    /// tag, and leash passes leave it out too, while flames and entity shadows are still submitted
-    /// (matching vanilla/NeoForge where `EntityRenderDispatcher` submits them outside
-    /// `RenderLivingEvent.Pre`).
+    /// Whether a mod's pre hook canceled the drawing of entity `id` this frame: the later passes
+    /// (flames, name tags, shadows, leashes) leave it out too.
     pub(in crate::game) fn render_canceled(&self, id: u32) -> bool {
         FRAME.with_borrow(|frame| !frame.canceled.is_empty() && frame.canceled.contains(&id))
     }
     /// Whether this window's own player was canceled this frame.
     pub(in crate::game) fn own_render_canceled(&self) -> bool {
-        self.render_canceled(super::wire_entity_id_to_u32(self.own_entity_id()))
+        u32::try_from(self.own_entity_id()).is_ok_and(|id| self.render_canceled(id))
     }
     /// The mobs of the level a pre hook didn't cancel this frame.
     pub(in crate::game) fn drawn_mobs(&self) -> impl Iterator<Item = &Mob> {
@@ -233,39 +164,34 @@ impl Game<'_> {
     /// turned with the body, whose geometry is kept. None when one canceled: the entity draws
     /// nothing more this frame and its post hooks aren't asked, but for a player whose living pre
     /// alone canceled, whose `render_player_post` is asked here. Else the parts of the vanilla
-    /// model the hooks hid. `hooks` is the frame's [`Game::mob_render_listened`].
+    /// model the hooks hid. `listened` is the frame's [`Game::mob_render_listened`].
     #[allow(clippy::too_many_arguments)]
     pub(super) fn mod_render_pre(
         &self,
         mob: &Mob,
         who: Option<PlayerRender<'_>>,
-        hooks: MobRenderHooks,
+        listened: bool,
         partial: f32,
         camera: DVec3,
         light: u32,
-        mut hidden: HiddenParts,
         out: &mut Vec<Vertex>,
     ) -> Option<HiddenParts> {
-        if !hooks.any_pre() {
+        let mut hidden = HiddenParts::default();
+        if !listened {
             return Some(hidden);
         }
         let local = who.as_ref().is_some_and(|who| who.local);
         let mut canceled = false;
-        if hooks.player_pre
-            && let Some(who) = &who
-        {
+        if let Some(who) = &who {
             self.mod_entity_draw(mob, local, partial, camera, light, out, |render, draw| {
                 self.native_render_player_pre(render, who, draw, &mut hidden, &mut canceled);
             });
         }
-        if !canceled && hooks.living_pre {
+        if !canceled {
             self.mod_entity_draw(mob, local, partial, camera, light, out, |render, draw| {
                 self.native_render_living_pre(render, draw, &mut hidden, &mut canceled);
             });
-            if canceled
-                && hooks.player_post
-                && let Some(who) = &who
-            {
+            if canceled && let Some(who) = &who {
                 self.mod_entity_draw(mob, local, partial, camera, light, out, |render, draw| {
                     self.native_render_player_post(render, who, None, draw);
                 });
@@ -277,41 +203,6 @@ impl Game<'_> {
         let id = render_id(mob.id, local, self.own_entity_id());
         FRAME.with_borrow_mut(|frame| frame.canceled.insert(id));
         None
-    }
-    /// What the mods' `render_worn_equipment` left of what `mob` wears and holds, asked after
-    /// its pre hooks didn't cancel (`local` marks this window's own player): a scope that draws
-    /// its armour, body, wings and held items that way until it is dropped, or None when no mod
-    /// listens or none hid or tinted anything.
-    pub(super) fn mod_render_equipment(
-        &self,
-        mob: &Mob,
-        local: bool,
-        partial: f32,
-    ) -> Option<render::EquipmentScope> {
-        // Every mob in view each frame: only when a mod listens.
-        if !FRAME.with_borrow(|frame| frame.equipment) {
-            return None;
-        }
-        let entity = mob_render(mob, render_id(mob.id, local, self.own_entity_id()), partial);
-        let mut equipment = EquipmentRender::new();
-        self.native_render_worn_equipment(&entity, &mut equipment);
-        (!equipment.is_empty()).then(|| render::EquipmentScope::enter(equipment))
-    }
-    /// Enables `living_model_posed` for living models posed while the returned scope is held,
-    /// returning `None` when no mod listens so the no-mod path allocates nothing.
-    pub(super) fn mod_model_posed_scope(&self, local: bool) -> Option<render::ModelPosedScope> {
-        if !FRAME.with_borrow(|frame| frame.model_posed)
-            && !mod_api::__private::listened(HookId::LivingModelPosed)
-        {
-            return None;
-        }
-        let id_override = local
-            .then(|| u32::try_from(self.own_entity_id()).ok())
-            .flatten();
-        Some(render::ModelPosedScope::enter(
-            self.loop_context.clone(),
-            id_override,
-        ))
     }
     /// The renderer a mod registered for `mob`'s type (`register_entity_renderers`), drawn in place
     /// of its model and its vanilla layers, from a draw at its feet, not turned: true when it
@@ -328,37 +219,34 @@ impl Game<'_> {
         let Some(resolved) = super::native_entity_renderers::living_renderer(mob) else {
             return false;
         };
-        let entity = self.modified_entity_render_state(mob, mob.id, partial);
+        let entity = entity_render_state(mob, mob.id, partial);
         let feet = mob.previous.lerp(mob.position, f64::from(partial));
         let feet = DVec3::new(feet.x, feet.y, feet.z);
         let block = [feet.x, feet.y, feet.z].map(|c| c.floor() as i32);
         self.mod_entity_renderer_geometry(&resolved, &entity, feet - camera, block, light, out)
     }
     /// The layers mods added to `mob`'s type or player model (`register_entity_layers`), drawn
-    /// after its vanilla model and layers: `layers`, looked up once for the mob by
-    /// `entity_layer_plan`, whose answer also decided whether the draw kept its parts. `who` is
-    /// set for a player, and `parts` are the humanoid parts as the vanilla draw posed them this
-    /// frame, kept by it. Returns the vertex ranges of any redrawn [`mod_api::StockLayer::Wings`].
+    /// after its vanilla model and layers: `layers`, looked up once for the mob by `mod_layers`,
+    /// whose answer also decided whether the draw kept its parts. `who` is set for a player, and
+    /// `parts` are the humanoid parts as the vanilla draw posed them this frame, kept by it.
     #[allow(clippy::too_many_arguments)]
-    pub(in crate::game) fn mod_layer_geometry(
+    pub(super) fn mod_layer_geometry(
         &self,
         mob: &Mob,
         who: Option<PlayerRender<'_>>,
         parts: Option<PosedParts>,
         layers: Option<super::native_entity_layers::Layers>,
-        stock: super::native_entity_layers::StockLayerContext<'_>,
         partial: f32,
         camera: DVec3,
         light: u32,
         out: &mut Vec<Vertex>,
-    ) -> Vec<std::ops::Range<usize>> {
-        let Some(layers) = layers else {
-            return Vec::new();
-        };
-        let local = who.as_ref().is_some_and(|who| who.local);
-        let id = render_id(mob.id, local, self.own_entity_id());
-        let parts = parts.as_ref();
-        self.registered_layer_geometry(mob, id, &layers, parts, stock, partial, camera, light, out)
+    ) {
+        if let Some(layers) = layers {
+            let local = who.as_ref().is_some_and(|who| who.local);
+            let id = render_id(mob.id, local, self.own_entity_id());
+            let parts = parts.as_ref();
+            self.registered_layer_geometry(mob, id, &layers, parts, partial, camera, light, out);
+        }
     }
     /// The mods' post hooks for `mob`, whose pre hooks weren't canceled: `render_living_post`,
     /// then, for a player (`who`), `render_player_post`. Asked whether or not its layers drew (a
@@ -375,20 +263,15 @@ impl Game<'_> {
         light: u32,
         out: &mut Vec<Vertex>,
     ) {
-        let hooks = self.mob_render_listened();
-        // Every mob in view each frame: only when a mod listens to a post hook.
-        if !hooks.any_post() {
+        // Every mob in view each frame: only when a mod listens.
+        if !self.mob_render_listened() {
             return;
         }
         let local = who.as_ref().is_some_and(|who| who.local);
-        if hooks.living_post {
-            self.mod_entity_draw(mob, local, partial, camera, light, out, |render, draw| {
-                self.native_render_living_post(render, parts.as_ref(), draw);
-            });
-        }
-        if hooks.player_post
-            && let Some(who) = &who
-        {
+        self.mod_entity_draw(mob, local, partial, camera, light, out, |render, draw| {
+            self.native_render_living_post(render, parts.as_ref(), draw);
+        });
+        if let Some(who) = &who {
             self.mod_entity_draw(mob, local, partial, camera, light, out, |render, draw| {
                 self.native_render_player_post(render, who, parts.as_ref(), draw);
             });
@@ -449,16 +332,7 @@ mod tests {
 
     #[test]
     fn a_missing_own_id_leaves_the_models_id() {
-        assert_eq!(render_id(7, true, 0), 7);
-    }
-
-    #[test]
-    fn a_high_bit_own_id_is_preserved() {
-        let high_bit = 0x8000_0007u32;
-        assert_eq!(
-            render_id(0, true, super::super::entity_id_to_wire(high_bit)),
-            high_bit
-        );
+        assert_eq!(render_id(7, true, -1), 7);
     }
 
     #[test]

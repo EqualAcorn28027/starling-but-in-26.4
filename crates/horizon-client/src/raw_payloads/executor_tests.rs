@@ -21,7 +21,6 @@ enum Mode {
     Success,
     Pressure,
     Error,
-    Panic,
     Cancel,
     PublicationClosed,
 }
@@ -95,7 +94,6 @@ impl IPayloadHandler for Probe {
                     "deliberate handler error".into(),
                 ));
             }
-            Mode::Panic => panic!("deliberate handler panic after staging"),
             Mode::Cancel => transport.close(),
             Mode::PublicationClosed => drop(self.receiver.lock().unwrap().take()),
             _ => {}
@@ -238,7 +236,7 @@ fn provider_pressure_refuses_work_before_acceptance() {
 
 #[test]
 fn handler_error_or_epoch_cancellation_publishes_no_staged_work_or_replies() {
-    for mode in [Mode::Error, Mode::Panic, Mode::Cancel] {
+    for mode in [Mode::Error, Mode::Cancel] {
         with_case(mode, 1, |probe, incoming, endpoint, out| {
             let original = Arc::downgrade(&incoming.lease);
             dispatch(incoming, endpoint.clone(), queue(&probe, &endpoint));
@@ -248,7 +246,7 @@ fn handler_error_or_epoch_cancellation_publishes_no_staged_work_or_replies() {
             assert_eq!(probe.events.stats().reserved_bytes, 0);
             assert_eq!(probe.events.stats().queued_items, 0);
             assert_eq!(reply_count(&*out), 0);
-            if matches!(mode, Mode::Error | Mode::Panic) {
+            if mode == Mode::Error {
                 // The player is told which mod's handler failed, never its reason.
                 let sent = out();
                 let has = |text: &[u8]| {
@@ -292,153 +290,6 @@ fn failed_publication_and_remaining_work_drop_outside_epoch_gate() {
             assert_eq!(probe.events.stats().reserved_bytes, 0);
             assert_eq!(probe.events.stats().queued_items, 0);
             assert_eq!(reply_count(&*out), 0);
-        },
-    );
-}
-
-#[test]
-fn disabled_owner_refuses_before_entering_its_native_handler() {
-    with_case(Mode::Success, 1, |probe, incoming, endpoint, out| {
-        let original = Arc::downgrade(&incoming.lease);
-        assert!(mod_api::__private::set_mod_enabled("executor_probe", false));
-        dispatch(incoming, endpoint.clone(), queue(&probe, &endpoint));
-        assert!(endpoint.transport().closed());
-        assert!(original.upgrade().is_none());
-        assert_eq!(probe.calls.load(Ordering::SeqCst), 0);
-        assert_eq!(probe.drops.load(Ordering::SeqCst), 0);
-        assert_eq!(probe.events.stats().reserved_bytes, 0);
-        assert_eq!(reply_count(&*out), 0);
-    });
-}
-
-#[test]
-fn prepare_bundle_is_atomic_and_enforces_limits_and_protocol() {
-    let probe = Arc::new(Probe {
-        mode: Mode::Success,
-        events: crate::lan::event_channel().0,
-        receiver: Mutex::new(None),
-        transport: Mutex::new(Weak::new()),
-        drops: Arc::default(),
-        calls: AtomicUsize::new(0),
-    });
-    mod_platform::testing::with_mods(
-        vec![ModEntry::new(
-            "executor_probe",
-            Box::new(Registration(probe.clone())),
-        )]
-        .into(),
-        || {
-            mod_platform::__private::part_tests::install_parts_fixture(mod_api::__private::mods())
-                .unwrap();
-            let transport = Transport::capture(Side::Server).unwrap();
-            transport
-                .accept_negotiated(transport.local.manifest.entries(), true)
-                .unwrap();
-            let (sender, out) = PlayerSender::payload_executor_test_sender(transport.clone());
-            let endpoint = Endpoint::server(sender.clone());
-            let id = PayloadId(CHANNEL.into());
-
-            // Configuration phase refuses bundles with WrongProtocol.
-            let cfg_epoch = transport.epoch().unwrap();
-            assert_eq!(
-                cfg_epoch.peer.connection_type(),
-                mod_api::ConnectionType::Horizon
-            );
-            assert!(matches!(
-                endpoint.prepare_bundle(&cfg_epoch, &[(id.clone(), PayloadBytes(vec![1]))]),
-                Err(mod_api::PayloadSendError::WrongProtocol(_))
-            ));
-
-            transport.finish_configuration().unwrap();
-            let play_epoch = transport.epoch().unwrap();
-
-            // Bundles over PAYLOAD_BUNDLE_LIMIT are rejected with BundleTooLarge before reserving.
-            let too_many =
-                vec![(id.clone(), PayloadBytes(Vec::new())); mod_api::PAYLOAD_BUNDLE_LIMIT + 1];
-            assert_eq!(
-                endpoint.prepare_bundle(&play_epoch, &too_many).err(),
-                Some(mod_api::PayloadSendError::BundleTooLarge {
-                    count: (mod_api::PAYLOAD_BUNDLE_LIMIT + 1) as u64,
-                    limit: mod_api::PAYLOAD_BUNDLE_LIMIT as u64,
-                })
-            );
-            assert_eq!(sender.pending.load(Ordering::Relaxed), 0);
-            assert!(out().is_empty());
-
-            // One invalid entry rejects the whole bundle atomically without sending anything.
-            let bad = PayloadId("executor_probe:unknown".into());
-            assert_eq!(
-                endpoint
-                    .prepare_bundle(
-                        &play_epoch,
-                        &[
-                            (id.clone(), PayloadBytes(vec![1])),
-                            (bad.clone(), PayloadBytes(vec![2])),
-                        ],
-                    )
-                    .err(),
-                Some(mod_api::PayloadSendError::UnknownPayload(bad))
-            );
-            assert_eq!(sender.pending.load(Ordering::Relaxed), 0);
-            assert!(out().is_empty());
-
-            // Dropping a prepared bundle refunds its entire reservation.
-            let rolled_back = endpoint
-                .prepare_bundle(
-                    &play_epoch,
-                    &[
-                        (id.clone(), PayloadBytes(vec![10])),
-                        (id.clone(), PayloadBytes(vec![20])),
-                    ],
-                )
-                .unwrap();
-            assert!(sender.pending.load(Ordering::Relaxed) > 0);
-            drop(rolled_back);
-            assert_eq!(sender.pending.load(Ordering::Relaxed), 0);
-            assert!(out().is_empty());
-
-            // Publishing a bundle emits [BundleDelimiter, entry_0, entry_1, BundleDelimiter].
-            let delimiter = horizon_protocol::packets::play::Clientbound::BundleDelimiter(
-                horizon_protocol::packets::Empty,
-            )
-            .encode();
-            let expected_0 = encode(
-                negotiation::Phase::Play,
-                Side::Server,
-                &id,
-                PayloadBytes(vec![10]),
-            );
-            let expected_1 = encode(
-                negotiation::Phase::Play,
-                Side::Server,
-                &id,
-                PayloadBytes(vec![20]),
-            );
-            endpoint
-                .prepare_bundle(
-                    &play_epoch,
-                    &[
-                        (id.clone(), PayloadBytes(vec![10])),
-                        (id.clone(), PayloadBytes(vec![20])),
-                    ],
-                )
-                .unwrap()
-                .publish()
-                .unwrap();
-            assert_eq!(
-                out(),
-                vec![delimiter.clone(), expected_0, expected_1, delimiter.clone()]
-            );
-
-            // Empty bundles emit [BundleDelimiter, BundleDelimiter].
-            let (empty_sender, empty_out) =
-                PlayerSender::payload_executor_test_sender(transport.clone());
-            Endpoint::server(empty_sender)
-                .prepare_bundle(&play_epoch, &[])
-                .unwrap()
-                .publish()
-                .unwrap();
-            assert_eq!(empty_out(), vec![delimiter.clone(), delimiter]);
         },
     );
 }

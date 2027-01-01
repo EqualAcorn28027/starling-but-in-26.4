@@ -120,9 +120,19 @@ impl TextEdit {
     /// `EditBox.insertText`: `text`, filtered as `StringUtil.filterText` does, replaces the
     /// selection, cut to what the maximum length leaves room for.
     pub fn insert_text(&mut self, text: &str) {
+        let filtered = filter_text(text, self.multiline);
+        self.insert_filtered(&filtered);
+    }
+
+    /// Passwords are not Minecraft chat: a section sign is a legal credential.
+    pub fn insert_password(&mut self, text: &str) {
+        let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
+        self.insert_filtered(&filtered);
+    }
+
+    fn insert_filtered(&mut self, filtered: &str) {
         self.clamp();
         let (a, b) = self.selected();
-        let filtered = filter_text(text, self.multiline);
         let selected_units: usize = self
             .value
             .chars()
@@ -133,7 +143,7 @@ impl TextEdit {
         let room = self
             .max_length
             .saturating_sub(utf16_len(&self.value) - selected_units);
-        let insert = utf16_prefix(&filtered, room);
+        let insert = utf16_prefix(filtered, room);
         let (ba, bb) = (byte_index(&self.value, a), byte_index(&self.value, b));
         self.value.replace_range(ba..bb, &insert);
         let pos = a + char_len(&insert);
@@ -261,11 +271,7 @@ pub fn char_len(s: &str) -> usize {
 
 /// `EditBox.getWordPosition(dir, from)`: the character index `dir` words away
 /// from `from`. Forward, past the rest of the word and its spaces; backward,
-/// over any spaces to the start of the word. Only the space separates here —
-/// a line break or tab a `set_value` put in the text is part of the word, as
-/// vanilla's single-line step has it. (`StringSplitter.getWordPosition`
-/// splits at spaces and line breaks too, and `MultilineTextField` at any
-/// whitespace; neither is this step.)
+/// over any spaces to the start of the word.
 pub fn word_position(value: &str, dir: isize, from: usize) -> usize {
     let chars: Vec<char> = value.chars().collect();
     let mut pos = from.min(chars.len());
@@ -416,22 +422,16 @@ mod tests {
         assert_eq!((all.cursor, all.highlight), (2, 2));
     }
 
-    /// A double click's word. The single-line step splits at spaces only —
-    /// a line break or tab in the value is part of the word
-    /// (`EditBox.getWordPosition`) — while the multi-line step splits at any
-    /// whitespace (`MultilineTextField`).
+    /// A double click's word, and the multi-line word rule that any whitespace splits.
     #[test]
     fn words_split_at_spaces_or_at_any_whitespace_when_multiline() {
         let edit = field("alpha beta gamma");
         assert_eq!(edit.word_at(7), (6, 11));
-        let page = field("a\nbc d");
-        assert_eq!(page.word_position_from(1, 0), 5);
-        assert_eq!(word_position("one\ttwo", 1, 0), 7);
-        assert_eq!(word_position("one\ntwo", -1, 7), 0);
         let mut page = field("a\nbc d");
+        // A single-line field splits at spaces only, so the line break is part of the word.
+        assert_eq!(page.word_position_from(1, 0), 5);
         page.multiline = true;
         assert_eq!(page.word_position_from(1, 0), 2);
-        assert_eq!(multiline_word_position("one\ttwo", 1, 0), 4);
         assert_eq!(multiline_word_position("", 1, 0), 0);
         assert!(java_whitespace('\u{1c}') && !java_whitespace('\u{a0}'));
     }

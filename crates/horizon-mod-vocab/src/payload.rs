@@ -1,32 +1,9 @@
 //! Registered raw custom-payload vocabulary shared by native and wasm mods.
-#[path = "payload/bundle.rs"]
-mod bundle;
-pub use bundle::PayloadBundle;
 #[path = "payload/registrar.rs"]
 mod registrar;
 pub use registrar::{
     PayloadRegistrar, RegisterClientPayloadHandlersEvent, RegisterPayloadHandlersEvent,
 };
-#[path = "payload/typed.rs"]
-mod typed;
-pub use typed::{PayloadToken, ToClient, ToServer};
-
-/// Vanilla's maximum number of packets inside a single clientbound bundle
-/// (`BundlerInfo.BUNDLE_SIZE_LIMIT`).
-pub const PAYLOAD_BUNDLE_LIMIT: usize = 4096;
-
-/// Negotiated peer kind reported by the payload transport.
-///
-/// `Horizon` is reported only when the `horizon:payloads` configuration negotiation actually ran
-/// and matched — never inferred from the self-declared `minecraft:brand` string.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, horizon_mod_api_macros::Wire)]
-// exhaustive: a peer either completed Horizon's payload negotiation or did not.
-pub enum ConnectionType {
-    /// The peer completed Horizon's `horizon:payloads` negotiation.
-    Horizon,
-    /// The peer did not negotiate Horizon's payload protocol (vanilla or another implementation).
-    Other,
-}
 
 use crate::wire::{Reader, Wire, WireError, Writer};
 use crate::{ClientHost, PlayerRef, ServerHost, Text};
@@ -178,20 +155,11 @@ pub enum PayloadSendError {
         /// Inclusive vanilla limit.
         limit: u64,
     },
-    /// A typed payload's token is not one this load's registrar handed out for the
-    /// declaration, direction and value type it claims: forged, from another load, of another
-    /// type, or its owner is off. Nothing is sent.
+    /// A typed payload's send token is not one this load handed out for the channel,
+    /// direction and value type it names. Sends here go through registered ids, which hold no
+    /// token, so this build's own sends never refuse with it; it belongs to the closed set
+    /// mods match on.
     StaleToken(PayloadId),
-    /// A payload bundle exceeds vanilla's per-bundle packet limit
-    /// (`BundlerInfo.BUNDLE_SIZE_LIMIT`, [`PAYLOAD_BUNDLE_LIMIT`]). Nothing is sent.
-    BundleTooLarge {
-        /// Number of payloads in the bundle.
-        count: u64,
-        /// Inclusive vanilla limit.
-        limit: u64,
-    },
-    /// A packet the target protocol would drop cannot be part of an atomic bundle.
-    DroppableInBundle(PayloadId),
 }
 
 impl crate::NoBackend for PayloadSendError {
@@ -226,23 +194,23 @@ pub enum PayloadWorkStatus {
     Queued,
 }
 
-/// A cheap snapshot of the guest currently occupying the receiving group.
-/// Names share the resolved holder metadata; taking a snapshot does not format diagnostics.
+/// Who held the receiving group a payload's handler needed, when it answered
+/// [`PayloadHandleError::Busy`]: a snapshot of names it already had, formatted only when shown.
 #[derive(Clone, Debug, PartialEq, Eq, horizon_mod_api_macros::Wire)]
-// exhaustive: the closed diagnostic snapshot identifies the holder and its elapsed occupancy.
+// exhaustive: a snapshot record; a handler builds one with every field it reports.
 pub struct PayloadBusy {
-    /// The holding mod's id.
+    /// The id of the mod holding the group.
     pub owner: Arc<str>,
-    /// The guest export holding the group.
+    /// What of that mod holds it: the export or callback running.
     pub export: Arc<str>,
-    /// The holding thread's diagnostic identity.
+    /// The thread it runs on, for diagnostics.
     pub thread: Arc<str>,
-    /// Elapsed occupancy when the contention was observed.
+    /// How long it had held the group, in milliseconds, when this was seen.
     pub held_millis: u64,
 }
 
 impl PayloadBusy {
-    /// Constructs a contention snapshot with every diagnostic field supplied.
+    /// A snapshot with every field given.
     pub fn new(owner: Arc<str>, export: Arc<str>, thread: Arc<str>, held_millis: u64) -> Self {
         Self {
             owner,
@@ -257,30 +225,24 @@ impl std::fmt::Display for PayloadBusy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "mod {} export {} on thread {} held for {} ms",
+            "held by {} ({}) on thread {} for {} ms",
             self.owner, self.export, self.thread, self.held_millis
         )
     }
 }
 
-/// A receiving callback's closed failure or contention result.
-///
-/// `Busy` is not an application failure: the handler did not start and returns the
-/// same owned bytes. The transport, not the handler, must retain them at the head
-/// of the receiving connection's queue, preserving order and original ingress
-/// accounting. Retry is bounded by that queue's budget and the payload's original
-/// deadline, and cancelled when its connection phase or epoch ends. A nested
-/// cross-group call refuses immediately rather than waiting.
+/// Why a receiving handler did not handle a payload.
 #[derive(Clone, Debug, PartialEq, Eq, horizon_mod_api_macros::Wire)]
-// exhaustive: callers distinguish real callback failure from unstarted, retryable contention.
+// exhaustive: the transport handles every outcome of a handler's call.
 pub enum PayloadHandleError {
-    /// Application decoding, callback execution, or owner availability failed.
+    /// Decoding the application bytes, running the callback, or reaching its owner failed.
     Failed(String),
-    /// The callback did not start; retain these exact bytes for an ordered retry.
+    /// The callback did not start: what it needed was held elsewhere, and `payload` is the
+    /// bytes it was given, untouched.
     Busy {
-        /// The original owned application buffer, never a retry copy.
+        /// The bytes, as they came.
         payload: PayloadBytes,
-        /// The resolved holder at the time contention was observed.
+        /// Who held what the callback needed.
         holder: PayloadBusy,
     },
 }
@@ -289,10 +251,10 @@ crate::wire::wire_handlers::handler!(dyn IPayloadHandler, "IPayloadHandler");
 crate::wire::wire_handlers::handler!(dyn PayloadWork, "PayloadWork");
 
 /// One receiving owner for a registered id and direction, never an all-mod broadcast.
-/// Return `Failed` when application decoding fails; the session names the channel
-/// and fails instead of silently dropping the malformed application message.
-/// `Busy` returns unconsumed bytes to the transport under [`PayloadHandleError`]'s
-/// ordering and deadline contract; this callback does not itself queue a retry.
+/// Return `Failed` when application decoding fails: the session names the channel and fails
+/// instead of silently dropping the malformed application message. `Busy` gives the bytes back
+/// unhandled; no receiving group of this build is held across calls, so nothing waits to take
+/// them again, and the session fails as for `Failed`, naming the holder.
 pub trait IPayloadHandler: Send + Sync + 'static {
     /// Handle exact application bytes using connection-derived context.
     fn handle(
@@ -318,8 +280,6 @@ pub trait IPayloadContext {
     fn flow(&self) -> PayloadDirection;
     /// The current protocol, never Common.
     fn protocol(&self) -> PayloadProtocol;
-    /// The negotiated connection type of this peer, available during both configuration and play.
-    fn connection_type(&self) -> ConnectionType;
     /// The server host on the server main thread.
     fn server_host(&mut self) -> Result<&mut dyn ServerHost, PayloadContextError>;
     /// The client host on the client main thread.
@@ -330,9 +290,6 @@ pub trait IPayloadContext {
         id: &PayloadId,
         bytes: PayloadBytes,
     ) -> Result<PayloadAccepted, PayloadSendError>;
-    /// Check a typed payload's token against this load's frozen declarations before a typed
-    /// reply: `StaleToken` for one the registrar did not hand out as it claims.
-    fn check_payload_token(&self, token: &PayloadToken) -> Result<(), PayloadSendError>;
     /// Disconnect this session with the supplied component.
     fn disconnect(&mut self, reason: Text);
     /// Run now on the main thread or schedule there from the network executor.

@@ -9,7 +9,6 @@ from pathlib import Path
 from unittest.mock import patch
 
 from tools.ci import ignored_tests
-from tests.environment import patched_environment
 
 
 class PolicyFiles(unittest.TestCase):
@@ -18,12 +17,8 @@ class PolicyFiles(unittest.TestCase):
         self.addCleanup(scratch.cleanup)
         self.folder = Path(scratch.name) / "ignored-tests"
         self.folder.mkdir()
-        workflows = Path(scratch.name) / "workflows"
-        workflows.mkdir()
-        (workflows / "fixture.yml").write_text("name: synthetic workflow\n")
-        for name, value in (("POLICY", self.folder),
-                            ("RETIRED", Path(scratch.name) / "ignored-tests-known-failures.txt"),
-                            ("WORKFLOWS", workflows)):
+        self.retired = Path(scratch.name) / "ignored-tests-known-failures.txt"
+        for name, value in (("POLICY", self.folder), ("RETIRED", self.retired)):
             patcher = patch.object(ignored_tests, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -49,21 +44,15 @@ class PolicyFiles(unittest.TestCase):
     def test_a_manual_row_says_who_runs_it_and_why(self):
         self.write("manual-pkg.txt", "pkg a::bench by-hand manual # a microbenchmark\n"
                                       "pkg b::child subprocess manual # a child of b::parent\n"
-                                      "pkg c::fixture fixture.yml manual # built by the workflow\n")
+                                      "pkg c::fixture pack-bench.yml manual # built by the workflow\n")
         self.assertEqual([(row.test, row.reference, row.mark) for row in ignored_tests.listed_entries()],
                          [("a::bench", "by-hand", "manual"), ("b::child", "subprocess", "manual"),
-                          ("c::fixture", "fixture.yml", "manual")])
+                          ("c::fixture", "pack-bench.yml", "manual")])
         self.assertEqual(ignored_tests.known_failures()[("pkg", "a::bench")], "manual")
         for row, refusal in (("pkg a::bench by-hand manual\n", "WHY"), ("pkg a::bench somebody manual # x\n", "WHO"),
                              ("pkg a::bench nothing.yml manual # x\n", "no workflow")):
             self.write("manual-pkg.txt", row)
             self.assertIn(refusal, self.exit_message(ignored_tests.listed_entries))
-
-    def test_a_rejected_catalogue_does_not_install_a_shared_diagnostic_budget(self):
-        self.write("manual-pkg.txt", "pkg a::test excluded.yml manual # requires an external fixture\n")
-        with patch.object(ignored_tests, "_active_budget", None):
-            self.assertIn("no workflow", self.exit_message(lambda: ignored_tests.main(["pkg"])))
-            self.assertIsNone(ignored_tests._active_budget)
 
     def test_a_test_in_two_files_names_both(self):
         self.write("flaky.txt", "pkg a::test #1 flaky\n")
@@ -71,6 +60,11 @@ class PolicyFiles(unittest.TestCase):
         message = self.exit_message(ignored_tests.listed_entries)
         self.assertIn("tools/ci/ignored-tests/issue-9.txt:2", message)
         self.assertIn("tools/ci/ignored-tests/flaky.txt:1", message)
+
+    def test_a_file_at_the_retired_path_names_the_folder(self):
+        self.write("flaky.txt", "pkg a::test #1 flaky\n")
+        self.retired.write_text("pkg b::test #2\n")
+        self.assertIn("tools/ci/ignored-tests/<topic>.txt", self.exit_message(ignored_tests.listed_entries))
 
     def test_a_folder_without_rows_or_with_another_file_is_refused(self):
         self.write("README.md", "# format\n")
@@ -106,7 +100,7 @@ class PolicyFiles(unittest.TestCase):
 
     def test_an_unset_variable_runs_nothing(self):
         self.write("wasm-fixture.txt", "pkg a::one VAR needs\n")
-        with patched_environment(), patch.object(ignored_tests.subprocess, "Popen") as popen:
+        with patch.dict(os.environ), patch.object(ignored_tests.subprocess, "Popen") as popen:
             os.environ.pop("VAR", None)
             self.assertIn("VAR is unset", self.exit_message(lambda: ignored_tests.run_one_process_each("VAR")))
         popen.assert_not_called()
@@ -128,7 +122,7 @@ class PolicyFiles(unittest.TestCase):
             def wait(self):
                 return self.code
 
-        with patched_environment({"VAR": "fixture"}), patch.object(ignored_tests.subprocess, "Popen", Process), \
+        with patch.dict(os.environ, {"VAR": "fixture"}), patch.object(ignored_tests.subprocess, "Popen", Process), \
                 contextlib.redirect_stdout(io.StringIO()) as log:
             report = Path(self.folder.parent) / "report.json"
             self.assertEqual(ignored_tests.run_one_process_each("VAR", jobs=3, report=str(report)), 1)

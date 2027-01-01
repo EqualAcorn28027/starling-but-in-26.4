@@ -8,11 +8,6 @@ fn saved_silent(extra: Option<&Tag>) -> bool {
 }
 
 impl Game<'_> {
-    /// `Entity.isSilent` for the player this window plays: its saved `Silent`,
-    /// which its sounds already read.
-    pub(super) fn player_silent(&self) -> bool {
-        saved_silent(self.level.player_extra.as_ref())
-    }
     /// `Level.playSound(except, mob, ...)`: the category and actor exclusion
     /// belong to the call site, not to the event's name.
     pub(super) fn play_mob_bound_sound(
@@ -91,7 +86,8 @@ impl Game<'_> {
         if let Some(guest) = self.lan.as_ref().and_then(|host| {
             host.hub
                 .guests
-                .find_entity(id as i32, |g| g.placed && g.dimension == self.dim.id())
+                .iter()
+                .find(|g| g.entity_id as u32 == id && g.placed && g.dimension == self.dim.id())
         }) {
             return Some(SoundEntityState {
                 position: guest.position,

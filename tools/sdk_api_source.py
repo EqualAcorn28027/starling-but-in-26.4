@@ -32,7 +32,7 @@ import tempfile
 import time
 import tomllib
 from dataclasses import dataclass
-from pathlib import Path, PurePath
+from pathlib import Path
 
 # Beside this file: a module of the `tools` package when imported, a plain module when run as a script.
 if __package__:
@@ -307,7 +307,7 @@ def dep_info(path: Path) -> list[str]:
     return [file.replace("\x00", " ") for file in files.replace("\\ ", "\x00").split()]
 
 
-def root_forms(roots: list[PurePath], crate: Crate) -> list[str]:
+def root_forms(roots: list[Path], crate: Crate) -> list[str]:
     """How the in-tree build script names the checkout: through the crate (`<root>/<crate>/../..`) or directly."""
     forms = {f"{root}/{crate.directory}/../.." for root in roots} | {str(root) for root in roots}
     return sorted(forms, key=len, reverse=True)
@@ -520,8 +520,7 @@ def archive_sizes(folder: Path) -> dict[str, int]:
 def starter_mod(folder: Path) -> None:
     """The native template as `cargo horizon-mod new` writes it, with the API dependency in the path form."""
     def fill(text: str) -> str:
-        # A native mod's manifest carries no SDK metadata block (cargo-horizon-mod's `new`).
-        return text.replace("{id}", "starter").replace("{name}", "Starter").replace("{metadata}", "")
+        return text.replace("{id}", "starter").replace("{name}", "Starter")
 
     manifest, count = re.subn(r"^horizon-mod-api = .*$", f'horizon-mod-api = {{ path = "{MOD_PATH}/crates/{API}" }}',
                               fill((TEMPLATE / "api.toml").read_text()), flags=re.MULTILINE)

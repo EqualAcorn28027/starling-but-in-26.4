@@ -1,85 +1,26 @@
 //! Commands from the control socket (`horizon-ctl`), run on the game thread.
 use super::event_loop::EventLoopCtl;
-use super::{Game, Screen, editor_overlay::EditorOverlay};
+use super::{Game, Screen};
 use horizon_client::gfx::pack_timing;
 use horizon_client::held::Source;
-use horizon_client::{
-    Result,
-    items::ItemStack,
-    studio::{CameraKeyframe, CameraTrack, EvaluatedPose},
-};
+use horizon_client::{Result, items::ItemStack};
 use horizon_core::geometry::Vec3;
 use serde_json::{Value, json};
 use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc::Sender,
-    },
+    sync::mpsc::Sender,
     time::{Duration, Instant},
 };
 use winit::{event::MouseButton, keyboard::KeyCode};
 
 /// The control protocol's version (`docs/api/stability.md`): before 1.0 an
 /// addition makes the next patch and a breaking change the next line.
-const PROTOCOL: &str = "0.1.4";
+const PROTOCOL: &str = "0.1.0";
 
 /// The command groups the game serves, as `help` chains them: what `hello` reports as its features.
 const FEATURES: &[&str] = &[
     "game", "station", "blocks", "lan", "friends", "render", "sculk", "agent", "ui", "options",
-    "events", "saves", "pad", "studio", "export", "audio",
+    "events", "saves", "pad", "studio",
 ];
-
-/// One capture's snapshot as a JSON object (the `audio record` replies and
-/// `audio status`'s `capture`): format and counters beside the timing counts
-/// `started_stream_frame`, `ended_stream_frame`, `started_unix_ms` and
-/// `started_tick` a video alignment needs.
-fn capture_json(s: &horizon_client::audio::CaptureSnapshot) -> Value {
-    json!({
-        "active": s.active,
-        "finalizing": s.finalizing,
-        "failed": s.failed,
-        "error": s.error,
-        "path": s.path,
-        "sample_rate": s.sample_rate,
-        "channels": s.channels,
-        "frames_written": s.frames_written,
-        "frames_pushed": s.frames_pushed,
-        "bytes_written": s.bytes_written,
-        "started_stream_frame": s.started_stream_frame,
-        "ended_stream_frame": s.ended_stream_frame,
-        "started_unix_ms": s.started_unix_ms,
-        "started_tick": s.started_tick,
-        "duration_seconds": s.duration_seconds,
-    })
-}
-
-/// `audio status`: the listener, the live output and the capture state.
-fn record_status_json(snapshot: &horizon_client::audio::CaptureSnapshot) -> Value {
-    let mut value = capture_json(snapshot);
-    let capture_error = value
-        .as_object_mut()
-        .expect("capture object")
-        .remove("error");
-    value["capture_error"] = capture_error.unwrap_or(Value::Null);
-    value["ok"] = true.into();
-    value
-}
-
-fn audio_status_json(st: &horizon_client::audio::AudioStatus) -> Value {
-    json!({
-        "ok": true,
-        "listener": { "position": st.listener, "yaw": st.listener_yaw, "pitch": st.listener_pitch },
-        "live": st.live,
-        "output": st.output.as_ref().map(|o| json!({
-            "device": o.device_name,
-            "sample_rate": o.sample_rate,
-            "channels": o.channels,
-            "sample_format": o.sample_format,
-        })),
-        "capture": capture_json(&st.capture),
-    })
-}
 
 /// `hello`: the protocol the socket speaks, the game's release and the command groups it serves.
 fn hello() -> Value {
@@ -96,7 +37,7 @@ const HELP: &[&str] = &[
     "simulation                     authoritative projectiles in the owner's level",
     "server-hold on|off             hold simulation and player packets at a control-fixture barrier",
     "stall MILLISECONDS             stall the window thread (0..5000), leaving transport alive",
-    "key KEY down|up|tap|repeat     press, release or auto-repeat a key (w a s d space shift ctrl e q esc f3 1-9 arrows ...)",
+    "key KEY down|up|tap|repeat     press, release or auto-repeat a key (w a s d space shift ctrl e q esc f1-f12 1-9 arrows ...)",
     "release                        release every key and mouse button",
     "mouse left|right|middle down|up|click",
     "look YAW PITCH                 set the view direction in degrees",
@@ -113,12 +54,6 @@ const HELP: &[&str] = &[
     "fill X1 Y1 Z1 X2 Y2 Z2 BLOCK   set a box of loaded blocks",
     "resume                         leave the pause menu",
     "screenshot PATH                write the next frame as PNG",
-    "panorama PATH [--size N] [--format cube|equirect]  360-degree capture of the world (no HUD) over six frames, as PNG(s)",
-    "export start|step|stop|status  capture offscreen on a fixed clock (horizon-ctl export --help)",
-    "audio status                  listener, live output format and capture state",
-    "audio record start PATH       record the final output mix to a float WAV (explicit only; needs a live output stream)",
-    "audio record stop             stop the recording, finalizing the WAV with its final stats",
-    "audio record status           the active or last capture: counters, error, timing metadata",
     "screenshot-sequence FRAMES STEP_MS PATH|cancel  a shader pack's first frames on a set clock (HORIZON_STILL), the last as PNG",
     "chat TEXT                      send a chat line or /command as if typed",
     "type TEXT                      type into the open chat box (key enter tap sends)",
@@ -129,7 +64,6 @@ const HELP: &[&str] = &[
     "narration                      the narrator's status and the last messages it was asked to say",
     "bench SECONDS [raw]            reset stats, wait, then reply with the summary (raw: every frame time too)",
     "fly X1 Y1 Z1 X2 Y2 Z2 SECONDS [PITCH [raw]]  fly the camera along a line at constant speed, then reply with the frame summary (raw: every frame time too)",
-    "camera pose X Y Z YAW PITCH [--roll ROLL] [--fov FOV] | camera path add TIME_MS X Y Z YAW PITCH [--roll ROLL] [--fov FOV] | camera path play | camera path clear | camera off | camera status  control a view-only camera without moving the player",
     "open WORLD [SEED] [creative]   open or create a world from the title screen",
     "save                           save the world",
     "save-all                       save the world, rewriting every resident chunk",
@@ -141,182 +75,6 @@ const HELP: &[&str] = &[
     "quit                           save and exit",
 ];
 
-/// A running `bench SECONDS [raw]` command.
-pub struct PendingBench {
-    deadline: Instant,
-    reply: Sender<String>,
-    raw: bool,
-    cancelled: Arc<AtomicBool>,
-}
-
-/// A view-only camera pose from the control socket (`camera pose`). The player, their input,
-/// movement packets and where chunks stream from stay unchanged; only the rendered view follows it.
-#[derive(Clone, Copy, Debug)]
-pub struct ControlCamera {
-    pub position: Vec3,
-    pub yaw: f32,
-    pub pitch: f32,
-    /// The camera's own roll, or the game's ordinary one with `None`.
-    pub roll: Option<f32>,
-    /// The camera's own field of view, or the game's ordinary one with `None`.
-    pub fov: Option<f32>,
-}
-
-fn parse_roll_fov_flags(
-    words: &[&str],
-    mut at: usize,
-    usage: &str,
-    command: &str,
-) -> Result<(Option<f32>, Option<f32>)> {
-    let mut roll = None;
-    let mut fov = None;
-    while at < words.len() {
-        let slot = match words[at] {
-            "--roll" => &mut roll,
-            "--fov" => &mut fov,
-            _ => return Err(usage.into()),
-        };
-        if slot.is_some() {
-            return Err(format!("{command} repeats {}", words[at]).into());
-        }
-        let Some(value) = words.get(at + 1) else {
-            return Err(usage.into());
-        };
-        *slot = Some(value.parse::<f64>()? as f32);
-        at += 2;
-    }
-    Ok((roll, fov))
-}
-
-fn parse_control_camera(words: &[&str]) -> Result<ControlCamera> {
-    const USAGE: &str = "usage: camera pose X Y Z YAW PITCH [--roll ROLL] [--fov FOV]";
-    if words.len() < 7 {
-        return Err(USAGE.into());
-    }
-    let number = |i: usize| words[i].parse::<f64>();
-    let x = number(2)?;
-    let y = number(3)?;
-    let z = number(4)?;
-    let yaw = number(5)? as f32;
-    let pitch = number(6)? as f32;
-    let (roll, fov) = parse_roll_fov_flags(words, 7, USAGE, "camera pose")?;
-    if ![x, y, z].iter().all(|v| v.is_finite())
-        || !yaw.is_finite()
-        || !pitch.is_finite()
-        || roll.is_some_and(|roll| !roll.is_finite())
-        || fov.is_some_and(|fov| !fov.is_finite())
-    {
-        return Err("camera pose values must be finite".into());
-    }
-    Ok(ControlCamera {
-        position: Vec3::new(x, y, z),
-        yaw,
-        pitch: pitch.clamp(-90.0, 90.0),
-        roll,
-        fov: fov.map(|fov| fov.clamp(1.0, 179.0)),
-    })
-}
-
-/// The live view-only camera path built by `camera path` control commands. Times are
-/// milliseconds after `camera path play`; interpolation reuses Studio's spline track.
-#[derive(Default)]
-pub struct ControlCameraPath {
-    pub track: CameraTrack,
-    started: Option<Instant>,
-    /// Includes only fixed-clock frame time during export.
-    elapsed: Duration,
-    reply: Option<Sender<String>>,
-}
-
-impl ControlCameraPath {
-    fn duration_ms(&self) -> Option<u32> {
-        self.track.keyframes.last().map(|keyframe| keyframe.time_ms)
-    }
-
-    fn elapsed_ms(&self) -> u32 {
-        self.elapsed.as_millis().min(u32::MAX as u128) as u32
-    }
-
-    fn stop(&mut self) {
-        self.started = None;
-        self.elapsed = Duration::ZERO;
-        if let Some(reply) = self.reply.take() {
-            let _ = reply.send(json!({ "error": "camera path stopped" }).to_string());
-        }
-    }
-}
-
-fn parse_control_camera_keyframe(
-    words: &[&str],
-    previous_track_roll: f32,
-    default_fov: f32,
-) -> Result<CameraKeyframe> {
-    const USAGE: &str = "usage: camera path add TIME_MS X Y Z YAW PITCH [--roll ROLL] [--fov FOV]";
-    if words.len() < 9 {
-        return Err(USAGE.into());
-    }
-    let time_ms = words[3].parse::<u32>()?;
-    let number = |i: usize| words[i].parse::<f64>();
-    let x = number(4)?;
-    let y = number(5)?;
-    let z = number(6)?;
-    let yaw = number(7)? as f32;
-    let pitch = number(8)? as f32;
-    let (roll, fov) = parse_roll_fov_flags(words, 9, USAGE, "camera path add")?;
-    if ![x, y, z].iter().all(|v| v.is_finite())
-        || !yaw.is_finite()
-        || !pitch.is_finite()
-        || roll.is_some_and(|roll| !roll.is_finite())
-        || fov.is_some_and(|fov| !fov.is_finite())
-    {
-        return Err("camera path values must be finite".into());
-    }
-    Ok(CameraKeyframe {
-        time_ms,
-        position: [x, y, z],
-        yaw,
-        pitch: pitch.clamp(-90.0, 90.0),
-        // Studio stores the Z rotation. Camera.setRotation renders -roll.
-        // An inherited value is already in the track's convention.
-        roll: roll.map_or(previous_track_roll, |degrees| -degrees),
-        fov: fov.unwrap_or(default_fov).clamp(1.0, 179.0),
-    })
-}
-
-fn control_camera_from_pose(pose: EvaluatedPose) -> ControlCamera {
-    ControlCamera {
-        position: Vec3::new(pose.position.x, pose.position.y, pose.position.z),
-        yaw: pose.yaw,
-        pitch: pose.pitch,
-        roll: Some(-pose.roll),
-        fov: Some(pose.fov.clamp(1.0, 179.0)),
-    }
-}
-
-fn control_camera_path_json(path: &ControlCameraPath) -> Value {
-    let Some(duration_ms) = path.duration_ms() else {
-        return Value::Null;
-    };
-    json!({
-        "keyframes": path.track.len(),
-        "duration_ms": duration_ms,
-        "playing": path.started.is_some(),
-        "time_ms": path.started.map(|_| path.elapsed_ms().min(duration_ms)),
-    })
-}
-
-fn control_camera_json(camera: Option<ControlCamera>, path: &ControlCameraPath) -> Value {
-    json!({
-        "active": camera.is_some(),
-        "position": camera.map(|c| [c.position.x, c.position.y, c.position.z]),
-        "yaw": camera.map(|c| c.yaw),
-        "pitch": camera.map(|c| c.pitch),
-        "roll": camera.and_then(|c| c.roll),
-        "fov": camera.and_then(|c| c.fov),
-        "path": control_camera_path_json(path),
-    })
-}
-
 /// A straight camera path at constant speed, for repeatable benchmarks: the
 /// player is placed on it every frame, facing along it.
 pub struct Flight {
@@ -324,63 +82,18 @@ pub struct Flight {
     to: Vec3,
     pitch: f32,
     started: Instant,
-    /// Includes only fixed-clock frame time during export.
-    elapsed: Duration,
     seconds: f64,
     /// Reply with every frame time too (`fly ... PITCH raw`).
     raw: bool,
     reply: Sender<String>,
-    cancelled: Arc<AtomicBool>,
     /// The world's smoothed tick time each frame (the F3 server line): the
     /// server thread's when single player runs on one.
     tick_ms: Vec<f32>,
 }
 
 impl Game<'_> {
-    /// Move the view-only camera along its control path; reply when playback ends.
-    pub(super) fn advance_control_camera_path(&mut self) {
-        let export_frame = self.export.as_ref().map(|session| session.frame_elapsed());
-        let Some((pose, elapsed_ms, duration_ms, finished)) = (|| {
-            let path = &mut self.control_camera_path;
-            let started = path.started?;
-            path.elapsed =
-                export_frame.map_or_else(|| started.elapsed(), |frame| path.elapsed + frame);
-            let elapsed_ms = path.elapsed_ms();
-            let duration_ms = path.duration_ms()?;
-            let pose = path.track.evaluate(elapsed_ms)?;
-            Some((pose, elapsed_ms, duration_ms, elapsed_ms >= duration_ms))
-        })() else {
-            return;
-        };
-        self.control_camera = Some(control_camera_from_pose(pose));
-        if finished {
-            let path = &mut self.control_camera_path;
-            path.started = None;
-            path.elapsed = Duration::ZERO;
-            if let Some(reply) = path.reply.take() {
-                let _ = reply.send(
-                    json!({
-                        "ok": true,
-                        "keyframes": path.track.len(),
-                        "duration_ms": duration_ms,
-                        "time_ms": elapsed_ms.min(duration_ms),
-                    })
-                    .to_string(),
-                );
-            }
-        }
-    }
-
     /// Move the camera along the running flight; reply when it ends.
     pub(super) fn advance_flight(&mut self) {
-        if self
-            .flight
-            .as_ref()
-            .is_some_and(|f| f.cancelled.load(Ordering::Relaxed))
-        {
-            self.flight = None;
-            return;
-        }
         let tick_ms = self
             .integrated
             .as_ref()
@@ -389,11 +102,8 @@ impl Game<'_> {
             return;
         };
         flight.tick_ms.push(tick_ms);
-        flight.elapsed = self.export.as_ref().map_or_else(
-            || flight.started.elapsed(),
-            |session| flight.elapsed + session.frame_elapsed(),
-        );
-        let t = (flight.elapsed.as_secs_f64() / flight.seconds).min(1.0);
+        let flight = &*flight;
+        let t = (flight.started.elapsed().as_secs_f64() / flight.seconds).min(1.0);
         let (a, b) = (flight.from, flight.to);
         let d = [b.x - a.x, b.y - a.y, b.z - a.z];
         let at = Vec3::new(a.x + d[0] * t, a.y + d[1] * t, a.z + d[2] * t);
@@ -408,7 +118,6 @@ impl Game<'_> {
             player.flying = true;
             self.previous_position = at;
         }
-        self.notify_export_view_move(at);
         if t >= 1.0
             && let Some(flight) = self.flight.take()
         {
@@ -423,25 +132,6 @@ impl Game<'_> {
             let _ = flight.reply.send(summary.to_string());
         }
     }
-    fn notify_export_view_move(&mut self, at: Vec3) {
-        // The next simulation tick waits while the live server sends the new view.
-        if self.export.is_some() && super::player_chunk(at) != self.streaming.center {
-            self.send_export_view_position();
-        }
-    }
-
-    pub(super) fn resume_flight_clock(&mut self) {
-        let now = Instant::now();
-        if let Some(flight) = &mut self.flight {
-            flight.started = now.checked_sub(flight.elapsed).unwrap_or(now);
-        }
-        if let Some(started) = &mut self.control_camera_path.started {
-            *started = now
-                .checked_sub(self.control_camera_path.elapsed)
-                .unwrap_or(now);
-        }
-    }
-
     /// The game's settings a render capture records beside the renderer's own state.
     fn render_capture_settings(&self) -> horizon_client::gfx::capture::Settings {
         let s = &self.settings;
@@ -461,12 +151,21 @@ impl Game<'_> {
             atlas: horizon_client::gfx::capture::AtlasCheck::of(&self.pack.render),
         }
     }
-    /// The frame summary, with the median GPU times of Horizon's own passes and of the shader
-    /// pack's while they are timed.
+    /// The frame summary, with Horizon's own passes' median GPU times while they are timed.
     fn summary_with_passes(&self) -> Value {
         let mut summary = self.frame_stats.summary();
-        if let Some(r) = self.renderer.as_ref() {
-            add_pass_times(&mut summary, r.own_pass_times(), r.shader_pass_times());
+        let passes = self
+            .renderer
+            .as_ref()
+            .map(|r| r.own_pass_times())
+            .unwrap_or_default();
+        if !passes.is_empty() {
+            summary["gpu_passes"] = Value::Object(
+                passes
+                    .into_iter()
+                    .map(|(name, ms)| (name, json!(ms)))
+                    .collect(),
+            );
         }
         if let Some(r) = self.renderer.as_ref().filter(|r| r.pass_detail())
             && let Some(support) = r.pass_detail_support()
@@ -481,7 +180,7 @@ impl Game<'_> {
     }
 
     fn add_async_occlusion_stats(&self, summary: &mut Value) {
-        if let Some(culler) = self.occlusion.asynchronous() {
+        if let Some(culler) = &self.async_occlusion_culler {
             summary["async_occlusion_culling"] = culler.stats_value();
         }
     }
@@ -505,57 +204,21 @@ impl Game<'_> {
     }
     fn reset_frame_stats(&mut self) {
         self.frame_stats.reset();
-        if let Some(r) = self.renderer.as_mut() {
-            r.reset_pass_times();
-        }
-        if let Some(culler) = self.occlusion.asynchronous() {
+        if let Some(culler) = &self.async_occlusion_culler {
             culler.reset_stats();
         }
     }
-    fn drop_cancelled_benchmarks(&mut self) {
-        if self
-            .pending_bench
-            .as_ref()
-            .is_some_and(|b| b.cancelled.load(Ordering::Relaxed))
-        {
-            self.pending_bench = None;
-        }
-        if self
-            .flight
-            .as_ref()
-            .is_some_and(|f| f.cancelled.load(Ordering::Relaxed))
-        {
-            self.flight = None;
-        }
-    }
     pub(super) fn poll_control(&mut self, event_loop: &dyn EventLoopCtl) {
-        self.drop_cancelled_benchmarks();
-        if let Some(bench) = self.pending_bench.take() {
-            if Instant::now() >= bench.deadline {
+        if let Some((deadline, reply, raw)) = self.pending_bench.take() {
+            if Instant::now() >= deadline {
                 let mut summary = self.summary_with_passes();
-                if bench.raw {
+                if raw {
                     self.add_raw_series(&mut summary);
                 }
-                let _ = bench.reply.send(summary.to_string());
+                let _ = reply.send(summary.to_string());
             } else {
-                self.pending_bench = Some(bench);
+                self.pending_bench = Some((deadline, reply, raw));
             }
-        }
-        // Without frames too: a screenshot no frame takes fails rather than waiting for good.
-        // A result still to be answered (a rebuilt renderer carries it over) is left to the
-        // next frame, which answers it whether or not it is drawn.
-        let renderer = self.renderer.as_mut();
-        if renderer
-            .as_ref()
-            .is_none_or(|r| r.screenshot_result.is_none())
-        {
-            let not_drawn = renderer.as_ref().and_then(|r| r.not_drawn());
-            super::pending_screenshot::expire(
-                &mut self.pending_screenshot,
-                renderer.map(|r| &mut r.screenshot),
-                not_drawn,
-                Instant::now(),
-            );
         }
         horizon_client::widgets::end_frame(self.frames);
         self.narrate_screen();
@@ -565,7 +228,16 @@ impl Game<'_> {
         for request in self.ui_wait.ready() {
             self.answer(request, event_loop);
         }
-        self.poll_control_requests(event_loop);
+        while let Some(request) = self.control.as_ref().and_then(|c| c.try_recv()) {
+            // Once per line received, not once per handler: a deferred `ui`
+            // comes back through `ui_wait` and must not be traced twice.
+            self.note_socket_line(&request.line);
+            self.agent_command_seen();
+            self.answer(request, event_loop);
+            if self.pending_save.is_some() {
+                break;
+            }
+        }
         // A recording made from the F3 keys or the Settings page has no socket,
         // and still wants its events.
         if self.control.is_some() || self.repro.recording_active() {
@@ -580,28 +252,8 @@ impl Game<'_> {
         }
     }
 
-    pub(super) fn poll_control_requests(&mut self, event_loop: &dyn EventLoopCtl) {
-        // Reply to a deferred audio stop even when no new command is queued.
-        self.audio.poll_capture();
-        while let Some(request) = self.control.as_ref().and_then(|c| c.try_recv()) {
-            // Once per line received, not once per handler: a deferred `ui`
-            // comes back through `ui_wait` and must not be traced twice.
-            self.note_socket_line(&request.line);
-            self.agent_command_seen();
-            self.answer(request, event_loop);
-            if self.pending_save.is_some() {
-                break;
-            }
-        }
-    }
-
     fn answer(&mut self, request: horizon_client::control::Request, event_loop: &dyn EventLoopCtl) {
-        let reply = match self.control_command_with_cancel(
-            &request.line,
-            &request.reply,
-            &request.cancelled,
-            event_loop,
-        ) {
+        let reply = match self.control_command(&request.line, &request.reply, event_loop) {
             Ok(Some(value)) => value,
             // Deferred: the command keeps its own reply channel.
             Ok(None) => return,
@@ -640,11 +292,12 @@ impl Game<'_> {
     /// Nothing here is a key — the caller drops control characters. `Err` when
     /// no text box of the screen takes them.
     pub(super) fn type_chars_into_screen(&mut self, text: &str) -> Result<()> {
-        if let Some(editor) = self.active_editor_overlay() {
-            match editor {
-                EditorOverlay::Book => self.book_type(text),
-                EditorOverlay::Sign => self.sign_input(None, Some(text)),
-            }
+        if self.book.is_some() {
+            self.book_type(text);
+            return Ok(());
+        }
+        if self.sign_edit.is_some() {
+            self.sign_input(None, Some(text));
             return Ok(());
         }
         // The title's screens: the world name, the seed, a server's address.
@@ -690,21 +343,10 @@ impl Game<'_> {
         Ok(())
     }
 
-    pub(super) fn control_command(
+    fn control_command(
         &mut self,
         line: &str,
         reply: &Sender<String>,
-        event_loop: &dyn EventLoopCtl,
-    ) -> Result<Option<Value>> {
-        let cancelled = Arc::new(AtomicBool::new(false));
-        self.control_command_with_cancel(line, reply, &cancelled, event_loop)
-    }
-
-    fn control_command_with_cancel(
-        &mut self,
-        line: &str,
-        reply: &Sender<String>,
-        cancelled: &Arc<AtomicBool>,
         event_loop: &dyn EventLoopCtl,
     ) -> Result<Option<Value>> {
         // A tap's or an up's release must run even when a dialog, the sign
@@ -717,7 +359,7 @@ impl Game<'_> {
             Some("key" | "mouse" | "type")
         );
         let result = self.with_user_input(input, |game| {
-            game.control_command_inner(line, reply, cancelled, event_loop)
+            game.control_command_inner(line, reply, event_loop)
         });
         self.settle_title_mode();
         // After handling, as the window's: the mods' mappings and `input_key` hear the key.
@@ -739,86 +381,19 @@ impl Game<'_> {
         }
     }
 
-    /// Capture control: only stop defers the reply until the WAV is finalized.
-    fn audio_command(
-        &mut self,
-        words: &[&str],
-        line: &str,
-        reply: &Sender<String>,
-    ) -> Result<Option<Value>> {
-        const USAGE: &str =
-            "audio status|audio record start PATH|audio record stop|audio record status";
-        match words {
-            ["audio", "status"] => Ok(Some(audio_status_json(&self.audio.audio_status()))),
-            ["audio", "record", "start", ..] => {
-                let path = audio_record_path(line).ok_or(USAGE)?;
-                let snapshot = self.audio.start_capture(path, self.ticks)?;
-                let mut value = capture_json(&snapshot);
-                value["ok"] = true.into();
-                Ok(Some(value))
-            }
-            ["audio", "record", "stop"] => {
-                let reply = reply.clone();
-                self.audio.stop_capture(move |snapshot| {
-                    let mut value = capture_json(&snapshot);
-                    value["ok"] = (!snapshot.failed).into();
-                    let _ = reply.send(value.to_string());
-                })?;
-                Ok(None)
-            }
-            ["audio", "record", "status"] => {
-                Ok(Some(record_status_json(&self.audio.capture_snapshot())))
-            }
-            _ => Err(USAGE.into()),
-        }
-    }
-
     fn control_command_inner(
         &mut self,
         line: &str,
         reply: &Sender<String>,
-        cancelled: &Arc<AtomicBool>,
         event_loop: &dyn EventLoopCtl,
     ) -> Result<Option<Value>> {
         let words: Vec<&str> = line.split_whitespace().collect();
-        self.export_gate(&words)?;
         self.screenshot_sequence_gate(words.first().copied())?;
         if words.first() == Some(&"screenshot-sequence") {
             return self.screenshot_sequence_command(line, reply);
         }
-        if words.first() == Some(&"export") {
-            return self.frame_export_command(&words[1..]).map(Some);
-        }
         if self.pending_save.is_some() && words.first() != Some(&"quit") {
             return Err("a world save is in progress".into());
-        }
-        if let Some(&command) = words.first() {
-            if self.remote.is_some()
-                && self.integrated.is_none()
-                && (matches!(
-                    command,
-                    "tp" | "give" | "xp" | "enchant" | "potion" | "effect" | "time" | "summon"
-                ) || command == "container" && words.len() > 4)
-            {
-                return Err(format!(
-                    "{command} requires the world's host; use command for server commands"
-                )
-                .into());
-            }
-            if matches!(command, "xp" | "enchant" | "potion" | "effect")
-                && let Some(server) = &self.integrated
-            {
-                let line = line.to_owned();
-                let selected = self.selected;
-                return server
-                    .call(move |game| {
-                        let words: Vec<&str> = line.split_whitespace().collect();
-                        game.owner_station_command(&words, selected)
-                            .map_err(|e| e.to_string())
-                    })
-                    .ok_or(super::integrated::NO_ANSWER)?
-                    .map_err(Into::into);
-            }
         }
         let arg = |i: usize| {
             words
@@ -827,6 +402,15 @@ impl Game<'_> {
                 .ok_or_else(|| format!("missing argument {i} for {}", words[0]))
         };
         let ok = || Ok(Some(json!({ "ok": true })));
+        if let Some(value) = self.perf_command(&words)? {
+            return Ok(Some(value));
+        }
+        if let Some(value) = self.touch_command(&words)? {
+            return Ok(Some(value));
+        }
+        if let Some(value) = self.touch_input_command(&words, event_loop)? {
+            return Ok(Some(value));
+        }
         if let Some(value) = self.block_command(&words)? {
             return Ok(Some(value));
         }
@@ -847,9 +431,6 @@ impl Game<'_> {
         if words[0] == "profile" {
             return self.profile_command(&words[1..], reply);
         }
-        if words[0] == "audio" {
-            return self.audio_command(&words, line, reply);
-        }
         if words[0] == "trace" {
             return self.trace_command(&words[1..], reply);
         }
@@ -866,6 +447,9 @@ impl Game<'_> {
             return Ok(Some(value));
         }
         if let Some(value) = self.friends_control(&words)? {
+            return Ok(Some(value));
+        }
+        if let Some(value) = account_control(&words)? {
             return Ok(Some(value));
         }
         if let Some(value) = self.studio_control(&words)? {
@@ -891,63 +475,34 @@ impl Game<'_> {
                 .chain(super::events::HELP)
                 .chain(super::saves_control::HELP)
                 .chain(super::pad::HELP)
+                .chain(super::perf::HELP)
+                .chain(super::touch::HELP)
                 .chain(super::input_trace::HELP)
                 .chain(super::repro::HELP)
                 .chain(super::studio::HELP)
                 .collect::<Vec<_>>() }))),
-            "setblock" | "fill" | "particle" | "signedit" => self.render_command(&words, reply),
-            "benchmark-fixture"
-                if matches!(
-                    self.options.benchmark.as_deref(),
-                    Some("autotune-quick" | "autotune-thorough")
-                ) =>
-            {
-                match words.get(1).copied() {
-                    Some("pack") => {
-                        use horizon_client::benchmark::{
-                            AUTOTUNE_PACK_BLOCK, autotune_pack_loaded,
-                        };
-                        let pack_loaded = self
-                            .pack
-                            .assets
-                            .registry
-                            .default_state(AUTOTUNE_PACK_BLOCK)
-                            .is_some_and(|state| autotune_pack_loaded(&self.pack.render, state));
-                        Ok(Some(json!({ "pack_loaded": pack_loaded })))
-                    }
-                    Some("weather") => Ok(Some(
-                        json!({ "rain_level": self.world.weather.rain_level.1 }),
-                    )),
-                    Some("particle") if words.get(2) == Some(&"campfire_signal_smoke") => {
-                        // The render command's live count excludes the pending queue until
-                        // the next particle tick. For campfire smoke every successful
-                        // creation enters that queue, so count just this burst.
-                        let made = |game: &Self| {
-                            game.particles
-                                .made()
-                                .get("campfire_signal_smoke")
-                                .copied()
-                                .unwrap_or(0)
-                        };
-                        let before = made(self);
-                        let _ = self.render_command(&words[1..], reply)?;
-                        Ok(Some(json!({ "queued": made(self) - before })))
-                    }
-                    _ => {
-                        Err("benchmark-fixture pack|weather|particle campfire_signal_smoke".into())
-                    }
-                }
-            }
+            "setblock" | "fill" | "particle" | "signedit" => self.render_command(&words),
+            "sky-order" => self.sky_order_command(&words),
             "section-draws" => {
                 let r = self.renderer.as_mut().ok_or("no renderer")?;
                 match words.get(1).copied() {
                     None => {}
                     Some("flat") => r.set_flat_draws(true)?,
-                    Some("indirect") => r.set_flat_draws(false)?,
+                    Some("indirect") => {
+                        r.set_flat_draws(false)?;
+                        r.set_indirect_draws(true);
+                    }
+                    Some("direct") => {
+                        r.set_flat_draws(false)?;
+                        r.set_indirect_draws(false);
+                    }
                     Some(other) => return Err(format!("unknown section draw mode {other}").into()),
                 }
-                Ok(Some(json!({ "ok": true, "flat": r.flat_draws() })))
+                Ok(Some(
+                    json!({ "ok": true, "flat": r.flat_draws(), "indirect": r.indirect_draws() }),
+                ))
             }
+            "static-cutout" => self.static_cutout_command(&words),
             "section-layout" => {
                 let r = self.renderer.as_mut().ok_or("no renderer")?;
                 let compact = match words.get(1).copied() {
@@ -956,6 +511,26 @@ impl Game<'_> {
                     _ => return Err("section-layout compact|wide".into()),
                 };
                 Ok(Some(json!({ "ok": true, "compact": compact })))
+            }
+            "flat-quad-cache" => {
+                let renderer = self.renderer.as_mut().ok_or("no renderer")?;
+                match words.get(1).copied() {
+                    None => {}
+                    Some("on") => renderer.flat_quad_cache_on = true,
+                    Some("off") => renderer.flat_quad_cache_on = false,
+                    Some(_) => return Err("flat-quad-cache [on|off]".into()),
+                }
+                Ok(Some(json!({ "enabled": renderer.flat_quad_cache_on })))
+            }
+            "cutout-sdr" => {
+                let renderer = self.renderer.as_mut().ok_or("no renderer")?;
+                match words.get(1).copied() {
+                    None => {}
+                    Some("on") => renderer.cutout_sdr_on = true,
+                    Some("off") => renderer.cutout_sdr_on = false,
+                    Some(_) => return Err("cutout-sdr [on|off]".into()),
+                }
+                Ok(Some(json!({ "enabled": renderer.cutout_sdr_on })))
             }
             "section-cull" => {
                 let r = self.renderer.as_mut().ok_or("no renderer")?;
@@ -967,6 +542,7 @@ impl Game<'_> {
                 }
                 Ok(Some(json!({ "ok": true, "cull": r.section_cull() })))
             }
+            "settled-terrain" => self.settled_terrain_command(&words),
             "gpu-passes" => {
                 (self.gpu_passes, self.gpu_pass_detail) = gpu_pass_switches(
                     words.get(1).copied(),
@@ -1114,10 +690,10 @@ impl Game<'_> {
                     }
                     return Ok(Some(if let Some(server) = &self.integrated {
                         server
-                            .call(move |g| g.in_owner_level(move |g| g.server_blocks_json(lo, hi)))
+                            .call(move |g| g.in_owner_level(move |g| g.blocks_json(lo, hi)))
                             .ok_or(super::integrated::NO_ANSWER)?
                     } else {
-                        self.server_blocks_json(lo, hi)
+                        self.blocks_json(lo, hi)
                     }));
                 }
                 let value = if let Some(server) = &self.integrated {
@@ -1141,20 +717,9 @@ impl Game<'_> {
                     _ => return Err("server-hold on|off".into()),
                 };
                 if let Some(server) = &self.integrated {
-                    if self.export_server_calls_blocked()
-                        || self
-                            .export
-                            .as_ref()
-                            .is_some_and(|session| session.server_clock)
-                    {
-                        if !server.post(move |g| g.agent.hold_server = held) {
-                            return Err("the integrated server stopped".into());
-                        }
-                    } else {
-                        server
-                            .call(move |g| g.agent.hold_server = held)
-                            .ok_or(super::integrated::NO_ANSWER)?;
-                    }
+                    server
+                        .call(move |g| g.agent.hold_server = held)
+                        .ok_or(super::integrated::NO_ANSWER)?;
                 } else if self.remote.is_some() {
                     return Err("server-hold requires the world's host".into());
                 } else {
@@ -1214,6 +779,32 @@ impl Game<'_> {
                 self.require_world()?;
                 // KeyboardHandler.keyPress: the open screen's narration hears it.
                 super::narrator::narrate_key(&mut self.narration, key, arg(2)? != "up");
+                // The sign editor takes raw presses (Enter, arrows, Backspace, Escape).
+                if self.sign_edit.is_some() {
+                    if arg(2)? != "up" {
+                        self.sign_input(Some(key), None);
+                    }
+                    return ok();
+                }
+                // A held edit modifier (`key super down`) and A/C/V/X: the
+                // open book's Select All, Copy, Paste or Cut.
+                if self.book.is_some() && arg(2)? != "up" {
+                    let held = |k: [KeyCode; 2]| k.iter().any(|k| self.keys.raw(k));
+                    let edit = if cfg!(target_os = "macos") {
+                        held([KeyCode::SuperLeft, KeyCode::SuperRight])
+                    } else {
+                        held([KeyCode::ControlLeft, KeyCode::ControlRight])
+                    };
+                    let name = arg(1)?;
+                    let letter = name.chars().next().filter(|_| name.len() == 1);
+                    let shift = held([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+                    if let Some(shortcut) =
+                        horizon_client::clipboard::edit_shortcut(letter, edit, shift, false)
+                    {
+                        self.book_shortcut(shortcut);
+                        return ok();
+                    }
+                }
                 // KeyboardHandler.keyPress: the debug keys see the physical key first.
                 let physical = key;
                 {
@@ -1236,37 +827,6 @@ impl Game<'_> {
                     }
                 }
                 let action = arg(2)?;
-                if let Some(editor) = self.active_editor_overlay() {
-                    if action == "up" {
-                        self.screen_key_released(key);
-                        return ok();
-                    }
-                    let screenshot = action != "repeat" && self.screenshot_shortcut(key, false);
-                    if !screenshot && !self.screen_key_pressed(key, action == "repeat") {
-                        // A held edit modifier and A/C/V/X on a book.
-                        let name = arg(1)?;
-                        let letter = name.chars().next().filter(|_| name.len() == 1);
-                        let shortcut = horizon_client::clipboard::edit_shortcut(
-                            letter,
-                            self.has_control_down_with_quirk(),
-                            self.has_shift_down(),
-                            false,
-                        );
-                        if let (EditorOverlay::Book, Some(shortcut)) = (editor, shortcut) {
-                            self.book_shortcut(shortcut);
-                        } else {
-                            self.editor_input(editor, Some(key), None);
-                        }
-                    }
-                    if action == "tap" {
-                        self.physical_keys.remove(&key);
-                        self.debug_key(key, horizon_client::debug_keys::KeyAction::Release);
-                        if self.active_editor_overlay().is_some() {
-                            self.screen_key_released(key);
-                        }
-                    }
-                    return ok();
-                }
                 // ScreenEvent.KeyPressed.Pre: the open screen hears of the
                 // press before it acts on it. A cancelled press goes no further.
                 if action != "up" && self.screen_key_pressed(physical, action == "repeat") {
@@ -1373,7 +933,6 @@ impl Game<'_> {
                 }
                 self.left = false;
                 self.right = false;
-                self.agent_mouse_holds = [false; 2];
                 ok()
             }
             "mouse" => {
@@ -1444,7 +1003,6 @@ impl Game<'_> {
                 player.velocity = Vec3::new(0.0, 0.0, 0.0);
                 player.fall_distance = 0.0;
                 self.previous_position = to;
-                self.notify_export_view_move(to);
                 ok()
             }
             "emote" => match words.get(1).copied() {
@@ -1501,11 +1059,11 @@ impl Game<'_> {
                     let n = (count - given).min(max);
                     let rest = self
                         .add_stack_to_inventory(ItemStack {
-                            stack_id: horizon_core::provenance::StackId::NONE,
                             item: item.as_str().into(),
                             count: n,
                             damage: 0,
                             extra: None,
+                        stack_id: horizon_core::provenance::StackId::NONE,
                         })
                         .map_or(0, |r| r.count);
                     given += n - rest;
@@ -1604,25 +1162,33 @@ impl Game<'_> {
                 ok()
             }
             "screenshot" => {
-                // Reconcile any newly picked pack, saved options, or in-flight async native build
-                // before arming the screenshot so the captured frame uses the requested pack.
-                self.settle_native_shader_pack();
                 let renderer = self.renderer.as_mut().ok_or("no renderer yet")?;
+                if self.pending_screenshot.is_some() {
+                    return Err("a screenshot is already pending".into());
+                }
                 arg(1)?;
                 // The rest of the line: a path may hold spaces.
-                let path = line.trim_start().strip_prefix("screenshot").unwrap_or("");
-                super::pending_screenshot::begin(
-                    &mut self.pending_screenshot,
-                    &mut renderer.screenshot,
-                    path.trim().into(),
-                    reply,
-                    Instant::now(),
-                )?;
-                Ok(None)
-            }
-            "panorama" => {
-                let args = line.trim_start().strip_prefix("panorama").unwrap_or("");
-                self.panorama_command(args, reply)?;
+                let path = line
+                    .trim_start()
+                    .strip_prefix("screenshot")
+                    .unwrap_or("")
+                    .trim();
+                // `screenshot -`: a file in the game folder, sent back in the reply as
+                // `png_base64` to a client on another machine (control::is_remote).
+                let inline = path == "-";
+                let path: std::path::PathBuf = if inline {
+                    std::env::current_dir()?.join("horizon-ctl-screenshot.png")
+                } else {
+                    path.into()
+                };
+                self.inline_screenshot = inline.then(|| path.clone());
+                renderer.screenshot = Some(horizon_client::gfx::ScreenshotRequest {
+                    path,
+                    size: None,
+                    scaled: false,
+                    background: false,
+                });
+                self.pending_screenshot = Some(reply.clone());
                 Ok(None)
             }
             "chat" => {
@@ -1702,6 +1268,7 @@ impl Game<'_> {
                     "credits" => Page::Credits,
                     "horizon" => Page::Horizon,
                     "agent" => Page::Agent,
+                    "skin" => Page::Skin,
                     other => return Err(format!("unknown options page {other}").into()),
                 };
                 if self.screen == Screen::Playing && self.title.is_none() {
@@ -1748,89 +1315,19 @@ impl Game<'_> {
                 if !(seconds.is_finite() && (0.0..=86_400.0).contains(&seconds)) {
                     return Err("bench takes 0 to 86400 seconds".into());
                 }
-                self.drop_cancelled_benchmarks();
-                if self.pending_bench.is_some() || self.flight.is_some() {
+                if self.pending_bench.is_some() {
                     return Err("a benchmark is already running".into());
                 }
                 self.reset_frame_stats();
-                self.pending_bench = Some(PendingBench {
-                    deadline: Instant::now() + Duration::from_secs_f64(seconds),
-                    reply: reply.clone(),
-                    raw: words[2..].contains(&"raw"),
-                    cancelled: cancelled.clone(),
-                });
+                self.pending_bench = Some((
+                    Instant::now() + Duration::from_secs_f64(seconds),
+                    reply.clone(),
+                    words[2..].contains(&"raw"),
+                ));
                 Ok(None)
             }
-            "camera" => match words.get(1).copied() {
-                Some("pose") => {
-                    let pose = parse_control_camera(&words)?;
-                    self.control_camera_path.stop();
-                    self.control_camera = Some(pose);
-                    ok()
-                }
-                Some("path") => match words.get(2).copied() {
-                    Some("add") => {
-                        if self.control_camera_path.started.is_some() {
-                            return Err("a camera path is already playing".into());
-                        }
-                        let (default_roll, default_fov) = self
-                            .control_camera_path
-                            .track
-                            .keyframes
-                            .last()
-                            .map_or((0.0, self.settings.fov.clamp(1.0, 179.0)), |last| {
-                                (last.roll, last.fov)
-                            });
-                        let keyframe =
-                            parse_control_camera_keyframe(&words, default_roll, default_fov)?;
-                        self.control_camera_path.track.insert(keyframe);
-                        ok()
-                    }
-                    Some("play") if words.len() == 3 => {
-                        if self.control_camera_path.started.is_some() {
-                            return Err("a camera path is already playing".into());
-                        }
-                        if self.control_camera_path.track.len() < 2 {
-                            return Err("camera path play needs at least two keyframes".into());
-                        }
-                        let pose = self
-                            .control_camera_path
-                            .track
-                            .evaluate(0)
-                            .expect("a two-keyframe camera path evaluates");
-                        self.control_camera = Some(control_camera_from_pose(pose));
-                        self.control_camera_path.started = Some(Instant::now());
-                        self.control_camera_path.elapsed = Duration::ZERO;
-                        self.control_camera_path.reply = Some(reply.clone());
-                        Ok(None)
-                    }
-                    Some("clear") if words.len() == 3 => {
-                        self.control_camera_path.stop();
-                        self.control_camera_path.track.clear();
-                        ok()
-                    }
-                    _ => Err(
-                        "usage: camera path add TIME_MS X Y Z YAW PITCH [--roll ROLL] [--fov FOV] | camera path play | camera path clear"
-                            .into(),
-                    ),
-                },
-                Some("off") if words.len() == 2 => {
-                    self.control_camera_path.stop();
-                    self.control_camera = None;
-                    ok()
-                }
-                Some("status") if words.len() == 2 => Ok(Some(control_camera_json(
-                    self.control_camera,
-                    &self.control_camera_path,
-                ))),
-                _ => Err(
-                    "usage: camera pose X Y Z YAW PITCH [--roll ROLL] [--fov FOV] | camera path add TIME_MS X Y Z YAW PITCH [--roll ROLL] [--fov FOV] | camera path play | camera path clear | camera off | camera status"
-                        .into(),
-                ),
-            },
             "fly" => {
                 self.require_world()?;
-                self.drop_cancelled_benchmarks();
                 if self.flight.is_some() || self.pending_bench.is_some() {
                     return Err("a benchmark is already running".into());
                 }
@@ -1842,11 +1339,9 @@ impl Game<'_> {
                     to: Vec3::new(n(4)?, n(5)?, n(6)?),
                     pitch,
                     started: Instant::now(),
-                    elapsed: Duration::ZERO,
                     seconds: n(7)?.max(0.1),
                     raw: words.get(9) == Some(&"raw"),
                     reply: reply.clone(),
-                    cancelled: cancelled.clone(),
                     tick_ms: Vec::new(),
                 });
                 Ok(None)
@@ -1858,13 +1353,8 @@ impl Game<'_> {
                 let folder = arg(1)?;
                 let seed = words.get(2).map(|s| s.parse::<i64>()).transpose()?;
                 let creative = words.get(3) == Some(&"creative");
-                let refusal = self.title.as_ref().and_then(|t| t.open_refusal(folder));
-                // The title shows the refusal too; the client hears it instead of `ok`.
                 self.open_world(folder, Some(folder), seed, creative, None)?;
-                match refusal {
-                    Some(why) => Err(why.into()),
-                    None => ok(),
-                }
+                ok()
             }
             "connect" => {
                 if self.title.is_none() {
@@ -1964,9 +1454,7 @@ impl Game<'_> {
     fn control_save(&mut self, all: bool) -> Result<()> {
         if all {
             let keys: Vec<_> = self.world.chunks.keys().copied().collect();
-            for key in keys {
-                self.world.mark_dirty(key);
-            }
+            self.world.modified.extend(keys);
         }
         self.save_game()
     }
@@ -1978,10 +1466,21 @@ impl Game<'_> {
         Ok(())
     }
 
-    fn control_key_down(&mut self, key: KeyCode, raw: KeyCode) -> Result<()> {
+    pub(super) fn control_key_down(&mut self, key: KeyCode, raw: KeyCode) -> Result<()> {
+        // Over everything, the server pack prompt takes Escape as it takes the keyboard's (the
+        // back key, the touch close button and the control socket come this way, not as window
+        // events).
+        if key == KeyCode::Escape && self.server_packs.prompting() {
+            return self.answer_pack_prompt(false);
+        }
         self.physical_keys.insert(key);
         // The window's shortcuts come before any screen, here too.
         if self.screenshot_shortcut(key, false) {
+            return Ok(());
+        }
+        // The sign editor takes its keys (Escape and the back key close it, sending the text).
+        if self.sign_edit.is_some() {
+            self.sign_input(Some(key), None);
             return Ok(());
         }
         if self.screen == Screen::Chat {
@@ -2036,7 +1535,6 @@ impl Game<'_> {
             Screen::ServerLinks => "server-links",
             Screen::ConfirmLink => "confirm-link",
             Screen::DialogWarning => "dialog-warning",
-            Screen::DemoIntro => "demo-intro",
             Screen::CommandBlock => "command-block",
             Screen::BlockEditor => "block-editor",
             Screen::Win => "win",
@@ -2044,7 +1542,7 @@ impl Game<'_> {
             Screen::Mod => "mod",
             Screen::HudEditor => "hud-editor",
             Screen::Studio => "studio",
-            Screen::Overlay(_) => self.overlay_control_name().unwrap_or("overlay"),
+            Screen::EmoteWheel => "emote-wheel",
         }
     }
 
@@ -2134,8 +1632,6 @@ impl Game<'_> {
                 "backend": format!("{:?}", r.info.backend),
                 "size": [r.config.width, r.config.height],
                 "present_mode": format!("{:?}", r.config.present_mode),
-                "msaa_requested": r.msaa_requested(),
-                "msaa_samples": r.msaa_samples(),
                 "drawn_sections": r.drawn_sections,
                 "section_draws": r.section_draws,
                 "section_draw_calls": r.section_draw_calls,
@@ -2191,19 +1687,6 @@ impl Game<'_> {
             .iter()
             .map(|(id, (pos, stage, _))| json!({ "id": id, "pos": pos, "stage": stage }))
             .collect();
-        // Its own `json!` object: the status macro is already at the crate's recursion limit.
-        let display = self
-            .window
-            .as_deref()
-            .and_then(horizon_client::monitor::of)
-            .map(|m| {
-                json!({
-                    "width": m.size().width,
-                    "height": m.size().height,
-                    "scale": m.scale_factor(),
-                    "refresh_hz": m.refresh_rate_millihertz().map(|r| r.div_ceil(1000)),
-                })
-            });
         let mut status = json!({
             "screen": self.screen_name(),
             "debug": {
@@ -2230,10 +1713,6 @@ impl Game<'_> {
             "frames": self.frames,
             "ticks": self.ticks,
             "day_time": self.world.day_time,
-            "weather": {
-                "raining": self.world.weather.raining,
-                "thundering": self.world.weather.thundering,
-            },
             "music": self.music.current(&self.audio.engine),
             "sounds": self.audio.census(),
             "fishing": self.hook_status(),
@@ -2245,18 +1724,22 @@ impl Game<'_> {
             "carts": self.remote_carts().unwrap_or_else(|| self.carts.iter().map(|c| serde_json::json!({"kind": c.kind.id(), "position": [c.position.x, c.position.y, c.position.z], "velocity": [c.velocity.x, c.velocity.y, c.velocity.z]})).collect::<Vec<_>>()),
             "riding": self.riding,
             "using": self.using,
-            "render_distance": self.effective_render_distance(),
+            "render_distance": self.streaming.radius,
             "chunks": self.world.chunks.len(),
             "mobs": self.mobs.len(),
             "block_entities": self.world.block_entities.len(),
             "pending_chunks": self.streaming.pending() + self.pending_uploads.len() + self.remote_backlog(),
-            "terrain_loading": self.terrain_loading(),
             "generated_chunks": self.streaming.generated_total,
             "meshed_sections": self.streaming.meshed_total,
             "streaming": self.streaming.stages().into_iter().map(|(k, v)| (k.to_string(), v.into())).collect::<serde_json::Map<_, _>>(),
             "dirty_light": self.world.dirty_light.len(),
             "renderer": renderer,
-            "display": display,
+            "display": self.window.as_deref().and_then(horizon_client::monitor::of).map(|m| json!({
+                "width": m.size().width,
+                "height": m.size().height,
+                "scale": m.scale_factor(),
+                "refresh_hz": m.refresh_rate_millihertz().map(|r| r.div_ceil(1000)),
+            })),
             "uptime_seconds": self.started.elapsed().as_secs_f64(),
             "server": self.remote_status(),
             // The names the name tags show now, seen from the eyes.
@@ -2265,9 +1748,6 @@ impl Game<'_> {
                 .map(|e| self.shown_name_tags(glam::DVec3::from_array(e))),
         });
         status["lod"] = lod;
-        // Why `frames` stands still, if it does (#19436).
-        let not_drawn = self.renderer.as_ref().and_then(|r| r.not_drawn());
-        status["not_drawn"] = not_drawn.map(|n| n.as_str()).into();
         // Parallel Tick: the setting, whether the next tick shares its work, and Auto's state.
         let (setting, on, auto) = horizon_client::parallel::status();
         status["parallel_tick"] = json!({ "setting": setting, "on": on, "auto": auto });
@@ -2295,12 +1775,7 @@ impl Game<'_> {
         // Primed TNT, falling blocks, projectiles, tridents and end crystals.
         status["projectiles"] = json!(self.projectiles_status());
         let mut fangs_vertices = Vec::new();
-        {
-            let mut draw = self.fangs_geometry(glam::DVec3::ZERO, 0.5);
-            for fangs in &self.fangs.list {
-                draw(fangs, &mut fangs_vertices);
-            }
-        }
+        self.fangs_geometry(glam::DVec3::ZERO, 0.5, &mut fangs_vertices);
         status["fangs_vertices"] = json!(fangs_vertices.len());
         status["maps"] = json!(self.maps_status());
         // The particles made so far, by type.
@@ -2320,6 +1795,52 @@ impl Game<'_> {
     }
 }
 
+/// `horizon-ctl account ...`: Starling's Microsoft account (`accounts`). The status never holds
+/// a token: the name, the device code the player types at the link, the game files' progress.
+fn account_control(words: &[&str]) -> Result<Option<Value>> {
+    use horizon_client::accounts::{self, Files, State};
+    if words[0] != "account" {
+        return Ok(None);
+    }
+    match words.get(1).copied() {
+        Some("sign-in") => accounts::sign_in(),
+        Some("cancel") => accounts::cancel(),
+        Some("sign-out") => accounts::sign_out()?,
+        Some("files") => accounts::download_files(),
+        Some("stop-files") => accounts::cancel_download(),
+        Some("status") => {}
+        _ => return Err("account status|sign-in|cancel|sign-out|files|stop-files".into()),
+    }
+    let mut out = match accounts::state() {
+        State::Offline => json!({ "state": "offline" }),
+        State::OfflineProfile(name) => json!({ "state": "offline", "name": name }),
+        State::Resuming => json!({ "state": "resuming" }),
+        State::Starting => json!({ "state": "starting" }),
+        State::Progress(stage) => json!({ "state": "progress", "stage": stage.key() }),
+        State::Code { code, link } => json!({ "state": "code", "code": code, "link": link }),
+        State::SignedIn(account) => {
+            json!({ "state": "signed-in", "name": account.name, "uuid": account.uuid })
+        }
+        State::Failed(reason) => json!({ "state": "failed", "reason": reason }),
+    };
+    out["in_game"] = accounts::in_game().into();
+    out["online"] = horizon_client::auth::current().is_some().into();
+    out["files"] = match accounts::files() {
+        Files::Missing => json!({ "state": "missing" }),
+        Files::Checking => json!({ "state": "checking" }),
+        Files::Downloading(p) => json!({
+            "state": "downloading",
+            "files": p.files,
+            "files_total": p.files_total,
+            "bytes": p.bytes,
+            "bytes_total": p.bytes_total,
+        }),
+        Files::Ready => json!({ "state": "ready", "root": accounts::files_root() }),
+        Files::Failed(reason) => json!({ "state": "failed", "reason": reason }),
+    };
+    Ok(Some(out))
+}
+
 /// PCI vendor IDs of the GPU makers players have (Apple's is wgpu's Metal value).
 fn vendor_name(id: u32) -> String {
     match id {
@@ -2335,16 +1856,7 @@ fn vendor_name(id: u32) -> String {
     }
 }
 
-/// After three command words, consume just one delimiter before the path.
-fn audio_record_path(mut line: &str) -> Option<&std::path::Path> {
-    for word in ["audio", "record", "start"] {
-        line = line.trim_start().strip_prefix(word)?;
-        let delimiter = line.chars().next().filter(|c| c.is_whitespace())?;
-        line = &line[delimiter.len_utf8()..];
-    }
-    (!line.is_empty()).then(|| std::path::Path::new(line))
-}
-
+/// The key a `key <name> tap|up` command releases, whatever its handler does.
 /// A `key KEY down|up|tap|repeat` line's key and action.
 fn socket_key(line: &str) -> Option<(KeyCode, &str)> {
     let mut words = line.split_whitespace();
@@ -2356,7 +1868,6 @@ fn socket_key(line: &str) -> Option<(KeyCode, &str)> {
     }
 }
 
-/// The key a `key <name> tap|up` command releases, whatever its handler does.
 fn released_modifier(line: &str) -> Option<KeyCode> {
     let mut words = line.split_whitespace();
     match (words.next(), words.next(), words.next()) {
@@ -2433,7 +1944,12 @@ fn key_code(name: &str) -> Option<KeyCode> {
         "f4" => KeyCode::F4,
         "f5" => KeyCode::F5,
         "f6" => KeyCode::F6,
+        "f7" => KeyCode::F7,
+        "f8" => KeyCode::F8,
+        "f9" => KeyCode::F9,
+        "f10" => KeyCode::F10,
         "f11" => KeyCode::F11,
+        "f12" => KeyCode::F12,
         "slash" | "/" => KeyCode::Slash,
         "backspace" => KeyCode::Backspace,
         "pageup" => KeyCode::PageUp,
@@ -2454,23 +1970,6 @@ fn gpu_pass_switches(word: Option<&str>, now: (bool, bool)) -> Result<(bool, boo
         Some("detail") => Ok((true, true)),
         Some("off") => Ok((false, false)),
         Some(other) => Err(format!("unknown gpu pass mode {other}").into()),
-    }
-}
-
-/// Adds the timed passes to a frame summary: Horizon's own under `gpu_passes`, the shader
-/// pack's (its sky, shadow map, post passes and tone map, by the names its manifest gives
-/// them) under `shader_passes`. Two keys, since a pack may name a pass as one of Horizon's
-/// ("World"). An empty list adds nothing.
-fn add_pass_times(summary: &mut Value, own: Vec<(String, f32)>, pack: Vec<(String, f32)>) {
-    for (key, passes) in [("gpu_passes", own), ("shader_passes", pack)] {
-        if !passes.is_empty() {
-            summary[key] = Value::Object(
-                passes
-                    .into_iter()
-                    .map(|(name, ms)| (name, json!(ms)))
-                    .collect(),
-            );
-        }
     }
 }
 
@@ -2503,112 +2002,11 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "daily"]
-    fn benchmark_smoke_counts_each_burst_before_the_particle_tick() {
-        struct NoLoop;
-        impl EventLoopCtl for NoLoop {
-            fn exit(&self) {}
-            fn set_control_flow(&self, _: winit::event_loop::ControlFlow) {}
-        }
-
-        crate::game::native_entity_refs::tests::with_client_game(|game| {
-            game.options.benchmark = Some("autotune-quick".into());
-            game.particles.clear();
-            let (reply, _) = std::sync::mpsc::channel();
-            let command =
-                "benchmark-fixture particle campfire_signal_smoke -1100.5 117 -373 3 1 4 96";
-            for _ in 0..2 {
-                let response = game.control_command(command, &reply, &NoLoop).unwrap();
-                assert_eq!(response, Some(json!({ "queued": 96 })));
-                assert!(game.particles.is_empty(), "nothing has drained the queue");
-            }
-        });
-    }
-
-    #[test]
     fn the_title_takes_text_only_on_its_own_screens() {
         assert!(title_owns_text(&Screen::Playing, true));
         assert!(!title_owns_text(&Screen::Playing, false));
         assert!(!title_owns_text(&Screen::Options, true));
         assert!(!title_owns_text(&Screen::Chat, true));
-    }
-
-    #[test]
-    fn the_audio_record_path_preserves_adjacent_and_trailing_spaces() {
-        let dir = tempfile::tempdir().unwrap();
-        let expected = dir.path().join("my  take.wav ");
-        let line = format!("audio record start {}", expected.display());
-        let path = audio_record_path(&line).unwrap();
-        std::fs::File::create_new(path).unwrap();
-        assert_eq!(path, expected);
-        assert!(!dir.path().join("my take.wav").exists());
-        assert!(audio_record_path("audio record start ").is_none());
-    }
-
-    #[test]
-    fn a_failed_take_does_not_make_a_status_request_fail() {
-        let snapshot = horizon_client::audio::CaptureSnapshot {
-            error: Some("disk full".into()),
-            failed: true,
-            frames_written: 44,
-            ..Default::default()
-        };
-        let reply = record_status_json(&snapshot);
-        assert_eq!(reply["ok"], true);
-        assert_eq!(reply["failed"], true);
-        assert_eq!(reply["capture_error"], "disk full");
-        assert_eq!(reply["frames_written"], 44);
-        assert!(reply.get("error").is_none());
-    }
-
-    #[test]
-    fn audio_status_names_the_listener_the_output_and_the_capture() {
-        let status = horizon_client::audio::AudioStatus {
-            listener: [1.0, 64.0, -2.0],
-            listener_yaw: 90.0,
-            listener_pitch: -10.0,
-            live: true,
-            output: Some(horizon_client::audio::AudioOutput {
-                device_name: "test device".into(),
-                sample_rate: 48_000,
-                channels: 2,
-                sample_format: "f32".into(),
-            }),
-            capture: horizon_client::audio::CaptureSnapshot {
-                active: true,
-                finalizing: false,
-                failed: false,
-                error: None,
-                path: Some("take.wav".into()),
-                sample_rate: Some(48_000),
-                channels: Some(2),
-                frames_written: 480,
-                frames_pushed: 480,
-                bytes_written: 3840,
-                started_stream_frame: Some(10_000),
-                ended_stream_frame: None,
-                started_unix_ms: Some(1_700_000_000_000),
-                started_tick: Some(42),
-                duration_seconds: Some(0.01),
-            },
-        };
-        let reply = audio_status_json(&status);
-        assert_eq!(reply["ok"], true);
-        assert_eq!(reply["listener"]["position"], json!([1.0, 64.0, -2.0]));
-        assert_eq!(reply["listener"]["yaw"], 90.0);
-        assert_eq!(reply["live"], true);
-        assert_eq!(reply["output"]["device"], "test device");
-        assert_eq!(reply["output"]["sample_rate"], 48_000);
-        assert_eq!(reply["output"]["channels"], 2);
-        let capture = capture_json(&status.capture);
-        assert_eq!(capture["active"], true);
-        assert_eq!(capture["path"], "take.wav");
-        assert_eq!(capture["frames_written"], 480);
-        assert_eq!(capture["started_stream_frame"], 10_000);
-        assert_eq!(capture["started_unix_ms"], 1_700_000_000_000i64);
-        assert_eq!(capture["started_tick"], 42);
-        assert!(capture["error"].is_null());
-        assert!(FEATURES.contains(&"audio"));
     }
 
     #[test]
@@ -2628,39 +2026,6 @@ mod tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), features.len(), "a group is named twice");
-    }
-
-    #[test]
-    fn a_shader_packs_passes_sit_beside_horizons_own_and_only_while_timed() {
-        let times = |names: &[(&str, f32)]| -> Vec<(String, f32)> {
-            names.iter().map(|&(n, ms)| (n.to_owned(), ms)).collect()
-        };
-        let mut summary = json!({ "frames": 60 });
-        add_pass_times(
-            &mut summary,
-            times(&[("World", 0.25), ("HUD", 0.0625)]),
-            times(&[("Sky", 0.125), ("World", 0.5)]),
-        );
-        assert_eq!(
-            summary["gpu_passes"],
-            json!({ "World": 0.25, "HUD": 0.0625 })
-        );
-        assert_eq!(
-            summary["shader_passes"],
-            json!({ "Sky": 0.125, "World": 0.5 })
-        );
-
-        let mut summary = json!({ "frames": 60 });
-        add_pass_times(&mut summary, times(&[("World", 0.25)]), Vec::new());
-        assert_eq!(
-            summary,
-            json!({ "frames": 60, "gpu_passes": { "World": 0.25 } })
-        );
-        add_pass_times(&mut summary, Vec::new(), Vec::new());
-        assert_eq!(
-            summary,
-            json!({ "frames": 60, "gpu_passes": { "World": 0.25 } })
-        );
     }
 
     #[test]
@@ -2694,276 +2059,6 @@ mod tests {
         );
         assert_eq!(gpu_pass_switches(None, (true, true)).unwrap(), (true, true));
         assert!(gpu_pass_switches(Some("nope"), (false, false)).is_err());
-    }
-
-    #[test]
-    fn camera_pose_parses_finite_values_and_clamps_pitch() {
-        let camera =
-            parse_control_camera(&["camera", "pose", "10.5", "64", "-2.25", "123", "-135"])
-                .unwrap();
-        assert_eq!(camera.position, Vec3::new(10.5, 64.0, -2.25));
-        assert_eq!(camera.yaw, 123.0);
-        assert_eq!(camera.pitch, -90.0);
-        assert_eq!(camera.roll, None);
-        assert_eq!(camera.fov, None);
-
-        let camera = parse_control_camera(&[
-            "camera", "pose", "10.5", "64", "-2.25", "123", "-135", "--roll", "15", "--fov", "200",
-        ])
-        .unwrap();
-        assert_eq!(camera.roll, Some(15.0));
-        assert_eq!(camera.fov, Some(179.0));
-
-        let camera = parse_control_camera(&[
-            "camera", "pose", "10.5", "64", "-2.25", "123", "-135", "--fov", "80",
-        ])
-        .unwrap();
-        assert_eq!(camera.roll, None);
-        assert_eq!(camera.fov, Some(80.0));
-    }
-
-    #[test]
-    fn camera_path_keyframes_parse_optional_roll_and_fov() {
-        let keyframe = parse_control_camera_keyframe(
-            &[
-                "camera", "path", "add", "250", "10.5", "64", "-2.25", "123", "-135",
-            ],
-            5.0,
-            80.0,
-        )
-        .unwrap();
-        assert_eq!(keyframe.time_ms, 250);
-        assert_eq!(keyframe.position, [10.5, 64.0, -2.25]);
-        assert_eq!(keyframe.yaw, 123.0);
-        assert_eq!(keyframe.pitch, -90.0);
-        assert_eq!(keyframe.roll, 5.0);
-        assert_eq!(keyframe.fov, 80.0);
-
-        let keyframe = parse_control_camera_keyframe(
-            &[
-                "camera", "path", "add", "250", "10.5", "64", "-2.25", "123", "-10", "--roll",
-                "15", "--fov", "200",
-            ],
-            5.0,
-            80.0,
-        )
-        .unwrap();
-        assert_eq!(keyframe.roll, -15.0);
-        assert_eq!(keyframe.fov, 179.0);
-        assert!(
-            parse_control_camera_keyframe(
-                &["camera", "path", "add", "250", "NaN", "64", "0", "0", "0",],
-                0.0,
-                70.0,
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn camera_path_interpolates_the_rendered_orientation_when_turning_and_rolling() {
-        let mut track = CameraTrack::new();
-        for line in [
-            "camera path add 0 0 64 0 0 0",
-            "camera path add 1000 0 64 0 90 0 --roll 90",
-            "camera path add 2000 0 64 0 90 0",
-        ] {
-            let previous = track.keyframes.last().map_or(0.0, |key| key.roll);
-            let words = line.split_whitespace().collect::<Vec<_>>();
-            track.insert(parse_control_camera_keyframe(&words, previous, 70.0).unwrap());
-        }
-        // Halfway from identity to Y(-90) Z(-90), the unit quaternion is
-        // (1, -1, -1, 3) / sqrt(12). A reversed roll flips the pitch.
-        let mid = control_camera_from_pose(track.evaluate(500).unwrap());
-        assert!((mid.yaw - 45.0).abs() < 0.001);
-        assert!((mid.pitch + 19.47122).abs() < 0.001);
-        assert!((mid.roll.unwrap() - 45.0).abs() < 0.001);
-        let end = control_camera_from_pose(track.evaluate(2000).unwrap());
-        assert_eq!(end.roll, Some(90.0));
-    }
-
-    #[test]
-    fn camera_pose_rejects_non_finite_values() {
-        for value in ["NaN", "inf", "-inf"] {
-            assert!(
-                parse_control_camera(&["camera", "pose", value, "64", "0", "0", "0",]).is_err(),
-                "{value}"
-            );
-        }
-        assert!(
-            parse_control_camera(&["camera", "pose", "0", "64", "0", "0"]).is_err(),
-            "a missing pitch is an error"
-        );
-        for extra in [
-            &["--roll"][..],
-            &["--roll", "NaN"][..],
-            &["--roll", "1", "--roll", "2"][..],
-            &["15"][..],
-        ] {
-            let mut words = vec!["camera", "pose", "0", "64", "0", "0", "0"];
-            words.extend(extra.iter().copied());
-            assert!(parse_control_camera(&words).is_err(), "{extra:?}");
-        }
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn camera_commands_pose_status_and_turn_off_the_control_camera() {
-        struct NoLoop;
-        impl EventLoopCtl for NoLoop {
-            fn exit(&self) {}
-            fn set_control_flow(&self, _: winit::event_loop::ControlFlow) {}
-        }
-
-        crate::game::native_entity_refs::tests::with_client_game(|game| {
-            let (reply, _) = std::sync::mpsc::channel();
-            let status = game
-                .control_command("camera status", &reply, &NoLoop)
-                .unwrap()
-                .unwrap();
-            assert_eq!(status["active"], false);
-            assert!(status["position"].is_null());
-            assert!(status["yaw"].is_null());
-            assert!(status["pitch"].is_null());
-            assert!(status["roll"].is_null());
-            assert!(status["fov"].is_null());
-
-            let response = game
-                .control_command(
-                    "camera pose 12 70 -8 42 -12 --roll 15 --fov 80",
-                    &reply,
-                    &NoLoop,
-                )
-                .unwrap();
-            assert_eq!(response, Some(json!({ "ok": true })));
-            let camera = game.control_camera.unwrap();
-            assert_eq!(camera.position, Vec3::new(12.0, 70.0, -8.0));
-            assert_eq!(camera.yaw, 42.0);
-            assert_eq!(camera.pitch, -12.0);
-            assert_eq!(camera.roll, Some(15.0));
-            assert_eq!(camera.fov, Some(80.0));
-
-            let error = game
-                .control_command("camera pose NaN 70 -8 42 -12", &reply, &NoLoop)
-                .unwrap_err();
-            assert!(error.to_string().contains("finite"), "{error}");
-            let after = game.control_camera.unwrap();
-            assert_eq!(
-                (after.position, after.yaw, after.pitch),
-                (camera.position, camera.yaw, camera.pitch),
-                "a rejected pose leaves the active camera unchanged"
-            );
-
-            let status = game
-                .control_command("camera status", &reply, &NoLoop)
-                .unwrap()
-                .unwrap();
-            assert_eq!(status["active"], true);
-            assert_eq!(status["position"], json!([12.0, 70.0, -8.0]));
-            assert_eq!(status["yaw"], json!(42.0));
-            assert_eq!(status["pitch"], json!(-12.0));
-            assert_eq!(status["roll"], json!(15.0));
-            assert_eq!(status["fov"], json!(80.0));
-
-            let response = game.control_command("camera off", &reply, &NoLoop).unwrap();
-            assert_eq!(response, Some(json!({ "ok": true })));
-            assert!(game.control_camera.is_none());
-        });
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn camera_path_playback_interpolates_and_finishes_at_the_last_keyframe() {
-        struct NoLoop;
-        impl EventLoopCtl for NoLoop {
-            fn exit(&self) {}
-            fn set_control_flow(&self, _: winit::event_loop::ControlFlow) {}
-        }
-
-        crate::game::native_entity_refs::tests::with_client_game(|game| {
-            let (reply, finished) = std::sync::mpsc::channel();
-            assert!(
-                game.control_command("camera path play", &reply, &NoLoop)
-                    .is_err()
-            );
-            for line in [
-                "camera path add 0 0 70 0 0 -10 --roll 0 --fov 70",
-                "camera path add 1000 10 70 0 90 -10 --roll 20 --fov 90",
-            ] {
-                assert_eq!(
-                    game.control_command(line, &reply, &NoLoop).unwrap(),
-                    Some(json!({ "ok": true }))
-                );
-            }
-            assert!(
-                game.control_command("camera path play", &reply, &NoLoop)
-                    .unwrap()
-                    .is_none()
-            );
-            let camera = game.control_camera.unwrap();
-            assert_eq!(camera.position, Vec3::new(0.0, 70.0, 0.0));
-            assert_eq!(
-                (camera.yaw, camera.pitch, camera.roll, camera.fov),
-                (0.0, -10.0, Some(0.0), Some(70.0))
-            );
-            assert!(
-                game.control_command("camera pose NaN 70 0 0 0", &reply, &NoLoop)
-                    .is_err()
-            );
-            assert!(game.control_camera_path.started.is_some());
-            assert!(finished.try_recv().is_err());
-            let status = game
-                .control_command("camera status", &reply, &NoLoop)
-                .unwrap()
-                .unwrap();
-            assert_eq!(status["path"]["playing"], true);
-            assert_eq!(status["path"]["duration_ms"], 1000);
-
-            let half_second_ago = std::time::Instant::now()
-                .checked_sub(Duration::from_millis(500))
-                .unwrap();
-            game.control_camera_path.started = Some(half_second_ago);
-            game.advance_control_camera_path();
-            let camera = game.control_camera.unwrap();
-            assert!(
-                camera.position.x > 0.1 && camera.position.x < 9.9,
-                "{camera:?}"
-            );
-            assert!(camera.yaw > 1.0 && camera.yaw < 89.0, "{camera:?}");
-            assert!(camera.roll.unwrap() > 0.1 && camera.roll.unwrap() < 19.9);
-            assert!(camera.fov.unwrap() > 70.0 && camera.fov.unwrap() < 90.0);
-            assert!(game.control_camera_path.started.is_some());
-
-            let two_seconds_ago = std::time::Instant::now()
-                .checked_sub(Duration::from_secs(2))
-                .unwrap();
-            game.control_camera_path.started = Some(two_seconds_ago);
-            game.advance_control_camera_path();
-            let finished_reply: Value =
-                serde_json::from_str(&finished.try_recv().unwrap()).unwrap();
-            assert_eq!(finished_reply["ok"], true);
-            assert_eq!(finished_reply["duration_ms"], 1000);
-            assert!(game.control_camera_path.started.is_none());
-            let camera = game.control_camera.unwrap();
-            assert_eq!(camera.position, Vec3::new(10.0, 70.0, 0.0));
-            assert_eq!(
-                (camera.yaw, camera.pitch, camera.roll, camera.fov),
-                (90.0, -10.0, Some(20.0), Some(90.0))
-            );
-
-            assert!(
-                game.control_command("camera path play", &reply, &NoLoop)
-                    .unwrap()
-                    .is_none()
-            );
-            assert_eq!(
-                game.control_command("camera off", &reply, &NoLoop).unwrap(),
-                Some(json!({ "ok": true }))
-            );
-            let cancelled: Value = serde_json::from_str(&finished.try_recv().unwrap()).unwrap();
-            assert_eq!(cancelled["error"], "camera path stopped");
-            assert!(game.control_camera.is_none());
-        });
     }
 
     #[test]

@@ -6,25 +6,19 @@
 //! checked before anything is reserved or copied, and nothing here panics on
 //! any input. The codec touches no `Host` and no world, so it runs the same
 //! in a native mod and in a wasm guest. Registration and delivery are separate from encoding.
-use super::payload_budget::Budget;
-// The helpers a derived codec's schema calls, beside the codec it names as its crate.
-pub use super::payload_schema::{payload_schema_leaf, payload_schema_mix, payload_schema_named};
 
 /// The deepest a payload value nests: each box, each list, each present option and
 /// each [`PayloadReader::nested`] level counts one.
 pub const PAYLOAD_MAX_DEPTH: u16 = 64;
 /// The most UTF-8 bytes of a string read with [`PayloadReader::string`].
 pub const PAYLOAD_MAX_STRING_BYTES: usize = 4096;
-/// Compatibility default list-entry bound for explicit [`PayloadReader::list`] and
-/// [`PayloadWriter::list`] calls; [`PayloadCodec`] for `Vec<T>` bounds its count by the
-/// bytes remaining in the body and [`PAYLOAD_DECODE_BUDGET`].
+/// The most entries of a list read through [`PayloadCodec`] for `Vec<T>`.
 pub const PAYLOAD_MAX_LIST_ENTRIES: usize = 4096;
 /// The most bytes one payload value may make its decoder allocate: lists
-/// reserve against it by their decoded size, owned strings by their length, and
-/// boxes by the size of their inner value, each size as a 64-bit target has it. The
-/// budget equals the largest uncompressed packet; structured values can require more
-/// allocation than their encoded body and are refused when they exhaust it. A writer
-/// charges the same budget, so it refuses what the peer's reader would.
+/// reserve against it by their decoded size, strings and byte arrays by
+/// their length, and boxes by the size of their inner value. The budget equals
+/// the largest uncompressed packet; structured values can require more allocation
+/// than their encoded body and are refused when they exhaust it.
 pub const PAYLOAD_DECODE_BUDGET: usize = 8_388_608;
 
 /// Why a payload body is not a value of its type. The value is dropped and
@@ -92,8 +86,6 @@ pub enum PayloadEncodeError {
     TooDeep,
     /// A number that must be finite is NaN or infinite.
     NonFinite,
-    /// The value would make the peer's decoder allocate past [`PAYLOAD_DECODE_BUDGET`].
-    BudgetExhausted,
 }
 
 /// A value with a payload form: the pure codec of a typed payload. Both
@@ -104,13 +96,6 @@ pub trait PayloadCodec: Sized {
     fn encode(&self, out: &mut PayloadWriter);
     /// Reads one value, leaving any following bytes to the caller.
     fn decode(input: &mut PayloadReader<'_>) -> Result<Self, PayloadDecodeError>;
-    /// The type's schema fingerprint: the shape of what `encode` writes (see
-    /// [`payload_schema`](crate::payload_schema)). `visiting` holds the named types the walk is
-    /// inside, by `TypeId`; a hand-written codec returns a leaf of its own name and version,
-    /// `payload_schema_leaf("example:position/1")`.
-    fn schema(visiting: &mut Vec<std::any::TypeId>) -> u64
-    where
-        Self: 'static;
 }
 
 /// Encodes `value` as a whole payload body of at most `limit` bytes.
@@ -139,7 +124,7 @@ pub fn decode_payload<T: PayloadCodec>(body: &[u8]) -> Result<T, PayloadDecodeEr
 pub struct PayloadReader<'a> {
     data: &'a [u8],
     depth: u16,
-    budget: Budget,
+    budget: usize,
 }
 
 macro_rules! read_numbers {
@@ -162,7 +147,7 @@ impl<'a> PayloadReader<'a> {
         Self {
             data: body,
             depth: 0,
-            budget: Budget::new(budget as u64),
+            budget,
         }
     }
 
@@ -199,10 +184,12 @@ impl<'a> PayloadReader<'a> {
         Ok(head)
     }
 
-    /// Refuses with `BudgetExhausted` when a charge does not fit.
-    fn charged(fits: bool) -> Result<(), PayloadDecodeError> {
-        fits.then_some(())
-            .ok_or(PayloadDecodeError::BudgetExhausted)
+    /// Takes `bytes` from the allocation budget before they are reserved.
+    fn charge(&mut self, bytes: Option<usize>) -> Result<(), PayloadDecodeError> {
+        self.budget = bytes
+            .and_then(|bytes| self.budget.checked_sub(bytes))
+            .ok_or(PayloadDecodeError::BudgetExhausted)?;
+        Ok(())
     }
 
     read_numbers! {
@@ -302,7 +289,7 @@ impl<'a> PayloadReader<'a> {
     /// An owned string of at most [`PAYLOAD_MAX_STRING_BYTES`] UTF-8 bytes.
     pub fn string(&mut self) -> Result<String, PayloadDecodeError> {
         let text = self.str_within(PAYLOAD_MAX_STRING_BYTES)?;
-        Self::charged(self.budget.string(text.len()))?;
+        self.charge(Some(text.len()))?;
         Ok(text.to_owned())
     }
 
@@ -321,50 +308,16 @@ impl<'a> PayloadReader<'a> {
         value
     }
 
-    /// A VarInt length or count bounded by the bytes remaining after it.
-    fn length_within_remaining(&mut self) -> Result<usize, PayloadDecodeError> {
-        let length = self.var_int()?;
-        let Ok(length) = u32::try_from(length) else {
-            return Err(PayloadDecodeError::NegativeLength { length });
-        };
-        let limit = self.remaining();
-        match usize::try_from(length) {
-            Ok(count) if count <= limit => Ok(count),
-            _ => Err(PayloadDecodeError::LengthOverLimit {
-                length,
-                limit: u32::try_from(limit).unwrap_or(u32::MAX),
-            }),
-        }
-    }
-
     /// A list of at most `limit` entries: its VarInt count, then each entry
     /// read by `read`, one level down. The count is checked against `limit`
     /// and the list's decoded size against the budget before it is reserved.
     pub fn list<T>(
         &mut self,
         limit: usize,
-        read: impl FnMut(&mut Self) -> Result<T, PayloadDecodeError>,
-    ) -> Result<Vec<T>, PayloadDecodeError> {
-        let count = self.length(limit)?;
-        self.read_list(count, read)
-    }
-
-    /// A list whose count is bounded by the bytes remaining in the body, then
-    /// charged against the budget before any capacity is reserved.
-    fn list_within_remaining<T>(
-        &mut self,
-        read: impl FnMut(&mut Self) -> Result<T, PayloadDecodeError>,
-    ) -> Result<Vec<T>, PayloadDecodeError> {
-        let count = self.length_within_remaining()?;
-        self.read_list(count, read)
-    }
-
-    fn read_list<T>(
-        &mut self,
-        count: usize,
         mut read: impl FnMut(&mut Self) -> Result<T, PayloadDecodeError>,
     ) -> Result<Vec<T>, PayloadDecodeError> {
-        Self::charged(self.budget.list::<T>(count))?;
+        let count = self.length(limit)?;
+        self.charge(count.checked_mul(std::mem::size_of::<T>()))?;
         self.nested(|input| {
             let mut items = Vec::with_capacity(count);
             for _ in 0..count {
@@ -396,7 +349,6 @@ pub struct PayloadWriter {
     bytes: Vec<u8>,
     limit: usize,
     depth: u16,
-    budget: Budget,
     error: Option<PayloadEncodeError>,
 }
 
@@ -416,17 +368,8 @@ impl PayloadWriter {
             bytes: Vec::new(),
             limit,
             depth: 0,
-            budget: Budget::new(PAYLOAD_DECODE_BUDGET as u64),
             error: None,
         }
-    }
-
-    /// Records `BudgetExhausted` when a charge does not fit; whether it did.
-    fn charged(&mut self, fits: bool) -> bool {
-        if !fits {
-            self.fail(PayloadEncodeError::BudgetExhausted);
-        }
-        fits
     }
 
     /// The encoded body, or the first failure.
@@ -548,8 +491,6 @@ impl PayloadWriter {
     /// A string of at most [`PAYLOAD_MAX_STRING_BYTES`] UTF-8 bytes.
     pub fn string(&mut self, text: &str) {
         self.str_within(text, PAYLOAD_MAX_STRING_BYTES);
-        let fits = self.budget.string(text.len());
-        self.charged(fits);
     }
 
     /// Writes one level down, refusing past [`PAYLOAD_MAX_DEPTH`].
@@ -566,55 +507,10 @@ impl PayloadWriter {
         self.depth -= 1;
     }
 
-    /// Bytes left under the writer's byte limit.
-    fn remaining(&self) -> usize {
-        self.limit.saturating_sub(self.bytes.len())
-    }
-
     /// A list of at most `limit` entries: its VarInt count, then each entry
-    /// written by `write`, one level down, charged to the budget as its reader charges it.
-    pub fn list<T>(&mut self, items: &[T], limit: usize, write: impl FnMut(&mut Self, &T)) {
+    /// written by `write`, one level down.
+    pub fn list<T>(&mut self, items: &[T], limit: usize, mut write: impl FnMut(&mut Self, &T)) {
         if self.length(items.len(), limit) {
-            self.write_list(items, write);
-        }
-    }
-
-    /// A list bounded by the bytes left under the writer's byte limit, mirroring
-    /// [`PayloadReader::list_within_remaining`] so encode and decode agree.
-    fn list_within_remaining<T>(&mut self, items: &[T], write: impl FnMut(&mut Self, &T)) {
-        if self.error.is_some() {
-            return;
-        }
-        let Ok(count) = i32::try_from(items.len()) else {
-            self.fail(PayloadEncodeError::LengthOverLimit {
-                length: items.len() as u64,
-                limit: i32::MAX as u32,
-            });
-            return;
-        };
-        let remaining = self.remaining();
-        let var_len = var_int_len(count);
-        if var_len > remaining {
-            self.fail(PayloadEncodeError::TooLarge {
-                limit: self.limit as u64,
-            });
-            return;
-        }
-        let after_count = remaining - var_len;
-        if items.len() > after_count {
-            self.fail(PayloadEncodeError::LengthOverLimit {
-                length: items.len() as u64,
-                limit: u32::try_from(after_count).unwrap_or(u32::MAX),
-            });
-            return;
-        }
-        self.var_int(count);
-        self.write_list(items, write);
-    }
-
-    fn write_list<T>(&mut self, items: &[T], mut write: impl FnMut(&mut Self, &T)) {
-        let fits = self.budget.list::<T>(items.len());
-        if self.charged(fits) {
             self.nested(|out| {
                 for item in items {
                     write(out, item);
@@ -633,17 +529,6 @@ impl PayloadWriter {
     }
 }
 
-/// How many bytes [`PayloadWriter::var_int`] writes for `value`.
-fn var_int_len(value: i32) -> usize {
-    let mut value = u64::from(value as u32);
-    let mut len = 1;
-    while value >= 0x80 {
-        value >>= 7;
-        len += 1;
-    }
-    len
-}
-
 macro_rules! number_codecs {
     ($($name:ident: $ty:ty),*) => {$(
         impl PayloadCodec for $ty {
@@ -652,9 +537,6 @@ macro_rules! number_codecs {
             }
             fn decode(input: &mut PayloadReader<'_>) -> Result<Self, PayloadDecodeError> {
                 input.$name()
-            }
-            fn schema(_: &mut Vec<std::any::TypeId>) -> u64 {
-                payload_schema_leaf(stringify!($name))
             }
         }
     )*};
@@ -678,9 +560,6 @@ impl PayloadCodec for VarInt {
     fn decode(input: &mut PayloadReader<'_>) -> Result<Self, PayloadDecodeError> {
         input.var_int().map(Self)
     }
-    fn schema(_: &mut Vec<std::any::TypeId>) -> u64 {
-        payload_schema_leaf("var_int")
-    }
 }
 
 impl PayloadCodec for VarLong {
@@ -689,9 +568,6 @@ impl PayloadCodec for VarLong {
     }
     fn decode(input: &mut PayloadReader<'_>) -> Result<Self, PayloadDecodeError> {
         input.var_long().map(Self)
-    }
-    fn schema(_: &mut Vec<std::any::TypeId>) -> u64 {
-        payload_schema_leaf("var_long")
     }
 }
 
@@ -703,29 +579,16 @@ impl PayloadCodec for String {
     fn decode(input: &mut PayloadReader<'_>) -> Result<Self, PayloadDecodeError> {
         input.string()
     }
-    fn schema(_: &mut Vec<std::any::TypeId>) -> u64 {
-        payload_schema_mix(
-            payload_schema_leaf("string"),
-            PAYLOAD_MAX_STRING_BYTES as u64,
-        )
-    }
 }
 
-/// Bounded by the bytes remaining in the body and [`PAYLOAD_DECODE_BUDGET`];
-/// a schema with an explicit entry bound calls [`PayloadReader::list`] and
-/// [`PayloadWriter::list`] itself.
+/// At most [`PAYLOAD_MAX_LIST_ENTRIES`] entries; a schema with another bound
+/// calls [`PayloadReader::list`] itself.
 impl<T: PayloadCodec> PayloadCodec for Vec<T> {
     fn encode(&self, out: &mut PayloadWriter) {
-        out.list_within_remaining(self, |out, item| item.encode(out));
+        out.list(self, PAYLOAD_MAX_LIST_ENTRIES, |out, item| item.encode(out));
     }
     fn decode(input: &mut PayloadReader<'_>) -> Result<Self, PayloadDecodeError> {
-        input.list_within_remaining(T::decode)
-    }
-    fn schema(visiting: &mut Vec<std::any::TypeId>) -> u64
-    where
-        Self: 'static,
-    {
-        payload_schema_mix(payload_schema_leaf("list"), T::schema(visiting))
+        input.list(PAYLOAD_MAX_LIST_ENTRIES, T::decode)
     }
 }
 
@@ -736,35 +599,18 @@ impl<T: PayloadCodec> PayloadCodec for Option<T> {
     fn decode(input: &mut PayloadReader<'_>) -> Result<Self, PayloadDecodeError> {
         input.option(T::decode)
     }
-    fn schema(visiting: &mut Vec<std::any::TypeId>) -> u64
-    where
-        Self: 'static,
-    {
-        payload_schema_mix(payload_schema_leaf("option"), T::schema(visiting))
-    }
 }
 
 /// The boxed value's own form: what lets a type hold itself.
 impl<T: PayloadCodec> PayloadCodec for Box<T> {
     fn encode(&self, out: &mut PayloadWriter) {
-        out.nested(|out| {
-            let fits = out.budget.boxed::<T>();
-            if out.charged(fits) {
-                T::encode(self, out);
-            }
-        });
+        out.nested(|out| T::encode(self, out));
     }
     fn decode(input: &mut PayloadReader<'_>) -> Result<Self, PayloadDecodeError> {
         input.nested(|input| {
-            PayloadReader::charged(input.budget.boxed::<T>())?;
+            input.charge(Some(std::mem::size_of::<T>()))?;
             T::decode(input).map(Box::new)
         })
-    }
-    fn schema(visiting: &mut Vec<std::any::TypeId>) -> u64
-    where
-        Self: 'static,
-    {
-        payload_schema_mix(payload_schema_leaf("box"), T::schema(visiting))
     }
 }
 

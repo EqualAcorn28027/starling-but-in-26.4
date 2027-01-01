@@ -75,16 +75,6 @@ impl TryFrom<u32> for EntityTypeKey {
     }
 }
 
-impl EntityTypeKey {
-    /// Reads `EntityType.getCategory()` for this registered type on either side without
-    /// spawning an entity: a mob type's declared category (vanilla's and mods' mob types),
-    /// a mod's general entity type's declared category, `Monster` for the ender dragon,
-    /// and `Misc` for every other registered type. Returns `None` with no backend.
-    pub fn category(self, host: &dyn Host) -> Option<MobCategory> {
-        crate::backend_of(host)?.entity_type_category(self)
-    }
-}
-
 /// A playing sound's channel, for `play_sound_source` and
 /// `play_streaming_source`: an id only, to tell sounds apart across the two
 /// hooks. It gives no control over the channel.
@@ -139,10 +129,7 @@ pub struct EntityUuid(pub u128);
 /// An entity of the open world, for the `Host` methods that read or change one
 /// (`entity.position(host)`). It holds the world's epoch and the entity's id: ids
 /// are shared by every server level and never reused while the server world is
-/// open. An entity that changes dimension on its own (a lone mob, a general entity)
-/// is rebuilt under a new id, as in vanilla, so its old handle goes stale; a vehicle a
-/// player rides keeps its id, and its handle still resolves in the new level. Follow
-/// the entity's UUID across a change of level.
+/// open, and an entity that changes dimension gets a new one, as in vanilla.
 /// On a client the epoch identifies one client level and changes when that level
 /// is replaced. Server reads and writes reject a handle from an earlier epoch,
 /// of an entity that is gone, or used on a client. `Host::entity` makes a server
@@ -171,21 +158,6 @@ impl EntityRef {
     /// The open of the world the handle belongs to.
     pub fn epoch(self) -> WorldEpoch {
         self.epoch
-    }
-    /// Side: both.
-    /// The entity's position interpolated between the start of the current tick
-    /// and now by `partial` (`Entity.getPosition(float)`:
-    /// `Mth.lerp(partial, xo, x)` per axis). Returns `None` if either position
-    /// read returns `None`.
-    pub fn position_at(self, host: &dyn crate::Host, partial: f32) -> Option<[f64; 3]> {
-        let prev = self.previous_position(host)?;
-        let curr = self.position(host)?;
-        let t = f64::from(partial);
-        Some([
-            prev[0] + t * (curr[0] - prev[0]),
-            prev[1] + t * (curr[1] - prev[1]),
-            prev[2] + t * (curr[2] - prev[2]),
-        ])
     }
 }
 
@@ -663,57 +635,6 @@ pub enum DragonPhase {
     Hover,
 }
 
-/// A stage of the ender dragon respawn sequence (`DragonRespawnStage`), in vanilla's order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-#[derive(horizon_mod_api_macros::Wire)]
-pub enum DragonRespawnStage {
-    /// The four portal crystals start the sequence (`START`).
-    Start,
-    /// Charging above the podium before rebuilding the pillars (`PREPARING_TO_SUMMON_PILLARS`).
-    PreparingToSummonPillars,
-    /// Rebuilding each obsidian pillar and its crystal (`SUMMONING_PILLARS`).
-    SummoningPillars,
-    /// Final countdown before the new dragon spawns (`SUMMONING_DRAGON`).
-    SummoningDragon,
-    /// The respawn finishes and the new dragon flies (`END`).
-    End,
-}
-
-/// Snapshot of the End's dragon fight (`EnderDragonFight`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-#[derive(horizon_mod_api_macros::Wire)]
-pub struct DragonFightState {
-    /// Whether the current fight has been won (`EnderDragonFight.dragonKilled`).
-    pub dragon_killed: bool,
-    /// Whether a dragon of this fight was ever killed (`EnderDragonFight.hasPreviouslyKilledDragon`).
-    pub previously_killed: bool,
-    /// The respawn stage running now, or `None` when no respawn is in progress.
-    pub respawn_stage: Option<DragonRespawnStage>,
-    /// The crystals left on the obsidian pillars from the last scan (`EnderDragonFight.getCrystalsAlive`).
-    pub alive_crystals: i32,
-}
-
-impl DragonFightState {
-    /// Construct a snapshot for the game.
-    // hidden: a game-side helper, not part of the mod surface
-    #[doc(hidden)]
-    pub fn new(
-        dragon_killed: bool,
-        previously_killed: bool,
-        respawn_stage: Option<DragonRespawnStage>,
-        alive_crystals: i32,
-    ) -> Self {
-        Self {
-            dragon_killed,
-            previously_killed,
-            respawn_stage,
-            alive_crystals,
-        }
-    }
-}
-
 impl DragonPhase {
     const ALL: [Self; 11] = [
         Self::HoldingPattern,
@@ -829,8 +750,7 @@ impl FishingHookRef {
 }
 
 /// A villager or wandering trader (vanilla's `AbstractVillager`, a `Merchant`),
-/// narrowed from an entity with `host.merchant(entity)`, or on a client with
-/// `host.client_merchant(entity)` for what the server syncs of it. If a villager's saved
+/// narrowed from an entity with `host.merchant(entity)`. If a villager's saved
 /// profession is unresolved, offers read empty and merchant mutations are
 /// refused until its profession is available again; saved offers are retained.
 #[derive(horizon_mod_api_macros::Wire)]
@@ -1152,8 +1072,6 @@ pub enum RemovalReason {
 }
 
 /// An online player in one open server world, keyed by UUID.
-/// This is the player's identity, not a particular body: handles for the same
-/// player stay equal across respawn. Respawning does not invalidate a handle.
 /// A nested guest turn cannot re-enter a player active in an outer turn;
 /// operations requiring that player's swapped state report them unavailable.
 #[derive(horizon_mod_api_macros::Wire)]
@@ -1173,34 +1091,6 @@ impl PlayerRef {
     /// The player's UUID.
     pub fn uuid(self) -> u128 {
         self.uuid
-    }
-    /// Runs every mod's `anvil_update` listeners for this player at `pos` with `inputs`'s
-    /// inputs, baseline result and starting costs, in the same priority and dependency order
-    /// as the vanilla anvil menu (`CommonHooks.onAnvilUpdate`).
-    ///
-    /// Returns `Some(edits)` with the listeners' resulting `output`, `xp_cost` and
-    /// `material_cost` when no listener cancelled, or `None` when a listener cancelled,
-    /// when called re-entrantly from inside an `anvil_update` listener, when the player
-    /// handle is stale or unavailable, or when an input stack is refused at the game
-    /// boundary.
-    ///
-    /// Side: both. On the server (`HostSide::Server`), runs in this player's turn so
-    /// `host.players().acting_player()` is this player (real, local or fake). On the
-    /// client (`HostSide::Client`), accepts only the logged-in local player.
-    pub fn anvil_update(
-        self,
-        host: HostSide<'_>,
-        pos: [i32; 3],
-        inputs: &AnvilUpdateInputs,
-    ) -> Option<AnvilUpdateEdits> {
-        match host {
-            HostSide::Server(host) => {
-                crate::backend::backend_mut_of(host)?.anvil_update_server(self, pos, inputs)
-            }
-            HostSide::Client(host) => {
-                crate::backend::client_backend_mut_of(host)?.anvil_update_client(self, pos, inputs)
-            }
-        }
     }
 }
 
@@ -1294,20 +1184,6 @@ impl ProfileProperty {
     }
 }
 
-/// How a [`Profiles`] lookup stands: the game resolves profiles in the background, so a
-/// lookup's first call answers [`Pending`](Self::Pending) and a later one its answer.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-#[derive(horizon_mod_api_macros::Wire)]
-pub enum ProfileResolution {
-    /// The lookup is still running, or waiting for the resolver's per-minute budget; ask again
-    /// on a later tick.
-    Pending,
-    /// The services' answer: the profile, or `None` when there is no such account or the lookup
-    /// failed (for example, a rate-limited lookup). `None` does not prove the account is missing.
-    Done(Option<GameProfile>),
-}
-
 /// Why [`PlayerRef::open_mod_menu`] opened nothing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -1322,9 +1198,6 @@ pub enum OpenMenuError {
     TooLarge,
     /// The title could not cross to the game.
     Title(crate::text::TextFormError),
-    /// The menu type declares `player_equipment`, which is only supported on a
-    /// block's menu.
-    PlayerEquipmentWithoutBlock,
 }
 
 impl From<crate::text::TextFormError> for OpenMenuError {
@@ -1336,96 +1209,6 @@ impl From<crate::text::TextFormError> for OpenMenuError {
 impl NoBackend for OpenMenuError {
     fn no_backend() -> Self {
         Self::PlayerUnavailable
-    }
-}
-
-/// Why [`PlayerRef::open_station`] opened nothing.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-#[derive(horizon_mod_api_macros::Wire)]
-pub enum OpenStationError {
-    /// The menu type is not a workstation the game opens without a block: the crafting
-    /// table's, the loom's, the grindstone's, the cartography table's, the stonecutter's,
-    /// the smithing table's or the anvil's.
-    NotStation,
-    /// The player is stale, not connected (a fake player), or not in the world; also a host
-    /// without a game.
-    PlayerUnavailable,
-    /// More `inputs` than the station has input slots.
-    TooManyInputs,
-    /// The player's station is asking the mods already, while it opens or takes a click: a
-    /// listener there (`prepare_item_craft`, `anvil_update`...) can't open another in its place.
-    Busy,
-    /// One of the inputs was refused at the game's item conversion boundary.
-    Stack(StackWriteError),
-}
-
-impl From<StackWriteError> for OpenStationError {
-    fn from(error: StackWriteError) -> Self {
-        Self::Stack(error)
-    }
-}
-
-impl NoBackend for OpenStationError {
-    fn no_backend() -> Self {
-        Self::PlayerUnavailable
-    }
-}
-
-/// Why [`PlayerRef::respawn`] respawned nobody. Nothing changed when one comes back; the checks
-/// run in the order the variants are listed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-#[derive(horizon_mod_api_macros::Wire)]
-pub enum RespawnRefusal {
-    /// The call was made on a client; the respawn is the server's.
-    Client,
-    /// A player's state is swapped in (the call came from inside a player's hook, such as a
-    /// command or a packet handler); call it from `server_tick`.
-    InPlayerHook,
-    /// The handle no longer identifies a player on this server: it is stale, or they left.
-    Stale,
-    /// The player has no connection of their own to press Respawn on: a fake player, or the
-    /// world's own player in a single-player world.
-    NoConnection,
-    /// The player has health above 0 and has not won the game: the case the Respawn button
-    /// ignores. A player who has won the game (the End poem is showing) is respawned even
-    /// alive, as the button does.
-    Alive,
-}
-
-impl NoBackend for RespawnRefusal {
-    fn no_backend() -> Self {
-        Self::Stale
-    }
-}
-
-/// Why `menu_set_items` replaced nothing. Nothing is sent when one comes back.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-#[derive(horizon_mod_api_macros::Wire)]
-pub enum MenuItemsRefusal {
-    /// The call was made on a client; menus are the server's.
-    Client,
-    /// No player of that UUID is online and placed.
-    NoPlayer,
-    /// The window is not the player's open `open_menu` menu: another window, a menu the game
-    /// opened (a chest, a trade), or none open.
-    NotOpen,
-    /// One of the stacks was refused at the game's item conversion boundary: an item the world
-    /// lacks, a count or damage the item does not allow.
-    Stack(StackWriteError),
-}
-
-impl From<StackWriteError> for MenuItemsRefusal {
-    fn from(error: StackWriteError) -> Self {
-        Self::Stack(error)
-    }
-}
-
-impl NoBackend for MenuItemsRefusal {
-    fn no_backend() -> Self {
-        Self::NoPlayer
     }
 }
 
@@ -1454,17 +1237,9 @@ pub enum EffectTickChange {
     Hurt(String, f32),
     AddExhaustion(f32),
     Eat(i32, f32),
-    SetDeltaMovement([f64; 3]),
-    StopNavigation,
-    SetTarget(Option<LivingRef>),
 }
 
 impl ApplyEffectTickEvent<'_> {
-    /// Whether the holder currently has `effect` active during this tick.
-    pub fn has_effect(&self, effect: EffectKey) -> bool {
-        crate::content::registry_keys::active_tick_has_effect(effect)
-    }
-
     /// Queue `LivingEntity.heal` on the holder.
     pub fn heal(&mut self, amount: f32) {
         self.changes.push(EffectTickChange::Heal(amount));
@@ -1488,217 +1263,6 @@ impl ApplyEffectTickEvent<'_> {
     pub fn eat(&mut self, nutrition: i32, saturation_modifier: f32) {
         self.changes
             .push(EffectTickChange::Eat(nutrition, saturation_modifier));
-    }
-
-    /// Queue `Entity.setDeltaMovement` on a mob holder: replace its velocity
-    /// in blocks per tick, before the mob's own movement this tick. A velocity
-    /// with a `NaN` or infinite component changes nothing. A player holder
-    /// ignores it: its client moves it.
-    pub fn set_delta_movement(&mut self, velocity: [f64; 3]) {
-        self.changes
-            .push(EffectTickChange::SetDeltaMovement(velocity));
-    }
-
-    /// Queue `getNavigation().stop()` on a mob holder; a player holder
-    /// ignores it. The mob's goals still run this tick and may start a new
-    /// path.
-    pub fn stop_navigation(&mut self) {
-        self.changes.push(EffectTickChange::StopNavigation);
-    }
-
-    /// Queue `Mob.setTarget` on a mob holder; `None` clears the target. It
-    /// follows [`GoalContext::set_target`](crate::GoalContext::set_target)'s
-    /// rules: a target the mob can't take, or a mob whose brain owns its
-    /// target, changes nothing. A player holder ignores it. The mob's target
-    /// goals still run this tick and may choose a new target.
-    pub fn set_target(&mut self, target: Option<LivingRef>) {
-        self.changes.push(EffectTickChange::SetTarget(target));
-    }
-}
-
-#[cfg(test)]
-mod apply_effect_tick_tests {
-    use super::*;
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    };
-
-    #[test]
-    fn apply_effect_tick_routes_only_to_declaring_mod_and_exposes_has_effect() {
-        struct World;
-        impl crate::Host for World {}
-        crate::impl_host_areas!(World);
-
-        struct Listener {
-            calls: Arc<AtomicUsize>,
-            saw_present: Arc<AtomicBool>,
-            saw_absent: Arc<AtomicBool>,
-            present: EffectKey,
-            absent: EffectKey,
-        }
-        impl crate::Hooks for Listener {
-            fn subscribed(&self) -> &'static [Option<crate::HookId>] {
-                &[Some(crate::HookId::ApplyEffectTick)]
-            }
-            fn apply_effect_tick(&self, _: &dyn crate::Host, event: &mut ApplyEffectTickEvent<'_>) {
-                self.calls.fetch_add(1, Ordering::SeqCst);
-                self.saw_present
-                    .store(event.has_effect(self.present), Ordering::SeqCst);
-                self.saw_absent
-                    .store(event.has_effect(self.absent), Ordering::SeqCst);
-            }
-        }
-
-        let present = EffectKey(1);
-        let absent = EffectKey(2);
-        let owner_calls = Arc::new(AtomicUsize::new(0));
-        let other_calls = Arc::new(AtomicUsize::new(0));
-        let saw_present = Arc::new(AtomicBool::new(false));
-        let saw_absent = Arc::new(AtomicBool::new(true));
-        let mods = Arc::from([
-            crate::ModEntry::new(
-                "owner_mod",
-                Box::new(Listener {
-                    calls: owner_calls.clone(),
-                    saw_present: saw_present.clone(),
-                    saw_absent: saw_absent.clone(),
-                    present,
-                    absent,
-                }),
-            ),
-            crate::ModEntry::new(
-                "other_mod",
-                Box::new(Listener {
-                    calls: other_calls.clone(),
-                    saw_present: Arc::new(AtomicBool::new(false)),
-                    saw_absent: Arc::new(AtomicBool::new(false)),
-                    present,
-                    absent,
-                }),
-            ),
-        ]);
-        let holder = crate::LivingRef::new(crate::EntityRef::new(crate::WorldEpoch::new(1), 42));
-        let mut changes = Vec::new();
-        let mut keep = true;
-        crate::content::registry_keys::set_effect_owner(present, "owner_mod");
-        let _active = crate::content::registry_keys::scope_active_tick_effects(&[present]);
-        crate::testing::with_dispatch(mods, || {
-            crate::dispatch_apply_effect_tick(
-                &World,
-                crate::__private::ApplyEffectTickCall {
-                    effect: present,
-                    dimension: "minecraft:overworld",
-                    entity: Some(42),
-                    amplifier: 0,
-                    holder,
-                    health: 20.0,
-                    max_health: 20.0,
-                    food: None,
-                    changes: &mut changes,
-                    keep: &mut keep,
-                },
-            );
-        });
-        assert_eq!(owner_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(other_calls.load(Ordering::SeqCst), 0);
-        assert!(saw_present.load(Ordering::SeqCst));
-        assert!(!saw_absent.load(Ordering::SeqCst));
-    }
-}
-
-/// A sidebar a server mod shows one player (`player_set_sidebar`): a title and
-/// up to 15 lines, top first.
-#[derive(Clone, Debug, PartialEq)]
-#[non_exhaustive]
-#[derive(horizon_mod_api_macros::Wire)]
-pub struct Sidebar {
-    /// The objective's display name over the lines.
-    pub title: Text,
-    /// The lines, top first; past 15 are not shown, as vanilla's sidebar shows 15.
-    pub lines: Vec<SidebarLine>,
-}
-impl Sidebar {
-    /// A sidebar with this title and lines.
-    pub fn new(title: Text, lines: Vec<SidebarLine>) -> Self {
-        Self { title, lines }
-    }
-}
-
-/// One sidebar line: its text on the left and, where a score's number would be,
-/// an optional text on the right (`NumberFormat` `fixed`; none shows nothing, `blank`).
-#[derive(Clone, Debug, PartialEq)]
-#[non_exhaustive]
-#[derive(horizon_mod_api_macros::Wire)]
-pub struct SidebarLine {
-    /// The line's text.
-    pub text: Text,
-    /// The text in the score's place on the right.
-    pub value: Option<Text>,
-}
-impl SidebarLine {
-    /// A line with this text and right-hand value.
-    pub fn new(text: Text, value: Option<Text>) -> Self {
-        Self { text, value }
-    }
-}
-
-/// What one viewer is sent in place of an entity's data (`player_send_entity_data`). Each field
-/// left `None` (and `remove_custom_name` left false) is not sent, so the viewer keeps what it has.
-/// Each field is replaced on its own and the server keeps no per-viewer override: a later change
-/// the server sends for one field (flags, say) shows its real value again while the other fields
-/// replaced here stay as sent.
-#[derive(Clone, Debug, Default, PartialEq)]
-#[non_exhaustive]
-#[derive(horizon_mod_api_macros::Wire)]
-pub struct EntityViewData {
-    /// A custom name to show (`Entity.DATA_CUSTOM_NAME`).
-    pub custom_name: Option<Text>,
-    /// Shows no custom name at all; with `custom_name` set it refuses as `Conflict`.
-    pub remove_custom_name: bool,
-    /// Whether the name shows at any distance (`Entity.DATA_CUSTOM_NAME_VISIBLE`).
-    pub custom_name_visible: Option<bool>,
-    /// The shared flags byte (`Entity.DATA_SHARED_FLAGS_ID`): bit 0 on fire, 1 crouching,
-    /// 3 sprinting, 4 swimming, 5 invisible, 6 glowing, 7 gliding. The whole byte replaces the
-    /// one the viewer has, so a mod that changes one bit sends the others it wants kept.
-    pub flags: Option<u8>,
-    /// The pose the viewer draws (`Entity.DATA_POSE`).
-    pub pose: Option<Pose>,
-}
-impl EntityViewData {
-    /// Data that changes nothing yet.
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-
-/// Why `player_send_entity_data` sent nothing.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-#[derive(horizon_mod_api_macros::Wire)]
-pub enum EntityViewError {
-    /// The call was made on a client; this is the server's.
-    Client,
-    /// The viewer handle no longer identifies a player in the server's list.
-    Stale,
-    /// The viewer has no connection to send to (a fake player).
-    NoConnection,
-    /// The entity handle no longer names an entity in the world.
-    StaleEntity,
-    /// No field of the data is set.
-    Empty,
-    /// `custom_name` is set together with `remove_custom_name`.
-    Conflict,
-    /// The custom name is a text the boundary refuses (nested too deep, malformed...).
-    Text(TextFormError),
-    /// The custom name would not encode within the network limits (a string over 65,535 bytes of
-    /// modified UTF-8, or more than the client's network NBT quota); the client would drop the
-    /// connection, so nothing is sent.
-    TooLarge,
-}
-impl crate::NoBackend for EntityViewError {
-    fn no_backend() -> Self {
-        Self::Stale
     }
 }
 
@@ -1826,7 +1390,7 @@ pub enum Sentiment {
 }
 
 /// Why an entity physically moves (`Entity.move`'s `MoverType`, the
-/// `entity_move` hook of arismoko/horizon#2308/#2414): itself, the player behind a position
+/// `entity_move` hook of #2308/#2414): itself, the player behind a position
 /// packet, a piston, a shulker box lid, a shulker mob's opening lid. Boats
 /// and minecarts pass `SelfMovement`, as vanilla's own kinds do; `Player` is
 /// the server packet sites only.
@@ -1856,23 +1420,6 @@ impl MoveCause {
         Self::ShulkerBox,
         Self::Shulker,
     ];
-}
-
-/// Which check refused a player's move, for the `player_move_check` hook (Paper's
-/// `PlayerFailMoveEvent.FailReason`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-#[derive(horizon_mod_api_macros::Wire)]
-pub enum MoveFail {
-    /// `moved too quickly!`: the move covers more ground than the packet limit allows
-    /// (`ServerGamePacketListenerImpl.handleMovePlayer`, 100 squared blocks a packet, 300 while
-    /// gliding).
-    TooQuickly,
-    /// `moved wrongly!`: the blocks stopped the move short of where the client claims to be.
-    Wrongly,
-    /// The move would put the player's box into a block it did not already touch
-    /// (`isEntityCollidingWithAnythingNew`): the client is sent back to where it was.
-    ClippedIntoBlock,
 }
 
 /// How a declared attribute's modifier lines read on item tooltips: NeoForge's
@@ -1907,100 +1454,3 @@ pub struct AttributeTooltip {
 #[cfg(test)]
 #[path = "entity_type_key_tests.rs"]
 mod entity_type_key_tests;
-
-/// Why a move-control wish was refused. The previous wish stays unchanged.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, horizon_mod_api_macros::Wire)]
-#[non_exhaustive]
-pub enum WantedPositionError {
-    /// The host has no game backend (for example, a mod test double).
-    Unavailable,
-    /// A coordinate is NaN or infinite.
-    NonFinitePosition,
-    /// The speed is NaN or infinite. Finite negative speeds are accepted.
-    NonFiniteSpeed,
-}
-impl NoBackend for WantedPositionError {
-    fn no_backend() -> Self {
-        Self::Unavailable
-    }
-}
-
-/// A scoreboard team by name, as `team` and `add_team` return it. A handle resolves again on each call:
-/// it reads as `None` or `false` once the team is removed, and for a handle of an earlier open.
-#[derive(horizon_mod_api_macros::Wire)]
-#[wire(internal_field_layouts)]
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-// exhaustive: its fields are private, so mods cannot build or destructure it
-pub struct TeamRef {
-    pub(crate) epoch: WorldEpoch,
-    pub(crate) name: String,
-}
-
-/// The sixteen chat colours a team can take (`ChatFormatting` colours, `PlayerTeam.setColor`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, horizon_mod_api_macros::Wire)]
-#[non_exhaustive]
-pub enum TeamColor {
-    /// `black`.
-    Black,
-    /// `dark_blue`.
-    DarkBlue,
-    /// `dark_green`.
-    DarkGreen,
-    /// `dark_aqua`.
-    DarkAqua,
-    /// `dark_red`.
-    DarkRed,
-    /// `dark_purple`.
-    DarkPurple,
-    /// `gold`.
-    Gold,
-    /// `gray`.
-    Gray,
-    /// `dark_gray`.
-    DarkGray,
-    /// `blue`.
-    Blue,
-    /// `green`.
-    Green,
-    /// `aqua`.
-    Aqua,
-    /// `red`.
-    Red,
-    /// `light_purple`.
-    LightPurple,
-    /// `yellow`.
-    Yellow,
-    /// `white`.
-    White,
-}
-
-/// Who or what a team holds: the scoreboard keeps a player by name and any other entity by UUID.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, horizon_mod_api_macros::Wire)]
-#[non_exhaustive]
-pub enum ScoreHolder {
-    /// A player, by their name.
-    Player(PlayerRef),
-    /// An entity, by its UUID (a player's name for a player).
-    Entity(EntityRef),
-    /// A name as written: what `/team join <team> <name>` takes, an offline player's included.
-    Name(String),
-}
-
-/// Why a team call was refused. Nothing changes then.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, horizon_mod_api_macros::Wire)]
-#[non_exhaustive]
-pub enum TeamError {
-    /// The host has no game backend (for example, a mod test double).
-    Unavailable,
-    /// The team handle is stale: the team is gone, or the handle is of an earlier open.
-    Stale,
-    /// A team of that name exists.
-    NameTaken,
-    /// The holder is not a player or entity the scoreboard can key, or is not there.
-    UnknownHolder,
-}
-impl NoBackend for TeamError {
-    fn no_backend() -> Self {
-        Self::Unavailable
-    }
-}

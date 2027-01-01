@@ -53,7 +53,7 @@ impl Game<'_> {
             token,
             uuid: guest.uuid,
             position: guest.position,
-            dimension: guest.dimension.to_string(),
+            dimension: guest.dimension.clone(),
             level: self.level(&guest.dimension),
             inventory: guest.inventory.clone(),
             armor: guest.armor.clone(),
@@ -307,7 +307,7 @@ mod tests {
             "(data (i32.const 24576) \"{}\")",
             escape(marker.bytes())
         ));
-        let bytes = wat::parse_str(horizon_mod_wasm::fixture::by_name(&format!(r#"(module
+        let bytes = wat::parse_str(format!(r#"(module
           (@custom "dylink.0" "\01\04\00\00\00\00")
           (import "env" "memory" (memory 1))
           (import "env" "__indirect_function_table" (table 1 funcref))
@@ -335,16 +335,7 @@ mod tests {
             i32.const 28672 i32.const 512 i32.const 16 memory.copy
             i32.const 28688 i32.const 532 i32.const 528 i32.load i32.add i32.load8_u i32.store8
             i32.const 28689 global.get $original i64.store
-            i64.const {reply}))"#, layout=*mod_api::wire::LAYOUT, len=marker.bytes().len(), reply=(28672u64 << 32) | 25), &[
-                ("Backend", "original_player_position"),
-                ("Backend", "original_player_health"),
-                ("Backend", "original_player_experience"),
-                ("Backend", "original_player_effects"),
-                ("Backend", "original_player_dimension"),
-                ("Backend", "original_player_inventory_slot"),
-                ("AttachmentStore", "saved"),
-                ("BackendMut", "player_set_experience_levels"),
-            ])).unwrap();
+            i64.const {reply}))"#, layout=*mod_api::wire::LAYOUT, len=marker.bytes().len(), reply=(28672u64 << 32) | 25)).unwrap();
         let module = horizon_mod_wasm::fixture::module(&bytes).unwrap();
         module.player_clone(host, event);
         assert_eq!(player.experience(host).unwrap().level, 42);
@@ -452,7 +443,7 @@ mod tests {
                 );
                 let host = game.lan.as_mut().unwrap();
                 host.hub.guests.update(0, |guest| {
-                    guest.dimension = dimension.id().into();
+                    guest.dimension = dimension.id().to_owned();
                     guest.position = [7.0, 64.0, -9.0];
                     guest.dead = death;
                     guest.health = if death { 0.0 } else { 13.0 };
@@ -529,7 +520,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn death_clone_retains_original_and_expires_after_dispatch() {
         crate::game::native_entity_refs::tests::run_on_guest_stack(|| {
             clone_case(true, false);
@@ -538,7 +529,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn end_return_clone_retains_end_state_and_expires_after_dispatch() {
         crate::game::native_entity_refs::tests::run_on_guest_stack(|| {
             clone_case(false, true);
@@ -546,7 +537,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn unsubscribed_clone_does_not_capture() {
         mod_platform::testing::with_mods(Vec::<mod_api::ModEntry>::new().into(), || {
             with_guests(|game| assert!(game.capture_original_player(12).is_none()));

@@ -13,7 +13,7 @@ impl Game<'_> {
         // One read says whether any item part listens; with none, no stack is looked at.
         let update_hook =
             merging && mod_api::__private::has_part_hook(mod_api::HookId::OnEntityItemUpdate);
-        if (round.listening() || update_hook) && !round.each("minecraft:item") {
+        if round.listening() || update_hook {
             let ticking = self.entity_ticking_area();
             let mut i = 0;
             while let Some(item) = self.dropped.get(i) {
@@ -207,7 +207,7 @@ mod on_entity_item_update_tests {
     /// cancel ticks as vanilla does after the write; an item without a part ticks
     /// and merges as before and is never told.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES and an isolated mod registry"]
     fn a_canceling_part_holds_its_own_item_and_nothing_else() {
         crate::game::in_own_process(
             "game::native_hooks::on_entity_item_update::on_entity_item_update_tests::a_canceling_part_holds_its_own_item_and_nothing_else",
@@ -346,7 +346,7 @@ mod on_entity_item_update_tests {
 
     /// With no part attached to any item, every item ticks and merges as it did before the hook.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn without_parts_items_tick_and_merge() {
         crate::game::native_entity_refs::tests::with_game(|game| {
             floor(game);

@@ -1,4 +1,4 @@
-//! Chat: the message list (ChatComponent: wrapping, bounded history,
+//! Chat: the message list (ChatComponent: wrapping, 100-line history,
 //! 200-tick fade, scrolling, system message indicator) and the chat screen
 //! (ChatScreen + EditBox + CommandSuggestions: history navigation, argument
 //! colouring, usage hints, parse errors and tab completion).
@@ -11,18 +11,10 @@ use crate::{
     screen_draw::{self as d, Draw, Measure, TextField},
     text::{self, ClickEvent, Style, Text},
 };
-use std::collections::VecDeque;
 
 #[cfg(test)]
 #[path = "chat_tests.rs"]
 mod tests;
-
-/// A chat message's log line, with `\r` and `\n` written out as vanilla does. One line whatever the
-/// text holds: a later line of a multi-line message would carry no `[CHAT]` mark and stay in the
-/// log a bug report attaches.
-fn chat_log_line(plain: &str) -> String {
-    format!("[CHAT] {}", crate::logging::one_line(plain))
-}
 
 /// `FilterMask.applyWithFormatting` over a player message's signed content, as
 /// the packet's mask `(type, bit set)`: as it is when passed through, none when
@@ -66,9 +58,6 @@ pub fn filtered_message(
 /// `CommandHistory.PERSISTED_COMMANDS_FILE_NAME` and its size cap.
 const COMMAND_HISTORY_FILE: &str = "command_history.txt";
 const MAX_PERSISTED_COMMAND_HISTORY: usize = 50;
-/// The vanilla `ChatComponent` cap on each of its three histories.
-pub const DEFAULT_HISTORY_CAPACITY: u32 = 100;
-const MAX_HISTORY_CAPACITY: u32 = 16_384;
 /// GuiMessageTag.systemSinglePlayer's indicator colour.
 pub const SYSTEM_INDICATOR: u32 = 0xD0D0D0;
 /// `GuiMessageTag.CHAT_MODIFIED_INDICATOR_COLOR`.
@@ -102,9 +91,8 @@ impl ChatVisibility {
     }
 }
 
-/// `ChatAbilities`: what the chat allows, as `Minecraft.computeChatAbilities`
-/// derives it: the Chat option's restriction (`ChatRestriction`), plus the
-/// launcher and profile restrictions on a multiplayer server.
+/// `ChatAbilities`: what the Chat option allows, as `Minecraft.computeChatAbilities`
+/// derives it from the visibility alone (`ChatRestriction`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChatAbilities {
     pub send_messages: bool,
@@ -138,26 +126,6 @@ impl ChatAbilities {
             },
         }
     }
-    /// `Minecraft.computeChatAbilities`: the Chat option's restriction, and
-    /// on a multiplayer server `DISABLED_BY_LAUNCHER` when the launcher
-    /// turned chat off (`allows_chat` false) or `DISABLED_BY_PROFILE` when
-    /// the profile lacks `CHAT_ALLOWED` (`chat_allowed` false). Each of
-    /// those takes the messages and the player messages
-    /// (`ChatRestriction.disablePlayerMessages`), leaving the commands
-    /// and system messages to the option's restriction.
-    pub fn compute(
-        visibility: ChatVisibility,
-        multiplayer_server: bool,
-        allows_chat: bool,
-        chat_allowed: bool,
-    ) -> Self {
-        let mut abilities = Self::new(visibility);
-        if multiplayer_server && (!allows_chat || !chat_allowed) {
-            abilities.send_messages = false;
-            abilities.receive_player_messages = false;
-        }
-        abilities
-    }
     /// `visibleMessagesFilter`: the client's own lines always show.
     pub fn shows(&self, source: ChatSource) -> bool {
         match source {
@@ -166,7 +134,7 @@ impl ChatAbilities {
             ChatSource::Client => true,
         }
     }
-    /// `ChatAbilities.hasAnyRestrictions`: a restriction takes something.
+    /// `ChatAbilities.hasAnyRestrictions`: the Chat option takes something.
     pub fn any_restriction(&self) -> bool {
         *self != Self::new(ChatVisibility::Full)
     }
@@ -256,8 +224,6 @@ struct Message {
     source: ChatSource,
     /// `GuiMessage.signature`: a signed player message's, for deletion.
     signature: Option<Box<Signature>>,
-    /// `(owner_mod, tag)` for a mod's replaceable/removable chat line.
-    key: Option<(String, String)>,
 }
 /// A wrapped line (`GuiMessage.Line`).
 #[derive(Clone, Debug)]
@@ -278,12 +244,10 @@ pub struct ChatQol {
     pub compact: bool,
 }
 /// Whether `next` repeats `last`: the same text, kind and tag, neither one signed (a server may
-/// delete a signed message by itself) and neither one keyed (a mod may replace a keyed line).
+/// delete a signed message by itself).
 fn repeats(last: &Message, next: &Message) -> bool {
     last.signature.is_none()
         && next.signature.is_none()
-        && last.key.is_none()
-        && next.key.is_none()
         && last.source == next.source
         && last.tag == next.tag
         && last.content == next.content
@@ -351,12 +315,11 @@ fn time_alpha(ticks: f32, added: u64) -> f32 {
 }
 #[derive(Default)]
 pub struct Chat {
-    messages: VecDeque<Message>,
+    messages: Vec<Message>,
     /// Wrapped lines, newest first.
-    lines: VecDeque<Line>,
+    lines: Vec<Line>,
     /// Sent messages and commands (ChatComponent.recentChat).
-    pub recent: VecDeque<String>,
-    history_capacity: Option<usize>,
+    pub recent: Vec<String>,
     /// `CommandHistory`: the last commands, kept in `command_history.txt`
     /// in the game folder once `load_history` has set it.
     commands: Vec<String>,
@@ -376,8 +339,6 @@ pub struct Chat {
     pub log: bool,
     /// Messages added since the start, for the control socket's events.
     pub received: u64,
-    /// Control events follow receipt order, not the positions of editable HUD lines.
-    receipts: VecDeque<String>,
     /// The Chat option's `visibleMessageFilter` (`set_abilities`).
     abilities: ChatAbilities,
     /// `ChatComponent.messageDeletionQueue`: deletions of messages still
@@ -388,8 +349,6 @@ pub struct Chat {
     pub search_prompt: bool,
     /// PvP & HUD's chat search: only messages holding this (lower case) show.
     search: Option<String>,
-    /// Key `(owner_mod, tag)` attached to the next message stored by `push_message`.
-    next_key: Option<(String, String)>,
     /// The tests' clock in place of the local time.
     #[cfg(test)]
     clock: Option<(u8, u8)>,
@@ -397,52 +356,6 @@ pub struct Chat {
 /// `ChatComponent.QUEUE_EXPAND_ID`: the queue row's click event, handled by
 /// the chat screen itself (`ChatListener.acceptNextDelayedMessage`).
 pub const QUEUE_EXPAND_ID: &str = "minecraft:internal/expand_chat_queue";
-
-/// How tall the queue row's clickable band is, under the messages (`chatBottom + 1 .. + 10`).
-const QUEUE_ROW_HEIGHT: i32 = 9;
-/// The room a press target keeps around its text for the focus outline, which is drawn on the
-/// target's edge: a pixel left of the first glyph and a pixel under the line. The last glyph's
-/// advance and the line's top row leave as much on the other two sides.
-const PRESS_TARGET_ROOM: i32 = 1;
-
-/// A stretch of the open chat a controller's focus lands on ([`Chat::press_targets`]).
-#[derive(Clone, Debug, PartialEq)]
-pub struct PressTarget {
-    /// Its text, the target's name.
-    pub text: String,
-    /// Where it is, in GUI pixels: a pixel left of the text, the row above it, and the text.
-    pub rect: [f32; 4],
-    /// Where its focus outline goes: `rect` and a pixel more right and down.
-    pub outline: [f32; 4],
-}
-
-/// The stretches of a chat line a press does something on, as (text, left, right) in the line's
-/// own pixels: each run of text sharing one click event and, with `copy`, each run with none
-/// that isn't blank.
-fn pressable_runs(font: &crate::font::Font, content: &Text, copy: bool) -> Vec<(String, f32, f32)> {
-    let content = content.resolve_legacy();
-    let mut runs: Vec<(Option<&ClickEvent>, String, f32, f32)> = Vec::new();
-    let mut x = 0.0;
-    for span in &content.spans {
-        let (click, left) = (span.click_event(), x);
-        x += span
-            .text
-            .chars()
-            .map(|c| font.advance(c, &span.style))
-            .sum::<f32>();
-        match runs.last_mut() {
-            Some((last, text, _, right)) if *last == click => {
-                text.push_str(&span.text);
-                *right = x;
-            }
-            _ => runs.push((click, span.text.clone(), left, x)),
-        }
-    }
-    runs.into_iter()
-        .filter(|(click, text, ..)| click.is_some() || (copy && !text.trim().is_empty()))
-        .map(|(_, text, left, right)| (text, left, right))
-        .collect()
-}
 
 /// `ChatComponent`'s queue row: how many messages Chat Delay holds, with the
 /// style that shows the next one (a click, and `chat.queue.tooltip` on hover).
@@ -460,22 +373,6 @@ pub fn queue_line(queued: usize) -> Text {
     })
 }
 impl Chat {
-    /// Apply the local client's history policy without reserving space or rewrapping chat.
-    /// A request can enlarge the histories, up to 16,384 entries each.
-    pub fn configure_history_capacity(&mut self, requested: u32) {
-        let capacity = requested.clamp(DEFAULT_HISTORY_CAPACITY, MAX_HISTORY_CAPACITY) as usize;
-        self.history_capacity = Some(capacity);
-        self.messages.truncate(capacity);
-        self.lines.truncate(capacity);
-        self.recent
-            .drain(..self.recent.len().saturating_sub(capacity));
-    }
-
-    fn history_capacity(&self) -> usize {
-        self.history_capacity
-            .unwrap_or(DEFAULT_HISTORY_CAPACITY as usize)
-    }
-
     pub fn lines_per_page(&self, focused: bool) -> usize {
         (self.options.height_px(focused) / self.options.line_height().max(1)) as usize
     }
@@ -483,7 +380,7 @@ impl Chat {
     fn max_width(&self) -> i32 {
         (f64::from(self.options.width_px()) / self.options.scale).floor() as i32
     }
-    /// ChatComponent.addMessage: wrap, prepend and trim the display history. A
+    /// ChatComponent.addMessage: wrap, prepend and trim to 100 lines. A
     /// message the Chat option hides is dropped, unlogged.
     #[horizon_mod_api_macros::replaceable]
     pub fn add(
@@ -543,7 +440,6 @@ impl Chat {
                 tag: tag.map(std::sync::Arc::new),
                 source: ChatSource::Player,
                 signature: signature.map(Box::new),
-                key: None,
             },
             focused,
         );
@@ -568,153 +464,28 @@ impl Chat {
                 tag,
                 source,
                 signature: None,
-                key: None,
             },
             focused,
         );
     }
-    /// Marks the next message added to this chat with `(owner, key)` so the
-    /// same mod can later replace or remove it. Consumed on the next add
-    /// attempt even if the message is filtered out.
-    pub fn set_next_key(&mut self, owner: &str, key: &str) {
-        self.next_key = Some((owner.to_owned(), key.to_owned()));
-    }
-    /// Clears any unconsumed key set by [`Self::set_next_key`].
-    pub fn clear_next_key(&mut self) {
-        self.next_key = None;
-    }
-    /// Replaces an existing message keyed by `(owner, key)` in place, keeping
-    /// its position among the messages, refreshing its fade tick and timestamp,
-    /// logging and counting it as a received message, and rewrapping the chat.
-    /// Returns `true` if a matching message was found and replaced.
-    pub fn replace_keyed(
-        &mut self,
-        atlas: &HudAtlas,
-        owner: &str,
-        key: &str,
-        content: Text,
-        ticks: u64,
-        focused: bool,
-    ) -> bool {
-        self.replace_keyed_with(&atlas.font, owner, key, content, ticks, focused)
-    }
-    fn replace_keyed_with(
-        &mut self,
-        font: &crate::font::Font,
-        owner: &str,
-        key: &str,
-        content: Text,
-        ticks: u64,
-        focused: bool,
-    ) -> bool {
-        let Some(idx) = self
-            .messages
-            .iter()
-            .position(|m| m.key.as_ref().is_some_and(|(o, k)| o == owner && k == key))
-        else {
-            return false;
-        };
-        self.record_receipt(content.plain());
-        let time = self.now();
-        let newer_lines: usize = self.messages.iter().take(idx).map(|m| m.wrapped).sum();
-        let old_wrapped = self.messages[idx].wrapped;
-        let message = &mut self.messages[idx];
-        message.added = ticks;
-        message.time = time;
-        message.repeats = 1;
-        message.content = content;
-        self.rewrap(font);
-        let new_wrapped = self.messages[idx].wrapped;
-        if self.scroll > 0 {
-            if self.scroll >= newer_lines + old_wrapped {
-                self.scroll_by(new_wrapped as i32 - old_wrapped as i32, focused);
-            } else if self.scroll > newer_lines {
-                let offset = (self.scroll - newer_lines).min(new_wrapped);
-                self.scroll = newer_lines + offset;
-                self.scroll_by(0, focused);
-            } else {
-                self.scroll_by(0, focused);
-            }
-            if focused && self.scroll > 0 {
-                self.new_since_scroll = true;
-            }
-        }
-        true
-    }
-    /// Removes all messages keyed by `(owner, key)` and rewraps the chat.
-    /// Returns how many messages were removed.
-    pub fn remove_keyed(
-        &mut self,
-        atlas: &HudAtlas,
-        owner: &str,
-        key: &str,
-        focused: bool,
-    ) -> usize {
-        self.remove_keyed_with(&atlas.font, owner, key, focused)
-    }
-    fn remove_keyed_with(
-        &mut self,
-        font: &crate::font::Font,
-        owner: &str,
-        key: &str,
-        focused: bool,
-    ) -> usize {
-        let mut removed_below_scroll = 0usize;
-        let mut cursor = 0usize;
-        for m in &self.messages {
-            let matches = m.key.as_ref().is_some_and(|(o, k)| o == owner && k == key);
-            if matches && cursor < self.scroll {
-                removed_below_scroll += m.wrapped.min(self.scroll - cursor);
-            }
-            cursor += m.wrapped;
-        }
-        let before = self.messages.len();
-        self.messages
-            .retain(|m| !m.key.as_ref().is_some_and(|(o, k)| o == owner && k == key));
-        let removed = before - self.messages.len();
-        if removed == 0 {
-            return 0;
-        }
-        self.rewrap(font);
-        if self.scroll > 0 {
-            self.scroll_by(-(removed_below_scroll as i32), focused);
-        }
-        removed
-    }
-    fn record_receipt(&mut self, text: String) {
-        // ChatComponent.logChatMessage: every message shown is in the log.
-        let line = chat_log_line(&text);
-        crate::logging::write_only(log::Level::Info, &line);
-        if self.log {
-            println!("{line}");
-        }
-        self.received += 1;
-        if self.receipts.len() == DEFAULT_HISTORY_CAPACITY as usize {
-            self.receipts.pop_back();
-        }
-        self.receipts.push_front(text);
-    }
-    /// Consume the newest `n` receipts for local chat events, newest first.
-    pub fn take_receipts(&mut self, n: usize) -> Vec<String> {
-        self.receipts.drain(..n.min(self.receipts.len())).collect()
-    }
-    #[horizon_mod_api_macros::replaceable]
     fn push_message(&mut self, font: &crate::font::Font, mut message: Message, focused: bool) {
-        let next_key = self.next_key.take();
         if !self.abilities.shows(message.source) {
             return;
         }
-        if message.key.is_none() {
-            message.key = next_key;
+        // ChatComponent.logChatMessage: every message shown is in the log.
+        let plain = message.content.plain();
+        crate::logging::write_only(log::Level::Info, &format!("[CHAT] {plain}"));
+        if self.log {
+            println!("[CHAT] {plain}");
         }
-        self.record_receipt(message.content.plain());
         message.time = self.now();
+        self.received += 1;
         if self.qol.compact
-            && let Some(last) = self.messages.front()
+            && let Some(last) = self.messages.first()
             && repeats(last, &message)
         {
             // The newest lines are that message's: they make way for its lines with the count.
-            let mut last = self.messages.pop_front().unwrap();
+            let mut last = self.messages.remove(0);
             let shown = last.wrapped.min(self.lines.len());
             self.lines.drain(..shown);
             // A reader scrolled up keeps their view: only lines the merge adds move it.
@@ -728,14 +499,12 @@ impl Chat {
                 self.new_since_scroll = new_since_scroll;
                 self.scroll_by(last.wrapped as i32 - shown as i32, focused);
             }
-            self.messages.push_front(last);
+            self.messages.insert(0, last);
             return;
         }
         message.wrapped = self.add_lines(font, &message, focused);
-        if self.messages.len() == self.history_capacity() {
-            self.messages.pop_back();
-        }
-        self.messages.push_front(message);
+        self.messages.insert(0, message);
+        self.messages.truncate(100);
     }
     fn now(&self) -> (u8, u8) {
         #[cfg(test)]
@@ -745,7 +514,6 @@ impl Chat {
         local_time()
     }
     /// The lines `message` wraps to (none when the chat search hides it), added newest first.
-    #[horizon_mod_api_macros::replaceable]
     fn add_lines(&mut self, font: &crate::font::Font, message: &Message, focused: bool) -> usize {
         // What the chat shows: legacy `§` codes format the text, they aren't part of it.
         let whole = message.content.strip_legacy().plain();
@@ -764,26 +532,23 @@ impl Chat {
         };
         let width = self.max_width() - icon;
         let content = self.message_text(message);
-        let capacity = self.history_capacity();
-        let previous_lines = self.lines.len();
-        font.for_each_wrapped_component(&content, width, |line| {
+        for line in font.wrap_components(&content, width) {
+            count += 1;
             if focused && self.scroll > 0 {
                 self.new_since_scroll = true;
-                // Vanilla scrolls against the pre-trim size, including earlier lines
-                // of this message. Keep that anchor without allocating those extra slots.
-                self.scroll_by_len(1, previous_lines + count, focused);
+                self.scroll_by(1, focused);
             }
-            count += 1;
-            if self.lines.len() == capacity {
-                self.lines.pop_back();
-            }
-            self.lines.push_front(Line {
-                added: message.added,
-                content: line,
-                tag: message.tag.clone(),
-                message: whole.clone(),
-            });
-        });
+            self.lines.insert(
+                0,
+                Line {
+                    added: message.added,
+                    content: line,
+                    tag: message.tag.clone(),
+                    message: whole.clone(),
+                },
+            );
+        }
+        self.lines.truncate(100);
         count
     }
     /// What a message's lines wrap (ComponentRenderUtils.wrapComponents):
@@ -899,7 +664,6 @@ impl Chat {
         self.messages.clear();
         self.lines.clear();
         self.deletions.clear();
-        self.next_key = None;
         self.scroll = 0;
     }
     /// `ChatComponent.deleteMessage`: the server deleted a message. One
@@ -953,7 +717,6 @@ impl Chat {
             ))),
             source: ChatSource::Server,
             signature: None,
-            key: None,
         };
         // refreshTrimmedMessages.
         self.rewrap(font);
@@ -976,13 +739,12 @@ impl Chat {
         self.history_file = Some(file);
     }
     /// `ChatComponent.addRecentChat`: a command also goes to the saved history.
-    #[horizon_mod_api_macros::replaceable]
     pub fn add_recent(&mut self, message: &str) {
-        if self.recent.back().map(String::as_str) != Some(message) {
-            if self.recent.len() >= self.history_capacity() {
-                self.recent.pop_front();
+        if self.recent.last().map(String::as_str) != Some(message) {
+            if self.recent.len() >= 100 {
+                self.recent.remove(0);
             }
-            self.recent.push_back(message.to_owned());
+            self.recent.push(message.to_owned());
         }
         if message.starts_with('/') && self.commands.last().map(String::as_str) != Some(message) {
             if self.commands.len() >= MAX_PERSISTED_COMMAND_HISTORY {
@@ -1005,11 +767,10 @@ impl Chat {
         self.new_since_scroll = false;
     }
     pub fn scroll_by(&mut self, dir: i32, focused: bool) {
-        self.scroll_by_len(dir, self.lines.len(), focused);
-    }
-    /// [`Chat::scroll_by`] for a list of `len` lines.
-    fn scroll_by_len(&mut self, dir: i32, len: usize, focused: bool) {
-        let max = len.saturating_sub(self.lines_per_page(focused)) as i32;
+        let max = self
+            .lines
+            .len()
+            .saturating_sub(self.lines_per_page(focused)) as i32;
         let pos = (self.scroll as i32 + dir).min(max);
         if pos <= 0 {
             self.scroll = 0;
@@ -1035,7 +796,7 @@ impl Chat {
         let bottom_to_text =
             (8.0 * (o.line_spacing + 1.0) - 4.0 * o.line_spacing + 0.5).floor() as i32;
         // Vanilla's 200-tick fade reads the whole GUI ticks
-        // (`Hud.getGuiTicks`); only the smooth chat extra eases it per frame.
+        // (`Gui.getGuiTicks`); only the smooth chat extra eases it per frame.
         let fade_ticks = if self.smooth { ticks } else { ticks.floor() };
         let alpha_of = |line: &Line| {
             if focused {
@@ -1280,27 +1041,17 @@ impl Chat {
             .min(self.lines_per_page(true));
         let top = chat_bottom - (shown as i32 + row) * entry_height;
         let mut prompt = prompt;
-        // ComponentRenderUtils.clipText: a prompt wider than the chat width is
-        // cut at the width left after the ellipsis, and the ellipsis appended.
-        let total: f32 = prompt
+        // ComponentRenderUtils.clipText.
+        let mut width = 0.0;
+        let fits = prompt
             .chars()
-            .map(|(c, style)| font.advance(c, style))
-            .sum();
-        if total > max_width as f32 {
-            let ellipsis: f32 = "..."
-                .chars()
-                .map(|c| font.advance(c, &Style::default()))
-                .sum();
-            let room = max_width as f32 - ellipsis;
-            let mut width = 0.0;
-            let fits = prompt
-                .chars()
-                .take_while(|(c, style)| {
-                    width += font.advance(*c, style);
-                    width <= room
-                })
-                .count();
-            prompt = prompt.slice(0, fits).append(Text::literal("..."));
+            .take_while(|(c, style)| {
+                width += font.advance(*c, style);
+                width <= max_width as f32
+            })
+            .count();
+        if fits < prompt.chars().count() {
+            prompt = prompt.slice(0, fits);
         }
         vec![
             GuiDraw::Push(vec![
@@ -1363,7 +1114,7 @@ impl Chat {
         }
         Some((self.lines.get(self.scroll + row)?, x))
     }
-    /// ChatComponent.captureClickableText (through `ActiveTextCollector.ClickableStyleFinder`).
+    /// ChatComponent.getClickedComponentStyleAt.
     pub fn style_at(
         &self,
         font: &crate::font::Font,
@@ -1387,64 +1138,6 @@ impl Chat {
             }
         }
         None
-    }
-    /// What a press does something on in the open chat, for a controller's focus to land on: the
-    /// text and the GUI-pixel rectangle of each stretch of the lines in view that has a click
-    /// event, and of the queue row. With `copy` (PvP & HUD's copy on click) the text between
-    /// them too, which copies its message. A press at a rectangle's middle is the one
-    /// [`Chat::style_at`], [`Chat::queue_style_at`] and [`Chat::message_at`] find there.
-    ///
-    /// Neighbouring rectangles touch and never overlap, or the D-pad couldn't step from one to
-    /// the next (`focus_step_strict`); each [`PressTarget::outline`] reaches a pixel further
-    /// right and down, so the focus outline keeps clear of the text on every side.
-    pub fn press_targets(
-        &self,
-        font: &crate::font::Font,
-        height: i32,
-        copy: bool,
-    ) -> Vec<PressTarget> {
-        let scale = self.options.scale as f32;
-        let chat_bottom = hud_layout::floor((height - 40) as f32 / scale);
-        let entry_height = self.options.line_height();
-        let max_width = self.max_width() as f32;
-        let mut out = Vec::new();
-        // GUI pixels from the lines' own (`layout`'s scale and 4 px margin), `rows` tall from
-        // `top`, the row above the text.
-        let room = PRESS_TARGET_ROOM as f32;
-        let mut row = |content: &Text, top: i32, rows: i32, copy: bool| {
-            for (text, left, right) in pressable_runs(font, content, copy) {
-                let width = right.min(max_width) - left;
-                if width > 0.0 {
-                    let rect = [left + 4.0 - room, top as f32, width, rows as f32];
-                    let [x, y, w, h] = rect;
-                    out.push(PressTarget {
-                        text,
-                        rect: rect.map(|v| v * scale),
-                        outline: [x, y, w + room, h + room].map(|v| v * scale),
-                    });
-                }
-            }
-        };
-        let visible = self
-            .lines
-            .len()
-            .saturating_sub(self.scroll)
-            .min(self.lines_per_page(true));
-        for i in 0..visible {
-            let line = &self.lines[i + self.scroll];
-            let pressable = copy || line.content.spans.iter().any(|s| s.click_event().is_some());
-            if pressable {
-                let top = chat_bottom - (i as i32 + 1) * entry_height;
-                row(&line.content, top, entry_height, copy);
-            }
-        }
-        if self.queue > 0 && !self.lines.is_empty() {
-            // Its text starts on its band's first row, a line's on its second.
-            let top = chat_bottom + 1 - PRESS_TARGET_ROOM;
-            let rows = QUEUE_ROW_HEIGHT + PRESS_TARGET_ROOM;
-            row(&queue_line(self.queue), top, rows, false);
-        }
-        out
     }
     /// `DrawingFocusedGraphicsAccess.handleTag` and `handleTagIcon` with the
     /// cursor at GUI position `(x, y)` while chat is focused: the tooltip of
@@ -1680,8 +1373,6 @@ pub struct ChatScreen {
     /// The request to send (`ServerboundCommandSuggestionPacket`): id and
     /// the command up to the cursor.
     request: Option<(i32, String)>,
-    /// Whether mods may add to the list (`take_chat_query`).
-    chat_query: ChatQuery,
     suggestions: Option<SuggestionList>,
     completion: Option<SuggestionCompletion>,
     usage: Vec<Text>,
@@ -1696,21 +1387,6 @@ pub struct ChatScreen {
     /// `MouseHandler.lastClick`: a click within 250 ms of the last one on
     /// this screen is a double click.
     last_click: Option<std::time::Instant>,
-    /// The left button is held after a press in the input box (`EditBox.onDrag`).
-    input_drag: bool,
-}
-/// Where the chat box's list stands with mods' completions
-/// (`ChatScreen::take_chat_query`, `ChatScreen::add_chat_suggestions`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ChatQuery {
-    /// The list is a command's, blank text's, or already has mods' entries.
-    Closed,
-    /// The list is plain chat text's, worked out with the cursor at this
-    /// character, and mods are still to be asked.
-    Unasked(usize),
-    /// Mods were asked about this list, at its cursor; their entries may join
-    /// it.
-    Asked(usize),
 }
 /// Local completions waiting for the server's reply to request `id`.
 struct Awaiting {
@@ -1746,6 +1422,83 @@ fn last_word_index(s: &str) -> usize {
         prev_space = space;
     }
     if prev_space { s.len() } else { out }
+}
+/// Arguments that take any text (messages, strings, NBT): Enter never completes them.
+fn free_text(node: &crate::command::Node) -> bool {
+    use crate::command::{ArgType as T, NodeKind};
+    matches!(
+        &node.kind,
+        NodeKind::Argument {
+            ty: T::Word
+                | T::Str
+                | T::Greedy
+                | T::Message
+                | T::Component
+                | T::Style
+                | T::Nbt
+                | T::NbtTag
+                | T::NbtPath,
+            ..
+        }
+    )
+}
+/// Enter on a command that does not parse as typed (Horizon; Bedrock takes `/gamemode c`): each
+/// word that fails is completed when exactly one of the chat's completions starts with it, case
+/// aside (as Tab would put it), and the completed command is what is sent when it then parses.
+/// None, to send it as typed, for anything else: a command that parses already, a word with no
+/// completion or several, free text, a word the server completes, or a completion that still
+/// does not parse.
+pub fn complete_command(c: &Commands, typed: &str) -> Option<String> {
+    if !typed.starts_with('/') {
+        return None;
+    }
+    let mut parse = c.dispatcher.parse_at(typed, 1, c.registries);
+    if parse.executable().is_ok() {
+        return None;
+    }
+    let mut line = typed.to_owned();
+    // Each completion moves the failure on by a word at least.
+    for _ in 0..typed.split(' ').count() {
+        let start = parse.cursor;
+        let end = line[start.min(line.len())..]
+            .find(char::is_whitespace)
+            .map_or(line.len(), |i| start + i);
+        if start >= end {
+            return None;
+        }
+        let (node, _, _) = parse.context.suggestion_context(end);
+        let nodes = &c.dispatcher.nodes;
+        if nodes[node].children.iter().any(|&n| free_text(&nodes[n])) {
+            return None;
+        }
+        let (_, list, ask) = c
+            .dispatcher
+            .client_suggestions_asking(&parse, end, c.registries);
+        let [only] = list.as_slice() else {
+            return None;
+        };
+        if ask || only.range.0 < start || only.range.1 != end {
+            return None;
+        }
+        let word = line[only.range.0..end].to_lowercase();
+        let text = only.text.to_lowercase();
+        let starts = text.starts_with(&word)
+            || text
+                .strip_prefix("minecraft:")
+                .is_some_and(|t| t.starts_with(&word));
+        if !starts || only.text.contains(char::is_whitespace) {
+            return None;
+        }
+        line = format!("{}{}", only.apply(&line[..end]), &line[end..]);
+        parse = c.dispatcher.parse_at(&line, 1, c.registries);
+        if parse.executable().is_ok() {
+            return (line.chars().count() <= 256).then_some(line);
+        }
+        if parse.cursor <= start {
+            return None;
+        }
+    }
+    None
 }
 /// `ChatScreen.normalizeChatMessage`: `String.trim`, then
 /// `StringUtils.normalizeSpace` (one space for every run of whitespace), then
@@ -1823,7 +1576,6 @@ impl ChatScreen {
             pending: None,
             awaiting: None,
             request: None,
-            chat_query: ChatQuery::Closed,
             suggestions: None,
             completion: None,
             usage: Vec::new(),
@@ -1835,7 +1587,6 @@ impl ChatScreen {
             abilities,
             layout: SuggestLayout::CHAT,
             last_click: None,
-            input_drag: false,
         };
         s.update_command_info(m, c);
         s
@@ -1864,7 +1615,6 @@ impl ChatScreen {
             pending: None,
             awaiting: None,
             request: None,
-            chat_query: ChatQuery::Closed,
             suggestions: None,
             completion: None,
             usage: Vec::new(),
@@ -1876,7 +1626,6 @@ impl ChatScreen {
             abilities: ChatAbilities::new(ChatVisibility::Full),
             layout: SuggestLayout::COMMAND_BLOCK,
             last_click: None,
-            input_drag: false,
         };
         s.update_command_info(m, c);
         s
@@ -1893,6 +1642,35 @@ impl ChatScreen {
     pub fn suggest_command(&mut self, m: &Measure, c: &Commands, command: &str) {
         self.input.set_value(m, command);
         self.edited(m, c);
+    }
+    /// The whole input at once, as the on-screen keyboard's editor holds it (Android): the text
+    /// without the characters typing refuses, cut to the maximum length, with the cursor and the
+    /// selection's other end (in characters of `text`).
+    pub fn set_text(
+        &mut self,
+        m: &Measure,
+        c: &Commands,
+        text: &str,
+        cursor: usize,
+        anchor: usize,
+    ) {
+        let allowed = |ch: char| ch >= ' ' && ch != '\u{7f}' && ch != '§';
+        // Positions in the text kept.
+        let kept = |pos: usize| text.chars().take(pos).filter(|&ch| allowed(ch)).count();
+        let value: String = text
+            .chars()
+            .filter(|&ch| allowed(ch))
+            .take(self.input.max_length)
+            .collect();
+        let changed = value != self.input.value;
+        if changed {
+            self.input.set_value(m, &value);
+        }
+        self.input.move_cursor_to(m, kept(anchor), false);
+        self.input.move_cursor_to(m, kept(cursor), true);
+        if changed {
+            self.edited(m, c);
+        }
     }
     /// `ChatScreen.resize`: a new screen with the current text, still a draft
     /// while it has not been edited (`ChatScreen.resize` keeps the field).
@@ -1967,7 +1745,6 @@ impl ChatScreen {
             self.suggestions = None;
         }
         self.usage.clear();
-        self.chat_query = ChatQuery::Closed;
         let cursor = self.input.cursor;
         let cursor_b = byte_at(&command, cursor);
         let slash = command.starts_with('/');
@@ -2013,7 +1790,6 @@ impl ChatScreen {
             let (range, list) = merge_suggestions(partial, builder.out);
             self.awaiting = None;
             self.pending = Some((range.0, list));
-            self.chat_query = ChatQuery::Unasked(cursor);
             self.usage_width = 0;
             self.usage_position = 0;
             // CommandSuggestions.updateCommandInfo: the Chat option may take
@@ -2032,49 +1808,6 @@ impl ChatScreen {
     /// The completion request to send to the server, if one is waiting.
     pub fn take_request(&mut self) -> Option<(i32, String)> {
         self.request.take()
-    }
-    /// The plain chat text (no `/`) the list was just worked out for, and the
-    /// cursor it was worked out with, in characters: once each time that
-    /// happens (the text changed, or the screen opened or resized holding it),
-    /// for mods to add theirs with `add_chat_suggestions`. None for a command
-    /// or blank text. After a completion that cursor is the end of the text:
-    /// `EditBox.setValue` works the list out there, then `useSuggestion` moves
-    /// the cursor back.
-    pub fn take_chat_query(&mut self) -> Option<(String, usize)> {
-        let ChatQuery::Unasked(cursor) = self.chat_query else {
-            return None;
-        };
-        self.chat_query = ChatQuery::Asked(cursor);
-        Some((self.input.value.clone(), cursor))
-    }
-    /// Mods' completions for the plain chat text `input` with the cursor at
-    /// `cursor` (from `take_chat_query`). Each replaces the word before the
-    /// cursor (`getLastWordIndex`), as the players' names do, and joins
-    /// vanilla's list as `Suggestions.merge` joins two: one of each, sorted
-    /// ignoring case. One that only repeats that word is left out, as
-    /// Brigadier's `suggest` leaves it. Nothing changes unless the list is
-    /// still the one asked about, for that text and cursor.
-    pub fn add_chat_suggestions(&mut self, input: &str, cursor: usize, entries: Vec<String>) {
-        if self.chat_query != ChatQuery::Asked(cursor) || self.input.value != input {
-            return;
-        }
-        self.chat_query = ChatQuery::Closed;
-        if entries.is_empty() {
-            return;
-        }
-        let partial = &input[..byte_at(input, cursor)];
-        let mut builder = SuggestionsBuilder::new(partial, last_word_index(partial));
-        for text in entries {
-            builder.suggest(text);
-        }
-        let mut list = self
-            .pending
-            .take()
-            .map(|(_, list)| list)
-            .unwrap_or_default();
-        list.extend(builder.out);
-        let (range, list) = merge_suggestions(partial, list);
-        self.pending = Some((range.0, list));
     }
     /// `ClientSuggestionProvider.completeCustomSuggestions`: the server's
     /// completions for request `id`, with `range` in UTF-16 units of the
@@ -2305,7 +2038,7 @@ impl ChatScreen {
         &mut self,
         m: &Measure,
         c: &Commands,
-        history: &VecDeque<String>,
+        history: &[String],
         key: winit::keyboard::KeyCode,
         shift: bool,
         ctrl: bool,
@@ -2330,7 +2063,8 @@ impl ChatScreen {
                 if !self.abilities.allows(&self.input.value) {
                     return ChatAction::None;
                 }
-                return ChatAction::Submit(self.normalized());
+                let typed = self.normalized();
+                return ChatAction::Submit(complete_command(c, &typed).unwrap_or(typed));
             }
             K::ArrowUp => self.move_in_history(m, c, history, -1),
             K::ArrowDown => self.move_in_history(m, c, history, 1),
@@ -2400,13 +2134,7 @@ impl ChatScreen {
         }
     }
     /// `ChatScreen.moveInHistory`.
-    fn move_in_history(
-        &mut self,
-        m: &Measure,
-        c: &Commands,
-        history: &VecDeque<String>,
-        dir: isize,
-    ) {
+    fn move_in_history(&mut self, m: &Measure, c: &Commands, history: &[String], dir: isize) {
         let max = history.len();
         let new = (self.history_pos as isize + dir).clamp(0, max as isize) as usize;
         if new == self.history_pos {
@@ -2428,29 +2156,8 @@ impl ChatScreen {
             self.history_pos = new;
         }
     }
-    /// A live left click: `MouseHandler` recognizes a double click after a handled click.
+    /// A left click (`ChatScreen.mouseClicked`): a suggestion, else the input.
     pub fn click(&mut self, m: &Measure, c: &Commands, x: f64, y: f64) -> bool {
-        let now = std::time::Instant::now();
-        let double = self
-            .last_click
-            .is_some_and(|at| now.duration_since(at).as_millis() < 250);
-        let handled = self.click_event(m, c, x, y, double);
-        if handled {
-            self.last_click = Some(now);
-        }
-        handled
-    }
-
-    /// Whether a click at this point is the suggestions' or the chat box's, so the log under them
-    /// never gets it.
-    pub fn takes_click(&self, x: f64, y: f64) -> bool {
-        let suggestions = self.suggestions.as_ref();
-        suggestions.is_some_and(|l| l.contains(x as i32, y as i32)) || self.input.contains(x, y)
-    }
-
-    /// `ChatScreen.mouseClicked`: the caller supplies the event's double-click flag.
-    pub fn click_event(&mut self, m: &Measure, c: &Commands, x: f64, y: f64, double: bool) -> bool {
-        self.input_drag = false;
         if let Some(mut l) = self.suggestions.take() {
             let (xi, yi) = (x as i32, y as i32);
             if l.contains(xi, yi) {
@@ -2464,22 +2171,18 @@ impl ChatScreen {
             }
             self.suggestions = Some(l);
         }
+        // MouseHandler: the same screen's click within 250 ms is a double
+        // click, which selects the word under the pointer.
+        let now = std::time::Instant::now();
+        let double = self
+            .last_click
+            .is_some_and(|at| now.duration_since(at).as_millis() < 250);
+        self.last_click = Some(now);
         if self.input.contains(x, y) {
             self.input.click(m, x, false, double);
-            self.input_drag = true;
             return true;
         }
         false
-    }
-    /// `ChatScreen.mouseDragged`: the input's selection follows the pointer (`EditBox.onDrag`).
-    pub fn drag(&mut self, m: &Measure, x: f64) {
-        if self.input_drag {
-            self.input.drag_to(m, x);
-        }
-    }
-    /// The left button was released: a drag no longer changes the selection.
-    pub fn release(&mut self) {
-        self.input_drag = false;
     }
     /// The mouse wheel over the suggestion list (`SuggestionsList.mouseScrolled`).
     pub fn scroll(&mut self, mouse: (i32, i32), amount: f64) -> bool {
@@ -2573,9 +2276,7 @@ impl ChatScreen {
             d::fill(&mut out, 2, h - 14, w - 2, h - 2, background);
         }
         let format = |s: &str, o: usize| self.format(s, o);
-        let hovered = self.input.contains(f64::from(mouse.0), f64::from(mouse.1));
-        self.input
-            .draw_hovered(&mut out, m, blink_ms, Some(&format), hovered);
+        self.input.draw(&mut out, m, blink_ms, Some(&format));
         if let Some(mut l) = self.suggestions.take() {
             self.draw_list(&mut out, m, &mut l, mouse);
             self.suggestions = Some(l);

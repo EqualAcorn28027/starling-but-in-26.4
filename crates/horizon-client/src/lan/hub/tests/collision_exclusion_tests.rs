@@ -1,4 +1,4 @@
-//! arismoko/horizon#3717: a mod's collision exclusions on both sides of a guest's moves. Its client walks through
+//! #3717: a mod's collision exclusions on both sides of a guest's moves. Its client walks through
 //! a wall where the boxes are, and the server checks each of those moves through its own copy of
 //! the same boxes: it accepts them, and refuses the move into the wall once the boxes are gone.
 use super::*;
@@ -67,7 +67,6 @@ fn walk(
 }
 
 #[test]
-#[ignore = "daily"]
 fn the_server_checks_a_guests_moves_through_the_same_exclusions_as_its_client() {
     let Some(fixture) = crate::test_fixtures::vanilla() else {
         return;
@@ -93,7 +92,6 @@ fn the_server_checks_a_guests_moves_through_the_same_exclusions_as_its_client() 
         next_entity: &mut next_entity,
         spawn: [20.5, 5.0, 20.5],
         spawn_angle: [0.0; 2],
-        spawn_dimension: "minecraft:overworld",
         difficulty: 2,
         difficulty_locked: false,
         clock_rate: 1.0,
@@ -115,10 +113,10 @@ fn the_server_checks_a_guests_moves_through_the_same_exclusions_as_its_client() 
         .unwrap();
     place(&mut hub, start);
     for &step in &through {
-        let (wrongly, refusal, _) = hub.collide(0, step.0, &ctx);
+        let (wrongly, refused, _) = hub.collide(0, step.0, &ctx);
         assert_eq!(
-            (wrongly, refusal),
-            (false, None),
+            (wrongly, refused),
+            (false, false),
             "accepted to {:?}",
             step.0
         );
@@ -131,11 +129,8 @@ fn the_server_checks_a_guests_moves_through_the_same_exclusions_as_its_client() 
         .position(|(at, _)| at[0] + 0.3 > 22.0)
         .unwrap();
     place(&mut hub, if into == 0 { start } else { through[into - 1] });
-    let (wrongly, refusal, _) = hub.collide(0, through[into].0, &ctx);
-    assert_eq!(
-        (wrongly, refusal),
-        (false, Some(crate::lan::pullback::Cause::Block))
-    );
+    let (wrongly, refused, _) = hub.collide(0, through[into].0, &ctx);
+    assert_eq!((wrongly, refused), (false, true));
 }
 
 #[test]
@@ -151,7 +146,6 @@ fn a_change_of_level_and_a_respawn_clear_a_guests_exclusions() {
         next_entity: &mut next_entity,
         spawn: [0.5, 64.0, 0.5],
         spawn_angle: [0.0; 2],
-        spawn_dimension: "minecraft:overworld",
         difficulty: 2,
         difficulty_locked: false,
         clock_rate: 1.0,

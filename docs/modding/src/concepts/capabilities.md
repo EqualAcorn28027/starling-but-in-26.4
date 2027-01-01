@@ -26,7 +26,6 @@ This registration corresponds to NeoForge's `RegisterCapabilitiesEvent`.
 | `r.is_block_capability_registered(&KEY, &block)` | Whether any game or mod provider registered so far covers this block type. |
 | `r.is_entity_capability_registered(&KEY, &entity_type)` | The same type-coverage query for an `EntityTypeKey`, obtained with `r.entity_type_key("minecraft:pig")`. |
 | `r.is_item_capability_registered(&KEY, &item)` | The same query for an `ItemKey`, obtained with `r.item_key("minecraft:stick")`. |
-| `ITEM_ENERGY.covers(host, item)` | After startup, on either side and with a read-only `Host`: whether an enabled mod's provider, or the game's own by item type, answers the item capability for this item type. A menu slot rule (`menu_slot_rules`) uses it on the client, where no place or transaction exists; a provider may still give nothing for one stack. |
 
 A block provider can expose a trash can that voids items or forward a multiblock port to its controller.
 A block with a block entity can have both kinds of provider.
@@ -60,21 +59,6 @@ The three block-storage declarations accept mod blocks only, not `minecraft` blo
 `block_capability` to expose storage on a vanilla block. The first enabled declaration for a block
 type supplies its default storage. Item-container declarations may target vanilla items too, and
 their callbacks run in registration order until one returns `Some`.
-Each block-storage declaration's faces (`faces`, or energy's `insert_faces` and `extract_faces`) are
-fixed to the world unless its `facing` names a direction-valued state property of the block
-(`facing`, `horizontal_facing`, a mod's own). Then the faces are written for the block facing north
-and each state reads them turned as a blockstate turns a north-facing model: `east`, `south` and `west`
-by `y` 90, 180 and 270, `up` by `x` 270 and `down` by `x` 90, as vanilla's observer. A machine whose
-input is on its front and output on its back declares them on north and south once. A block whose
-states don't all give a direction for that property keeps the declaration with its faces fixed to the
-world, with a warning, so its stored contents are handled as any declared block's are.
-A declared container's stacks scatter when its block entity goes, as a vanilla container's do
-(`Containers.dropContents`). `block_container_keeps_contents(&block)` keeps them instead, as a Java
-block entity that isn't a `Container` keeps its own (Mekanism's machines carry theirs in their item):
-the mod puts them in its drop from the entity's saved `Items` in `block_drops`, and a removal that
-drops nothing (a command, a replacing write) loses them, as in vanilla. It applies while its mod is on.
-So does a block entity that removes or replaces its own block during its own `block_entity_tick`: it is
-out of the level for that call, so a mod that wants the stacks kept takes them out in the tick itself.
 
 One capability supports at most 65,535 providers per block or block entity type. The next registration
 is refused at load with a message naming the mod, capability and target and stating that the target
@@ -130,49 +114,7 @@ is undone and `Overanswered` identifies the provider in `owner`. Propagate the e
 
 There is no `simulate` parameter. To try an operation without keeping its changes, run it in a
 transaction and return `Err` to abort. See [Transactions](transactions.md).
-
-### Hopper and dropper attempts
-
-Vanilla containers, composter-provided containers and container entities keep their direct
-automation paths even if a mod also exposes storage. Only blocks without a vanilla container
-use the storage attempt path, identically for native and portable handlers.
-
-- A pull skips only a fully stacked hopper. It visits every nonempty index of the source's
-  bottom-face storage in order, extracts one in a fresh transaction, then chooses the first
-  receptive hopper slot (empty or matching item and components with room). An empty lower
-  index wins over a matching later stack. It commits success; otherwise it aborts and continues.
-- A push skips only storage whose slots are all at capacity. One root transaction covers the
-  hopper slots in order: snapshot and remove one, ask the destination's indexless insertion,
-  restore a refused source slot by direct write, and continue. Commit the first success or
-  abort all refusals. The destination face is opposite the hopper's facing.
-- A dropper inserts one in one transaction and always commits the attempt, including refusal.
-  An accepted item is removed from the source before root-commit callbacks run, so a writable
-  destination callback cannot move the same source item a second time.
-- Hopper ticks push before pulling; a push can make room for a pull in the same tick. A push
-  makes no decrement/commit changed mark. A pull marks after writing its hopper slot, before
-  commit. The single final mark and eight-tick cooldown happen only after an actual move.
-- A failed block-hopper pull does not try item entities. A hopper minecart still tries item
-  entities after failure and has no block-hopper transfer cooldown.
-
-Notifications your extract/insert issues happen immediately and survive abort. Silent mod
-storage writes/restores do not manufacture notifications; game-held vanilla containers alone
-retain implicit root-commit coalescing. Keep storage in the transaction journal: a handler that
-ignores it can lose an extracted item on abort. The hopper does not guard or repair that loss.
-
-The ignored `horizon-client` library tests under
-`game::machines::native_items::storage_attempt_tests::` exercise real ticks and Parts storage,
-including literal attempt/commit/abort/restore/mark traces, cooldowns, comparator scheduling,
-direct vanilla/saved-pot paths, writable notification callbacks and the minecart fallback. They require prepared `HORIZON_TEST_RESOURCES`
-and scratch homes/cwd.
-The comparator regression uses a supported comparator in a forced, lit chunk with its 3x3
-neighbours loaded. It drives the real scheduler before each hopper tick, retaining literal
-comparator executions on game ticks 3 and 5 rather than manually firing those ticks.
-
-`game::machines::native_items::storage_attempt_wasm_tests::compiled_guest_storage_notifies_reentrantly_before_actual_hopper_abort`
-loads the repository's compiled `wasm-fixture` package and matching shared standard library
-(`HORIZON_WASM_FIXTURE`, `HORIZON_WASM_STD`). Its pull and push cases invoke real guest storage,
-reenter that same active guest through `contents_changed`, and retain the callback observations
-across actual Game transaction aborts.
+Hoppers use registered block and block entity type handlers, with each move in its own transaction.
 
 Composters need no block entity. Their top and unsided `ITEMS` ports each expose one empty input
 slot: below level seven, each insertion consumes **one** compostable item, even when offered a

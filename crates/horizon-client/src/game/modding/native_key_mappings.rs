@@ -142,7 +142,7 @@ impl Game<'_> {
 #[cfg(test)]
 mod tests {
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn opening_and_closing_a_direct_screen_discards_pending_clicks() {
         crate::game::native_entity_refs::tests::with_game(|game| {
             game.title = None;
@@ -162,8 +162,8 @@ mod tests {
                 false,
                 0,
             );
-            game.open_overlay_screen(&crate::game::cosmetics::emote_wheel::WHEEL);
-            game.close_overlay();
+            game.open_emote_wheel();
+            game.close_emote_wheel(None);
             assert!(!game.consume_click("test", "pending"));
         });
     }

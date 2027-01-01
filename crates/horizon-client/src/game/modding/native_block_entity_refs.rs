@@ -1,6 +1,7 @@
-//! Block entity handles: storage writes join the journal; explicit world notifications happen
-//! immediately and survive abort. Raw mod storage writes and restores synthesize no notice.
-use super::Game;
+//! Block entity handles for native server mods: reads, and the writes `/data merge block`
+//! and `BlockEntity.setChanged` make. A write inside `host.transaction` is journaled
+//! (`transactions.rs`) and tells the world at the root commit.
+use super::{Game, transactions::After};
 use horizon_client::{
     block_entity_nbt,
     containers::{BlockEntity, ModBlockEntity},
@@ -16,9 +17,6 @@ use mod_api::{
     BlockEntityDataError, BlockEntityError, BlockEntityItemError, BlockEntityRef,
     BlockEntityTypeKey, LevelRef, PlayerRef, Transaction,
 };
-
-/// The most chunks one `level_block_entities` read spans.
-const MAX_BLOCK_ENTITY_CHUNKS: i64 = 64;
 
 impl Game<'_> {
     fn native_block_entity_target(&self, entity: BlockEntityRef) -> Option<(&World, &BlockEntity)> {
@@ -63,92 +61,6 @@ impl Game<'_> {
         ))
     }
 
-    /// The block entities in the box `min` to `max` (maxima exclusive) of an open server
-    /// level, in its loaded chunks, sorted by position (`LevelChunk.getBlockEntities` over the
-    /// box's chunks). None for an empty box, one wholly outside the level's height and one over
-    /// more than 64 chunks.
-    pub(super) fn level_block_entities(
-        &self,
-        level: LevelRef,
-        min: [i32; 3],
-        max: [i32; 3],
-    ) -> Option<Vec<mod_api::BlockEntityAt>> {
-        let world = self.native_level_read_world(level)?;
-        if (0..3).any(|axis| min[axis] >= max[axis]) {
-            return None;
-        }
-        let bottom = world.shape.min_y;
-        if max[1] <= bottom
-            || i64::from(min[1]) >= i64::from(bottom) + i64::from(world.shape.height)
-        {
-            return None;
-        }
-        // `max` is past the box, so its last block is `max - 1`: no overflow, min < max.
-        let (chunk_min, chunk_max) = (
-            [min[0] >> 4, min[2] >> 4],
-            [(max[0] - 1) >> 4, (max[2] - 1) >> 4],
-        );
-        let across = |axis: usize| i64::from(chunk_max[axis]) - i64::from(chunk_min[axis]) + 1;
-        if across(0) * across(1) > MAX_BLOCK_ENTITY_CHUNKS {
-            return None;
-        }
-        let inside = |(x, y, z): (i32, i32, i32)| {
-            (min[0]..max[0]).contains(&x)
-                && (min[1]..max[1]).contains(&y)
-                && (min[2]..max[2]).contains(&z)
-        };
-        let mut found = Vec::new();
-        for chunk_x in chunk_min[0]..=chunk_max[0] {
-            for chunk_z in chunk_min[1]..=chunk_max[1] {
-                if !world.chunks.contains_key(&(chunk_x, chunk_z)) {
-                    continue;
-                }
-                for &pos in world.block_entities.in_chunk((chunk_x, chunk_z)) {
-                    if !inside(pos) {
-                        continue;
-                    }
-                    let Some(entity) = world
-                        .block_entities
-                        .get(&pos)
-                        .filter(|entity| !save::block_entity_placeholder(entity))
-                    else {
-                        continue;
-                    };
-                    let (x, y, z) = pos;
-                    let Some(block) = self.pack.assets.registry.state(world.block(x, y, z)) else {
-                        continue;
-                    };
-                    let id = save::block_entity_id(entity, &block.name).to_owned();
-                    found.push(mod_api::BlockEntityAt::new([x, y, z], id));
-                }
-            }
-        }
-        found.sort_unstable_by_key(|at| at.pos);
-        Some(found)
-    }
-
-    /// `Level.removeBlockEntity` (`LevelChunk.removeBlockEntity`) in the level in place: the
-    /// block entity at `pos` goes with what the level keeps beside it (a hopper's cooldown, its
-    /// name, the tag it was loaded with, an end gateway's beam), and its block stays. What it
-    /// stores is gone for good once committed: no drops and no neighbour updates. An open
-    /// transaction puts it back on abort. False off the level in place, for a position that
-    /// isn't loaded, and without a block entity there.
-    pub(super) fn level_remove_block_entity(&mut self, level: LevelRef, pos: [i32; 3]) -> bool {
-        if !self.native_level_write_allowed(level, pos) || self.dim.key() != level.dimension() {
-            return false;
-        }
-        if loaded_block_entity(&self.world, pos).is_none() {
-            return false;
-        }
-        let key = (pos[0], pos[1], pos[2]);
-        self.journal_remove_block_entity(key);
-        self.hoppers.remove(&self.world.block_entities.stored(key));
-        self.world.set_block_name(key, None);
-        self.world.forget_block_entity_source(key);
-        self.be_anims.gateway_servers.remove(&pos);
-        true
-    }
-
     /// The data of the block entity at `pos`, as saved without identity or position
     /// metadata, for the hook that hears its block's removal: the entity is gone from
     /// the world by then, so it is read first. None for a block without one, or while
@@ -164,17 +76,6 @@ impl Game<'_> {
         let entity = loaded_block_entity(&self.world, pos)?;
         let block = &self.pack.assets.registry.state(state)?.name;
         save_without_metadata(&self.world, (pos[0], pos[1], pos[2]), entity, block)
-    }
-
-    /// The saved data of `entity` at `key` without identity or position metadata, with its
-    /// `CustomName`, for a block `block`: what a handle to it reads.
-    pub(in crate::game) fn saved_block_entity_data(
-        &self,
-        key: (i32, i32, i32),
-        entity: &BlockEntity,
-        block: &str,
-    ) -> Option<Compound> {
-        save_without_metadata(&self.world, key, entity, block)
     }
 
     /// Opens a block entity's menu for a connected player (`ServerPlayer.openMenu`).
@@ -282,16 +183,13 @@ impl Game<'_> {
         }
         self.journal_block_entity(key);
         self.world.set_block_lock(key, &Tag::Compound(tag));
-        self.block_entity_updated(key);
-        self.container_changed(key);
+        self.after_commit(After::Updated(key));
+        self.after_commit(After::Changed(key));
         Ok(true)
     }
 
     /// A loaded block entity of the server level in place, when a write may change it.
-    pub(super) fn native_block_entity_write_key(
-        &self,
-        entity: BlockEntityRef,
-    ) -> Option<(i32, i32, i32)> {
+    fn native_block_entity_write_key(&self, entity: BlockEntityRef) -> Option<(i32, i32, i32)> {
         if !self.level_in_place(entity.fields().level) {
             return None;
         }
@@ -301,7 +199,7 @@ impl Game<'_> {
     }
 
     /// The block entity's key and block name when a write may change it.
-    pub(super) fn native_block_entity_write_target(
+    fn native_block_entity_write_target(
         &self,
         entity: BlockEntityRef,
     ) -> Option<((i32, i32, i32), String)> {
@@ -325,9 +223,9 @@ impl Game<'_> {
         Some(block_entity.data.clone())
     }
 
-    /// Set a mod block entity's menu data slot silently in the current transaction.
-    /// Ok(false) for a vanilla entity, invalid slot or equal value; Stale for an invalidated
-    /// or unwritable handle. Notification is explicit; this does not resize slots.
+    /// Set a mod block entity's menu data slot in place, joining the current transaction
+    /// and its setChanged notice. Ok(false) for a vanilla entity, an invalid slot or
+    /// no change; Stale for an invalidated or unwritable handle. Does not resize slots.
     pub(super) fn block_entity_set_data_slot(
         &mut self,
         entity: BlockEntityRef,
@@ -396,8 +294,8 @@ impl Game<'_> {
         self.edit_mod_block_entity(key, edit);
     }
 
-    /// `edit` on a resolved mod holder; the caller journaled the storage. Notification is the
-    /// mod's explicit responsibility, including any notice it wants while restoring storage.
+    /// `edit` on the resolved mod holder at `key`, told at the root commit; the caller has
+    /// journaled what it changes.
     fn edit_mod_block_entity(
         &mut self,
         key: (i32, i32, i32),
@@ -408,6 +306,7 @@ impl Game<'_> {
             unreachable!("resolved mod holder replaced before its write")
         };
         edit(block_entity);
+        self.after_commit(After::Changed(key));
     }
 
     /// Read a configured mod holder's declared internal item slot, without automation policy.
@@ -435,7 +334,7 @@ impl Game<'_> {
         slot: u32,
         stack: Option<ItemStack>,
     ) -> Result<bool, BlockEntityItemError> {
-        if !self.transaction_holds(tx) || !self.transaction_open_here() {
+        if !self.transaction_holds(tx) {
             return Ok(false);
         }
         let key = self
@@ -464,11 +363,9 @@ impl Game<'_> {
         if block_entity.items.get(index).and_then(Option::as_ref) == stack.as_ref() {
             return Ok(false);
         }
-        let in_place = index < block_entity.items.len();
-        self.journal_chunk_mark((key.0 >> 4, key.2 >> 4));
         // A slot of a list already its full length: the journal keeps that slot, not the
         // entity's whole saved data. A list still to grow is kept whole, length and all.
-        if in_place {
+        if index < block_entity.items.len() {
             self.journal_block_entity_slot(key, index);
             self.edit_mod_block_entity(key, |block_entity| block_entity.items[index] = stack);
             return Ok(true);
@@ -495,7 +392,7 @@ impl Game<'_> {
         entity: BlockEntityRef,
         data: Compound,
     ) -> Result<bool, BlockEntityError> {
-        self.write_block_entity_data(entity, data, false, true)
+        self.write_block_entity_data(entity, data, false)
     }
 
     /// Replaces the saved payload, retaining identity and position metadata.
@@ -506,116 +403,72 @@ impl Game<'_> {
         entity: BlockEntityRef,
         data: Compound,
     ) -> Result<bool, BlockEntityError> {
-        self.write_block_entity_data(entity, data, true, true)
+        self.write_block_entity_data(entity, data, true)
     }
 
-    /// `BlockEntityRef::set_shapes`: publish the outline and collision of a block declaring
-    /// `shapes_from_block_entity` (None: back to its declared shapes). Checked, never clamped;
-    /// journaled, so an abort puts the old shapes back. A change goes to clients with the block
-    /// entity's update and updates the neighbours.
-    pub(super) fn block_entity_set_shapes(
+    fn write_block_entity_data(
         &mut self,
         entity: BlockEntityRef,
-        shapes: Option<mod_api::BlockEntityShapes>,
-    ) -> Result<bool, mod_api::BlockEntityShapesError> {
-        use horizon_client::containers::{MAX_BOXES, PublishedShapes, ShapesRefusal};
-        use mod_api::BlockEntityShapesError as E;
-        // Out for its own tick, the entity takes them when the tick puts it back.
-        let (key, ticking) = match self.native_block_entity_write_key(entity) {
-            Some(key) => (key, false),
-            None => (self.tick_shapes_target(entity).ok_or(E::Stale)?, true),
-        };
-        let state = self.world.block(key.0, key.1, key.2);
-        if !ticking && self.mod_block_entity_write_target(key).is_none()
-            || !self.res.collision().has_block_entity_shapes(state)
-        {
-            return Err(E::NotDeclared);
+        data: Compound,
+        replace: bool,
+    ) -> Result<bool, BlockEntityError> {
+        let (key, block) = self
+            .native_block_entity_write_target(entity)
+            .ok_or(BlockEntityError::Stale)?;
+        let mut nbt = data;
+        for field in ["id", "x", "y", "z"] {
+            nbt.remove(&field.into());
         }
-        // The same boxes again change nothing: answered before any shape is built.
-        let current = if ticking {
-            self.tick_shapes_current()
-        } else {
-            self.mod_block_entity_write_target(key)
-                .and_then(ModBlockEntity::shapes)
-        };
-        let same = match (&shapes, current) {
-            (None, None) => true,
-            (Some(new), Some(current)) => current.same_boxes(&new.outline, &new.collision),
-            _ => false,
-        };
-        if same {
+        let nbt = Tag::Compound(nbt);
+        if horizon_client::nbt_path::too_deep(&nbt, 0) {
             return Ok(false);
         }
-        let shapes = match shapes {
-            None => None,
-            Some(shapes) => Some(std::sync::Arc::new(
-                PublishedShapes::new(shapes.outline, shapes.collision).map_err(|r| match r {
-                    ShapesRefusal::TooManyBoxes { collision, count } => E::TooManyBoxes {
-                        collision,
-                        count: count as u64,
-                        limit: MAX_BOXES as u64,
-                    },
-                    ShapesRefusal::NotFinite { collision, index } => E::NotFinite {
-                        collision,
-                        index: index as u64,
-                    },
-                    ShapesRefusal::InvertedBox { collision, index } => E::InvertedBox {
-                        collision,
-                        index: index as u64,
-                    },
-                    ShapesRefusal::Unbuildable => E::Unbuildable,
-                })?,
-            )),
+        let Some(old) = self
+            .world
+            .block_entities
+            .get(&key)
+            .and_then(|current| save_with_metadata(&self.world, key, current, &block))
+            .map(Tag::Compound)
+        else {
+            return Ok(false);
         };
-        if cfg!(debug_assertions)
-            && let Some(published) = &shapes
-            && published.collision_out_of_reach()
-        {
-            warn_once_out_of_reach(self.pack.assets.registry.state(state).map(|s| &*s.name));
-        }
-        if ticking {
-            self.tick_shapes_stage(shapes);
+        let base = if replace {
+            let mut metadata = Compound::new();
+            if let Tag::Compound(fields) = &old {
+                for key in ["id", "x", "y", "z"] {
+                    if let Some(value) = fields.get(&key.into()) {
+                        metadata.insert(key.into(), value.clone());
+                    }
+                }
+            }
+            Tag::Compound(metadata)
         } else {
-            self.publish_block_entity_shapes(key, shapes);
+            old.clone()
+        };
+        let merged = horizon_client::data_cmd::merged(&base, &nbt);
+        if merged == old {
+            return Ok(false);
         }
+        self.journal_block_entity(key);
+        if !self.load_block_entity_data(key, &merged) {
+            return Ok(false);
+        }
+        self.after_commit(After::Updated(key));
+        self.after_commit(After::Changed(key));
         Ok(true)
     }
 
-    /// Puts checked `shapes` on the mod block entity at `key`: journaled, so an abort puts the
-    /// old ones back; the block entity's update goes out and the neighbours hear of it.
-    pub(super) fn publish_block_entity_shapes(
-        &mut self,
-        key: (i32, i32, i32),
-        shapes: Option<std::sync::Arc<horizon_client::containers::PublishedShapes>>,
-    ) {
-        let state = self.world.block(key.0, key.1, key.2);
-        self.write_mod_block_entity(key, |block_entity| {
-            block_entity.set_shapes(shapes);
-        });
-        self.block_entity_updated(key);
-        let at = horizon_core::position::BlockPos::new(key.0, key.1, key.2);
-        self.with_level(|b, level, ticks| {
-            b.neighbour_update(
-                level,
-                ticks,
-                at,
-                b.block(state),
-                horizon_core::neighbour_update::NeighbourUpdate::Neighbours,
-            )
-        });
-        let _ = self.process_level_events();
-    }
-
-    /// `BlockEntity.setChanged`: notify at once, including inside a transaction. An abort
-    /// restores storage, not notifications already delivered to observers or comparators.
+    /// `BlockEntity.setChanged`: the chunk is saved again and comparators re-read the
+    /// container (`updateNeighbourForOutputSignal`). Inside a transaction it runs once at the
+    /// root commit. Returns Stale for an invalidated handle or a level not writable here.
     pub(super) fn block_entity_set_changed(
         &mut self,
         entity: BlockEntityRef,
     ) -> Result<bool, BlockEntityError> {
-        let key = self
-            .native_block_entity_write_key(entity)
+        let (key, _) = self
+            .native_block_entity_write_target(entity)
             .ok_or(BlockEntityError::Stale)?;
-        self.container_changed(key);
+        self.after_commit(After::Changed(key));
         Ok(true)
     }
 
@@ -627,8 +480,11 @@ impl Game<'_> {
         let (world, block_entity) = self.native_block_entity_target(entity)?;
         let [x, y, z] = entity.fields().position;
         match block_entity {
-            BlockEntity::Banner(banner) => banner.name.as_ref().map(tag_name),
-            _ => world.block_name((x, y, z)).map(tag_name),
+            BlockEntity::Banner(banner) => banner.name.clone(),
+            _ => world.block_names.get(&(x, y, z)).map(|name| match name {
+                Tag::String(text) => text.to_string_lossy(),
+                component => horizon_client::component::name_text(component).plain(),
+            }),
         }
     }
 
@@ -665,9 +521,9 @@ impl Game<'_> {
                     && g.dimension == level.dimension_id()
                     && g.menu.as_ref().is_some_and(|m| menu_holds(m, key))
             })
-            .map(|g| {
-                let id = super::wire_entity_id_to_u32(g.entity_id);
-                player_ref(mod_api::EntityRef::new(epoch, id), g.uuid)
+            .filter_map(|g| {
+                let id = u32::try_from(g.entity_id).ok()?;
+                Some(player_ref(mod_api::EntityRef::new(epoch, id), g.uuid))
             })
             .collect();
         if self.level_in_place(level)
@@ -706,44 +562,36 @@ impl Game<'_> {
         }
         self.journal_block_entity(key);
         match self.world.block_entities.get_mut(&key) {
-            Some(BlockEntity::Banner(banner)) => {
-                banner.name = name.map(|name| Tag::String(name.into()))
-            }
+            Some(BlockEntity::Banner(banner)) => banner.name = name.map(str::to_owned),
             _ => {
-                self.world
-                    .set_block_name(key, name.map(|name| Tag::String(name.into())));
+                match name {
+                    Some(name) => self.world.block_names.insert(key, Tag::String(name.into())),
+                    None => self.world.block_names.remove(&key),
+                };
             }
         }
-        self.block_entity_updated(key);
+        self.after_commit(After::Updated(key));
         Ok(true)
     }
 }
 
 /// The block entity as `/data get block` shows it (`saveWithFullMetadata`), with the custom
 /// name Horizon keeps beside the model.
-pub(super) fn save_with_metadata(
+fn save_with_metadata(
     world: &World,
     pos: (i32, i32, i32),
     entity: &BlockEntity,
     block: &str,
 ) -> Option<Compound> {
     let mut tag = save::block_entity_data(pos, entity, block, world.block_lock(pos));
-    save::write_stored_block_entity_components(&mut tag, entity, world.block_entity_source(pos));
-    Game::write_pending_loot(world, pos, block, &mut tag);
+    Game::write_pending_loot(world, pos, &mut tag);
     let Tag::Compound(mut data) = tag else {
         return None;
     };
-    if let Some(name) = world.block_name(pos) {
+    if let Some(name) = world.block_names.get(&pos) {
         data.insert("CustomName".into(), name.clone());
     }
     Some(data)
-}
-
-fn tag_name(name: &Tag) -> String {
-    match name {
-        Tag::String(text) => text.to_string_lossy(),
-        component => horizon_client::component::name_text(component).plain(),
-    }
 }
 
 pub(super) fn save_without_metadata(
@@ -808,24 +656,6 @@ fn menu_holds(menu: &Menu, key: (i32, i32, i32)) -> bool {
     }
 }
 
-/// Debug builds: warn once per block that published a box beyond one block of its cell, where
-/// collision never finds it.
-fn warn_once_out_of_reach(block: Option<&str>) {
-    static WARNED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-    let block = block.unwrap_or("?");
-    let mut warned = WARNED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !warned.iter().any(|b| b == block) {
-        warned.push(block.to_owned());
-        log::warn!(
-            "{block}: a published collision box reaches more than one block out of its cell, or \
-             past an edge or a corner of it; collision finds a box only one block out through a \
-             face, as vanilla's does a fence's"
-        );
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -847,22 +677,9 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn retained_handles_reject_replacements_and_rollback_restores_identity() {
-        use super::super::native_entity_refs::tests::{run_fresh_cases, with_game};
-        use horizon_client::block_entity_types::{self, BlockEntityTypes};
-        if run_fresh_cases(
-            "game::native_block_entity_refs::tests::retained_handles_reject_replacements_and_rollback_restores_identity",
-            "HORIZON_RETAINED_BE_HANDLE_CHILD",
-            &["holder"],
-        ) {
-            return;
-        }
-        block_entity_types::install(BlockEntityTypes::new(
-            [("minecraft:air".into(), "test:holder".into())].into(),
-            vec!["test:holder".into()],
-        ))
-        .unwrap();
+        use super::super::native_entity_refs::tests::with_game;
         with_game(|game| {
             game.options.dedicated = Some(Vec::new());
             game.world
@@ -924,270 +741,6 @@ mod tests {
         });
     }
 
-    /// `LevelRef::block_entities`: the box's block entities in loaded chunks, by position, with
-    /// the type their block gives them; a mod block entity out for its tick is left out.
-    #[test]
-    #[ignore = "daily"]
-    fn block_entities_in_a_box_are_listed_by_position() {
-        use super::super::native_entity_refs::tests::with_game;
-        with_game(|game| {
-            game.options.dedicated = Some(Vec::new());
-            for chunk in [(0, 0), (1, 0)] {
-                game.world
-                    .chunks
-                    .insert(chunk, Arc::new(Chunk::empty(chunk.0, chunk.1)));
-            }
-            let level = game.level("minecraft:overworld").unwrap();
-            let state = |id: &str| game.pack.assets.registry.default_state(id).unwrap();
-            let placed = [
-                (
-                    (20, 70, 3),
-                    state("minecraft:daylight_detector"),
-                    BlockEntity::DaylightDetector,
-                ),
-                (
-                    (1, 64, 1),
-                    state("minecraft:chest"),
-                    BlockEntity::Chest(vec![None; 27]),
-                ),
-                (
-                    (1, 64, 0),
-                    state("minecraft:barrel"),
-                    BlockEntity::Chest(vec![None; 27]),
-                ),
-            ];
-            for ((x, y, z), block, entity) in placed {
-                game.world.set(x, y, z, block).unwrap();
-                game.world.block_entities.insert((x, y, z), entity);
-            }
-            // Out for its tick, and in a chunk that isn't loaded.
-            game.world
-                .block_entities
-                .insert((2, 64, 2), BlockEntity::Mod(Box::default()));
-            game.world
-                .block_entities
-                .insert((40, 64, 1), BlockEntity::Chest(vec![None; 27]));
-            let listed = |game: &Game<'_>, min, max| {
-                game.level_block_entities(level, min, max).map(|found| {
-                    found
-                        .into_iter()
-                        .map(|at| (at.pos, at.id))
-                        .collect::<Vec<_>>()
-                })
-            };
-            let kind = str::to_owned;
-            assert_eq!(
-                listed(game, [0, -64, 0], [48, 320, 16]),
-                Some(vec![
-                    ([1, 64, 0], kind("minecraft:barrel")),
-                    ([1, 64, 1], kind("minecraft:chest")),
-                    ([20, 70, 3], kind("minecraft:daylight_detector")),
-                ])
-            );
-            assert_eq!(
-                listed(game, [0, 64, 1], [16, 65, 2]),
-                Some(vec![([1, 64, 1], kind("minecraft:chest"))]),
-                "maxima are exclusive"
-            );
-            assert_eq!(listed(game, [-128, 0, -128], [0, 1, 0]), Some(vec![]));
-            assert_eq!(listed(game, [0, 64, 0], [16, 64, 16]), None, "empty");
-            assert_eq!(listed(game, [0, 320, 0], [16, 400, 16]), None, "above");
-            assert_eq!(listed(game, [0, -100, 0], [16, -64, 16]), None, "below");
-            assert!(listed(game, [0, 0, 0], [128, 1, 128]).is_some(), "8 by 8");
-            assert_eq!(listed(game, [0, 0, 0], [129, 1, 128]), None, "9 by 8");
-        });
-    }
-
-    /// `LevelRef::remove_block_entity`: the chest's block entity goes and its block stays; an
-    /// aborted transaction puts it back with its items and identity, also under a state the
-    /// transaction turned it to, unless a block set in the transaction took its place, and an
-    /// end gateway's with its beam.
-    #[test]
-    #[ignore = "daily"]
-    fn removing_a_block_entity_keeps_its_block() {
-        use super::super::native_entity_refs::tests::with_game;
-        with_game(|game| {
-            game.options.dedicated = Some(Vec::new());
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            let level = game.level("minecraft:overworld").unwrap();
-            let chest = game
-                .pack
-                .assets
-                .registry
-                .default_state("minecraft:chest")
-                .unwrap();
-            let pos = [1, 64, 1];
-            game.world.set(1, 64, 1, chest).unwrap();
-            let mut items = vec![None; 27];
-            items[0] = Some(horizon_items::items::ItemStack::new("minecraft:diamond", 3));
-            game.world
-                .block_entities
-                .insert((1, 64, 1), BlockEntity::Chest(items));
-            game.world
-                .block_names
-                .insert((1, 64, 1), Tag::String("Loot".into()));
-
-            let _: Result<(), ()> = game.transaction(|game, _| {
-                assert!(game.level_remove_block_entity(level, pos));
-                assert!(game.block_entity(level, pos).is_none());
-                Err(())
-            });
-            assert!(
-                game.block_entity(level, pos).is_some(),
-                "the abort puts it back"
-            );
-            assert!(matches!(
-                game.world.block_entities.get(&(1, 64, 1)),
-                Some(BlockEntity::Chest(items)) if items[0].as_ref().is_some_and(|s| s.count == 3)
-            ));
-
-            // Removed and put back time and again, it keeps its identity.
-            let generation = game.world.block_entities.generation(&(1, 64, 1));
-            for _ in 0..3 {
-                let _: Result<(), ()> = game.transaction(|game, _| {
-                    assert!(game.level_remove_block_entity(level, pos));
-                    Err(())
-                });
-            }
-            assert_eq!(
-                game.world.block_entities.generation(&(1, 64, 1)),
-                generation
-            );
-
-            // A block a mod set over it in the transaction stays, without the chest under it.
-            let stone = game
-                .pack
-                .assets
-                .registry
-                .default_state("minecraft:stone")
-                .unwrap();
-            let _: Result<(), ()> = game.transaction(|game, _| {
-                assert!(game.level_remove_block_entity(level, pos));
-                assert_eq!(
-                    game.level_set_block(level, pos, stone, mod_api::BlockUpdateFlags::NONE),
-                    Ok(true)
-                );
-                Err(())
-            });
-            assert_eq!(game.world.block(1, 64, 1), stone);
-            assert!(game.world.block_entities.get(&(1, 64, 1)).is_none());
-            assert!(!game.world.block_names.contains_key(&(1, 64, 1)));
-            game.world.set(1, 64, 1, chest).unwrap();
-            let mut items = vec![None; 27];
-            items[0] = Some(horizon_items::items::ItemStack::new("minecraft:diamond", 3));
-            game.world
-                .block_entities
-                .insert((1, 64, 1), BlockEntity::Chest(items));
-            game.world
-                .block_names
-                .insert((1, 64, 1), Tag::String("Loot".into()));
-
-            // Stone and then a chest again: the new chest stays as it was placed, empty and
-            // unnamed, under its own identity.
-            let generation = game.world.block_entities.generation(&(1, 64, 1));
-            let _: Result<(), ()> = game.transaction(|game, _| {
-                assert!(game.level_remove_block_entity(level, pos));
-                for state in [stone, chest] {
-                    assert_eq!(
-                        game.level_set_block(level, pos, state, mod_api::BlockUpdateFlags::NONE),
-                        Ok(true)
-                    );
-                }
-                Err(())
-            });
-            assert_eq!(game.world.block(1, 64, 1), chest);
-            assert_ne!(
-                game.world.block_entities.generation(&(1, 64, 1)),
-                generation
-            );
-            assert!(matches!(
-                game.world.block_entities.get(&(1, 64, 1)),
-                Some(BlockEntity::Chest(items)) if items.iter().all(Option::is_none)
-            ));
-            assert!(!game.world.block_names.contains_key(&(1, 64, 1)));
-
-            // A write that only turns the chest keeps its block: the abort puts the removed
-            // chest back with its items and identity, under the turned state.
-            let turned = game
-                .pack
-                .assets
-                .registry
-                .resolve(&horizon_world::chunk::BlockState {
-                    name: "minecraft:chest".into(),
-                    properties: [("facing".into(), "east".into())].into_iter().collect(),
-                })
-                .unwrap();
-            assert_ne!(turned, chest);
-            if let Some(BlockEntity::Chest(items)) = game.world.block_entities.get_mut(&(1, 64, 1))
-            {
-                items[0] = Some(horizon_items::items::ItemStack::new("minecraft:diamond", 3));
-            }
-            let generation = game.world.block_entities.generation(&(1, 64, 1));
-            let _: Result<(), ()> = game.transaction(|game, _| {
-                assert!(game.level_remove_block_entity(level, pos));
-                assert_eq!(
-                    game.level_set_block(level, pos, turned, mod_api::BlockUpdateFlags::NONE),
-                    Ok(true)
-                );
-                Err(())
-            });
-            assert_eq!(game.world.block(1, 64, 1), turned);
-            assert_eq!(
-                game.world.block_entities.generation(&(1, 64, 1)),
-                generation
-            );
-            assert!(matches!(
-                game.world.block_entities.get(&(1, 64, 1)),
-                Some(BlockEntity::Chest(items)) if items[0].as_ref().is_some_and(|s| s.count == 3)
-            ));
-            game.world.set(1, 64, 1, chest).unwrap();
-            game.world
-                .block_names
-                .insert((1, 64, 1), Tag::String("Loot".into()));
-
-            assert!(game.level_remove_block_entity(level, pos));
-            assert!(game.block_entity(level, pos).is_none());
-            assert!(!game.world.block_names.contains_key(&(1, 64, 1)));
-            assert_eq!(game.world.block(1, 64, 1), chest, "the block stays");
-            assert!(
-                !game.level_remove_block_entity(level, pos),
-                "nothing left there"
-            );
-            assert!(
-                !game.level_remove_block_entity(level, [40, 64, 1]),
-                "not loaded"
-            );
-
-            // An end gateway's beam goes with it, and an abort puts it back as it was.
-            let gateway = [3, 64, 3];
-            let state = game
-                .pack
-                .assets
-                .registry
-                .default_state("minecraft:end_gateway")
-                .unwrap();
-            game.world.set(3, 64, 3, state).unwrap();
-            game.world
-                .block_entities
-                .insert((3, 64, 3), BlockEntity::EndGateway(Default::default()));
-            let beam = horizon_client::block_entity_anim::EndGateway {
-                age: 150,
-                teleport_cooldown: 7,
-            };
-            game.be_anims.gateway_servers.insert(gateway, beam);
-            let _: Result<(), ()> = game.transaction(|game, _| {
-                assert!(game.level_remove_block_entity(level, gateway));
-                assert!(!game.be_anims.gateway_servers.contains_key(&gateway));
-                Err(())
-            });
-            assert_eq!(game.be_anims.gateway_servers.get(&gateway), Some(&beam));
-            assert!(game.level_remove_block_entity(level, gateway));
-            assert!(!game.be_anims.gateway_servers.contains_key(&gateway));
-        });
-    }
-
     #[test]
     fn lookup_requires_loaded_chunk_and_tracks_removal_and_replacement() {
         let mut world = World::new(BlockStateId(0), 0);
@@ -1223,7 +776,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn player_opens_provider_and_refuses_non_provider() {
         use mod_api::*;
         if super::super::native_entity_refs::tests::run_fresh_cases(
@@ -1386,7 +939,7 @@ mod tests {
                 .block_entities
                 .insert((0, 64, 0), BlockEntity::Chest(vec![None; 27]));
             let dimension = game.lan.as_mut().unwrap().hub.guests.update(0, |guest| {
-                std::mem::replace(&mut guest.dimension, "minecraft:the_nether".into())
+                std::mem::replace(&mut guest.dimension, "minecraft:the_nether".to_owned())
             });
             assert!(!player.open_menu(game, chest).unwrap());
             {
@@ -1483,7 +1036,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn viewers_follow_open_menus_per_level_and_leave_out_fake_players() {
         use super::super::Dim;
         use horizon_world::chunk::BlockState;
@@ -1597,7 +1150,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn writes_merge_data_name_and_roll_back_with_a_transaction() {
         use super::super::native_entity_refs::tests::{run_fresh_cases, with_game_at};
         use mod_api::BlockUpdateFlags;
@@ -1677,10 +1230,10 @@ mod tests {
             let styled = "{text:\"Styled\",color:\"aqua\",extra:[{text:\" chest\",bold:1b}]}";
             let name = Tag::Compound(compound(styled));
             assert!(game.load_block_entity_nbt([0, 64, 0], &format!("{{CustomName:{styled}}}")));
-            assert_eq!(game.world.block_name((0, 64, 0)), Some(&name));
+            assert_eq!(game.world.block_names.get(&(0, 64, 0)), Some(&name));
             assert!(chest.merge_data(game, compound(stick)).unwrap());
             assert_eq!(slot3(game), Some(3));
-            assert_eq!(game.world.block_name((0, 64, 0)), Some(&name));
+            assert_eq!(game.world.block_names.get(&(0, 64, 0)), Some(&name));
             assert_eq!(
                 chest.data(game).unwrap().get(&"CustomName".into()),
                 Some(&name)
@@ -1757,7 +1310,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn an_abort_puts_back_the_lock_and_the_loot_table_roll() {
         use super::super::native_entity_refs::tests::with_game;
         use mod_api::BlockUpdateFlags;
@@ -1808,7 +1361,7 @@ mod tests {
     /// `LevelWriteHost::set_block` in a level hook: the block entity goes with
     /// its block and comes with the new one, as the Host's write does.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn a_level_hook_set_block_replaces_whole_states_and_their_block_entities() {
         use super::super::mod_api_host::LevelTicks;
         use super::super::native_entity_refs::tests::with_game;
@@ -1822,7 +1375,7 @@ mod tests {
             flags: BlockUpdateFlags,
         ) -> bool {
             game.with_level(|_, level, ticks| {
-                LevelWriteHost::set_block(&mut LevelTicks::new(level, ticks), pos, state, flags)
+                LevelWriteHost::set_block(&mut LevelTicks { level, ticks }, pos, state, flags)
             })
         }
         with_game(|game| {

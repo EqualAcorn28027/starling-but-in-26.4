@@ -153,36 +153,6 @@ impl EntitiesRegistrar for PartRegistrar {
         self.attach(|p| &mut p.entities, kind, entity, part);
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    fn declare_entity_part_state(
-        &mut self,
-        entity: &str,
-        part: &'static str,
-        declaration: crate::PartStateDeclaration,
-    ) -> Result<(), crate::EntityPartStateError> {
-        // 🤖 Agent: one leaked id per declaration, once at startup, so a refusal can name the
-        // type in the `Copy` refusal it shares with block entities.
-        let kind: &'static str = Box::leak(entity.into());
-        match self.check_part_state(declaration) {
-            Ok(()) => {
-                self.entity_part_states.push(
-                    mod_vocab::__private::EntityPartStateDeclaration::new(
-                        self.mod_id.to_owned(),
-                        part,
-                        kind,
-                        declaration,
-                    ),
-                );
-                Ok(())
-            }
-            Err(reason) => {
-                let error = declaration.refused_on_entity(part, kind, reason);
-                self.refused.push(format!("{}: {error}", self.mod_id));
-                Err(error)
-            }
-        }
-    }
-
     fn provide_entity_capability(
         &mut self,
         name: &'static str,
@@ -190,97 +160,17 @@ impl EntitiesRegistrar for PartRegistrar {
         before_game: bool,
         provider: EntityProviderOf,
     ) {
-        let me = self.mod_id;
-        if !namespaced(name) {
-            self.refused.push(format!(
-                "{me} answered capability {name:?}, which is not a namespaced name"
-            ));
-            return;
-        }
-        let family = crate::EntityCapabilityFamily::from_id(kind);
-        if family.is_none() && !namespaced(kind) {
-            self.refused.push(format!(
-                "{me} answered {name} for {kind:?}, which is not a namespaced id"
-            ));
-            return;
-        }
-        let handler = mod_vocab::__private::parts_installation::entity_provider_handler(&provider);
-        let existing_mismatch = |parts: Option<&CapabilityPart<EntityProviderOf>>| {
-            let other = parts?;
-            (other.type_name != handler).then(|| format!("{} by {}", other.type_name, other.mod_id))
-        };
-        let other = existing_mismatch(
-            self.parts
-                .entity_capabilities
-                .get(name)
-                .and_then(|by_kind| by_kind.values().flatten().next()),
-        )
-        .or_else(|| {
-            existing_mismatch(
-                self.parts
-                    .entity_living_capabilities
-                    .get(name)
-                    .and_then(|list| list.first()),
-            )
-        })
-        .or_else(|| {
-            existing_mismatch(
-                self.parts
-                    .entity_all_capabilities
-                    .get(name)
-                    .and_then(|list| list.first()),
-            )
-        });
-        if let Some(other) = other {
-            self.refused.push(format!(
-                "capability {name} is answered with two handler types, {other} and {handler} by {me}",
-            ));
-            return;
-        }
-        let providers = match family {
-            Some(crate::EntityCapabilityFamily::Living) => self
-                .parts
-                .entity_living_capabilities
-                .entry(name)
-                .or_default(),
-            Some(crate::EntityCapabilityFamily::All) => {
-                self.parts.entity_all_capabilities.entry(name).or_default()
-            }
-            None => self
-                .parts
-                .entity_capabilities
-                .entry(name)
-                .or_default()
-                .entry(kind.into())
-                .or_default(),
-        };
-        self.registered += 1;
-        let order = self.registered;
-        let at = if before_game {
-            providers.partition_point(|part| part.before_game)
-        } else {
-            providers.len()
-        };
-        providers.insert(
-            at,
-            CapabilityPart {
-                mod_id: me,
-                mod_index: self.mod_index,
-                type_name: handler,
-                before_game,
-                order,
-                disabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                discovery: None,
-                provider,
+        self.capability(
+            |p| &mut p.entity_capabilities,
+            None,
+            name,
+            ProviderTarget::Id(kind),
+            before_game,
+            {
+                let handler =
+                    mod_vocab::__private::parts_installation::entity_provider_handler(&provider);
+                (provider, handler)
             },
         );
-    }
-
-    fn request_entity_tick_each(&mut self, entity: &str) {
-        self.entity_tick_each.push(Some(entity.into()));
-    }
-
-    fn request_entity_tick_each_entity(&mut self) {
-        self.entity_tick_each.push(None);
     }
 }

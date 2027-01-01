@@ -20,7 +20,7 @@ fn identity(game: &mut Game<'_>) -> Identity {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn cancel_action_undoes_real_game_listener_block_and_deferred_drop() {
     with_game(|game| {
         let identity = identity(game);
@@ -65,7 +65,7 @@ fn cancel_action_undoes_real_game_listener_block_and_deferred_drop() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn nested_real_game_commit_then_trap_rolls_back_next_placement_succeeds() {
     with_game(|game| {
         let identity = identity(game);
@@ -120,7 +120,7 @@ fn nested_real_game_commit_then_trap_rolls_back_next_placement_succeeds() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn outer_real_game_abort_undoes_applied_menu_block_cost_rng_and_drops() {
     with_game(|game| {
         let identity = identity(game);
@@ -170,7 +170,7 @@ fn outer_real_game_abort_undoes_applied_menu_block_cost_rng_and_drops() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn real_save_gate_and_save_all_refuse_action_savepoint() {
     with_game(|game| {
         let identity = identity(game);
@@ -199,83 +199,8 @@ fn real_save_gate_and_save_all_refuse_action_savepoint() {
     });
 }
 
-/// Row 7 of the special item renderer matrix (`docs/design/mod-api/resource-renderers.md`):
-/// saves are refused during an open action savepoint, even though rendering adds no persistent
-/// state, so a special item a mod's renderer draws inside one changes nothing: `save-all` is
-/// refused and nothing partial is persisted after the rollback.
 #[test]
-#[ignore = "daily"]
-fn a_save_is_refused_in_an_action_savepoint_a_special_item_is_drawn_in() {
-    crate::game::in_own_process(
-        "game::transactions::decision::game_tests::a_save_is_refused_in_an_action_savepoint_a_special_item_is_drawn_in",
-        a_save_is_refused_in_an_action_savepoint_a_special_item_is_drawn_in_isolated,
-    );
-}
-
-fn a_save_is_refused_in_an_action_savepoint_a_special_item_is_drawn_in_isolated() {
-    use crate::game::native_special_renderers::frame_tests::{
-        asked, draw_stick, install_special_stick,
-    };
-    /// Every file under `root`, by its path relative to `root`, with a hash of its contents;
-    /// a folder or file that can't be read fails the test.
-    fn persisted(root: &std::path::Path) -> Vec<(std::path::PathBuf, u64)> {
-        use std::hash::{Hash, Hasher};
-        let mut files = Vec::new();
-        let mut dirs = vec![root.to_path_buf()];
-        while let Some(dir) = dirs.pop() {
-            for entry in std::fs::read_dir(&dir).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    dirs.push(path);
-                } else {
-                    let mut hash = std::collections::hash_map::DefaultHasher::new();
-                    std::fs::read(&path).unwrap().hash(&mut hash);
-                    files.push((
-                        path.strip_prefix(root).unwrap().to_path_buf(),
-                        hash.finish(),
-                    ));
-                }
-            }
-        }
-        files.sort();
-        files
-    }
-    with_game(|game| {
-        install_special_stick(game);
-        let identity = identity(game);
-        // The world's folder, where a save would land: the fixture's world has none.
-        let folder = tempfile::tempdir().unwrap();
-        game.world_root = folder.path().to_path_buf();
-        let saved = persisted(folder.path());
-        let menu = Menu::new(tests::state());
-        let root = game.transaction_open();
-        let mut host = GameHost { game, identity };
-        assert_eq!(
-            run(
-                &mut host,
-                &menu,
-                |_, s| tests::placement(s),
-                |host| {
-                    draw_stick(host.game, 7);
-                    assert_eq!(asked(7), 1, "the stick wasn't drawn by its renderer");
-                    assert!(Game::admit_entity_save().is_err());
-                    assert_eq!(
-                        host.game.save_all_reply().translation_key(),
-                        Some("commands.save.failed")
-                    );
-                    Reply::Cancel
-                }
-            ),
-            Ok(Outcome::Canceled)
-        );
-        host.game.transaction_close(&root, false);
-        assert!(host.game.transactions.is_empty());
-        assert_eq!(persisted(folder.path()), saved);
-    });
-}
-
-#[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn only_root_commit_publishes_real_listener_and_plan_drops_in_order() {
     with_game(|game| {
         let identity = identity(game);
@@ -335,9 +260,10 @@ fn only_root_commit_publishes_real_listener_and_plan_drops_in_order() {
 
 // A decision abandoned by a listener unwind: the action savepoint closes, its
 // save-gate lease is released (saving is admitted again), and the deferred
-// drop is never published, even when the root commits.
+// drop is never published, even when the root commits. Like the others here,
+// run serially (--test-threads=1): the save gate is process-wide.
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn abandoned_token_releases_real_save_gate_and_publishes_nothing() {
     with_game(|game| {
         let identity = identity(game);

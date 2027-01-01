@@ -3,7 +3,10 @@
 //! nautilus a drowned with a trident sometimes rides.
 use super::Game;
 use horizon_client::actions::Action;
-use horizon_client::{items::ItemStack, mobs::nautilus};
+use horizon_client::{
+    items::ItemStack,
+    mobs::{Species, nautilus},
+};
 use horizon_core::random::RandomSource;
 
 impl Game<'_> {
@@ -20,8 +23,8 @@ impl Game<'_> {
         self.consume_held();
         if bucket && !self.creative {
             let water = ItemStack::new("minecraft:water_bucket", 1);
-            if self.held().is_none() {
-                *self.held_mut() = Some(water);
+            if self.inventory[self.selected].is_none() {
+                self.inventory[self.selected] = Some(water);
             } else if let Some(rest) = self.add_stack_to_inventory(water) {
                 let at = self.eye_position().unwrap_or([0.0; 3]);
                 self.spawn_item(rest, at, [0.0; 3], 40);
@@ -32,17 +35,6 @@ impl Game<'_> {
         let at = self.mobs[index].center();
         self.audio
             .play(&format!("minecraft:{sound}"), Some(at), 1.0, 1.0);
-    }
-    /// `AbstractNautilus.interact` (`super.interact` is `Mob.interact`): any
-    /// click on a nautilus, used or not, makes it persistent before its own
-    /// handling runs.
-    pub(super) fn nautilus_clicked(&mut self, id: Option<i32>) {
-        let Some(index) = id.and_then(|id| Self::named_entity(&self.mobs, id, |m| m.id)) else {
-            return;
-        };
-        if nautilus::is_nautilus(self.mobs[index].species()) {
-            self.mobs[index].persistent = true;
-        }
     }
     /// `AbstractNautilus.mobInteract`. Returns whether the click was used.
     pub(super) fn interact_nautilus(&mut self, index: usize, item: &str) -> bool {
@@ -131,81 +123,58 @@ impl Game<'_> {
             }
             // Equippable.equipOnInteract: a saddle or nautilus armour on a
             // tame adult.
-            let held = self.held().cloned();
             let m = &mut self.mobs[index];
             if item == "minecraft:saddle" && tame && !m.extra.saddled() {
+                let held = self.inventory[self.selected].clone();
                 m.set_saddle(held.map(|s| ItemStack { count: 1, ..s }));
                 let sound = nautilus::saddle_sound(m);
                 self.nautilus_sound(index, sound);
-                self.consume_held_for_transfer();
+                self.consume_held();
                 let id = self.mobs[index].id;
                 let pos = self.mobs[index].position;
                 self.mob_equip_event(id, [pos.x, pos.y, pos.z], true);
                 return true;
             }
-            let m = &self.mobs[index];
-            if tame
-                && m.extra.body_id().is_none()
-                && let Some(stack) = held
-                && horizon_client::item_sync::equip_on_interact(&stack, self.res.items())
-                && self.body_armor_fits(m.species(), &m.kind.id, &stack)
-            {
-                self.equip_mount_body(index, stack);
+            if item.ends_with("_nautilus_armor") && tame && m.extra.body_id().is_none() {
+                let held = self.inventory[self.selected].clone();
+                m.extra
+                    .set_body_stack(held.map(|s| ItemStack { count: 1, ..s }));
+                self.nautilus_sound(index, "item.armor.equip_nautilus");
+                self.consume_held();
+                let id = self.mobs[index].id;
+                let pos = self.mobs[index].position;
+                self.mob_equip_event(id, [pos.x, pos.y, pos.z], true);
                 return true;
             }
         }
         if tame && !food {
-            // doPlayerRide: `player.startRiding(this)`, which keeps the
-            // rider's view (`ServerPlayer.startRiding`'s `Relative.ROTATION`).
+            // doPlayerRide.
             let id = self.mobs[index].id;
-            let species = self.mobs[index].species();
-            if self.mount_passenger_count(id) >= Self::mount_capacity(species) {
-                return false;
-            }
             if !self.native_may_board(id) {
                 return true;
             }
             self.break_leash(id, true, false);
+            self.yaw = self.mobs[index].yaw;
             self.mount.reset_jump();
             self.start_riding(id);
             return true;
         }
-        // Animal.mobInteract: a tame adult fed at full health falls in love
-        // (a zombie nautilus too: `ZombieNautilus` overrides neither `isFood`
-        // nor `mobInteract`, and its brain simply has no make-love goal).
-        let m = &self.mobs[index];
-        if food && m.extra.age == 0 && m.extra.in_love <= 0 {
-            let Some((index, loved)) = self.animal_love_decision(index, true) else {
-                return true;
-            };
-            let cause = self.acting_player_uuid();
-            let m = &mut self.mobs[index];
-            let loved = loved && m.extra.tame;
+        // Animal.mobInteract: a tame adult fed falls in love (not a zombie).
+        let m = &mut self.mobs[index];
+        if food && m.species() == Species::Nautilus && m.extra.age == 0 && m.extra.in_love <= 0 {
+            m.extra.in_love = 600;
+            m.extra.love_player = true;
             let sound = nautilus::eat_sound(m);
             let id = m.id;
-            if loved {
-                m.extra.in_love = 600;
-                m.extra.love_player = true;
-                // Animal.setInLove: the feeder, saved as LoveCause.
-                m.extra.love_cause = Some(cause);
-                self.love_cause.insert(id, self.lan_acting);
-                let kind = self.mobs[index].kind.id.clone();
-                self.native_entity_enter_love_mode(id, &kind, self.lan_acting_uuid);
-            }
+            self.love_cause.insert(id, self.lan_acting);
+            let kind = self.mobs[index].kind.id.clone();
+            self.native_entity_enter_love_mode(id, &kind, self.lan_acting_uuid);
             self.use_nautilus_food(item);
-            if let Some(index) = self.feeding_animal_index(index, id) {
-                self.nautilus_sound(index, sound);
-                // Animal.setInLove: entity event 18.
-                if loved {
-                    self.mob_event_particles(id, 18);
-                }
-            }
+            self.nautilus_sound(index, sound);
+            // Animal.setInLove: entity event 18.
+            self.mob_event_particles(self.mobs[index].id, 18);
             return true;
         }
         false
     }
 }
-
-#[cfg(test)]
-#[path = "tests/nautili_tests.rs"]
-mod nautili_tests;

@@ -3,78 +3,35 @@ use super::*;
 
 /// [`client`], playing as `who` for this launch only (`play --account`).
 pub fn client_as(tag: &str, who: Option<&str>) -> Result<Command, String> {
-    Ok(client_as_with_recheck(tag, who)?.0)
-}
-
-/// [`client_as`] with the account to recheck once the game runs (its kept ownership answer
-/// started it, [`account::GameSession::recheck`]): the caller runs it only after the command
-/// spawned, so a start that never happens asks nothing.
-pub fn client_as_with_recheck(
-    tag: &str,
-    who: Option<&str>,
-) -> Result<(Command, Option<String>), String> {
     if let Some(error) = game_architecture_launch_error(tag) {
         return Err(error);
     }
-    let sign_in_step = PlayStepTimer::start("reading the sign-in");
+    play_step("reading the sign-in");
     let hint = |refused: String| format!("{refused} {}", crate::i18n::tr(SIGN_IN_HINT));
     let session = if crate::developer_offline::enabled(tag) && who.is_none() {
-        match crate::developer_offline::require_capability(tag) {
-            Ok(()) => {
-                sign_in_step.done_with("offline");
-                None
-            }
-            Err(e) => {
-                sign_in_step.failed(PlayStepFailure::Unavailable);
-                return Err(e);
-            }
-        }
+        crate::developer_offline::require_capability(tag)?;
+        None
     } else {
-        let session = match who {
+        Some(match who {
             None => account::session_for_game(&game_home()).map_err(|refused| {
-                let category = if refused.keyring.is_some() {
-                    PlayStepFailure::Keyring
-                } else {
-                    PlayStepFailure::Account
-                };
                 // A keyring that didn't answer isn't a missing sign-in (#12179).
-                let msg = match refused.keyring {
+                match refused.keyring {
                     Some(why) => why,
                     None => hint(refused.to_string()),
-                };
-                (category, msg)
+                }
             }),
-            Some(who) => account::session_for_game_as(&game_home(), who)
-                .map_err(|refused| (PlayStepFailure::Account, hint(refused))),
-        };
-        match session {
-            Ok(session) => {
-                sign_in_step.done();
-                Some(session)
-            }
-            Err((category, msg)) => {
-                sign_in_step.failed(category);
-                return Err(msg);
-            }
-        }
+            Some(who) => account::session_for_game_as(&game_home(), who).map_err(hint),
+        }?)
     };
-    let prepared_step = PlayStepTimer::start("checking prepared files");
     if let Err(e) = need_prepared(tag) {
-        prepared_step.failed(PlayStepFailure::Unavailable);
         account::discard_unread_sessions();
         return Err(e);
     }
-    prepared_step.done();
-    let assets_step = PlayStepTimer::start("checking the game's assets");
+    play_step("checking the game's assets");
     complete_assets(tag);
-    assets_step.done();
-    let index_step = PlayStepTimer::start("syncing the registry index");
     crate::browser::horizon::before_play(&game_home());
-    index_step.done();
     let mut cmd = client_command(tag);
-    let mut recheck = None;
     if let Some(session) = session {
-        recheck = session.recheck;
         if let Some(file) = session.file {
             cmd.arg("--session-file").arg(file);
         }
@@ -90,5 +47,5 @@ pub fn client_as_with_recheck(
         eprintln!("{}", crate::i18n::tr(crate::developer_offline::NOTICE));
     }
     append_game_args(&mut cmd);
-    Ok((cmd, recheck))
+    Ok(cmd)
 }

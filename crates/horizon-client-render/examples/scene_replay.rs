@@ -227,9 +227,10 @@ fn replay(window: Arc<Window>) -> Result<(), Box<dyn std::error::Error>> {
         Arc::new(Faces::colour([0, 0, 0, 255])),
         Some(prepared),
         None,
+        None,
         settings.graphics_api(),
         settings.translucent_batching,
-        (false, false),
+        false,
         // HDR off, as the replays draw.
         &horizon_client_render::graphics::Graphics::default(),
         Default::default(),
@@ -693,7 +694,6 @@ fn remesh(
                         shader_pack_lighting: false,
                         separate_ao: false,
                         shader_pack: false,
-                        looks: false,
                         assets,
                         render,
                         tables: &tables,
@@ -707,8 +707,6 @@ fn remesh(
                         translucent_layers: &[],
                         leaf_culling,
                         hidden_states: &[],
-                        part_tables: Default::default(),
-                        model_data: &[],
                     };
                     let mut scratch = MeshScratch::default();
                     let mut out = Vec::new();
@@ -871,7 +869,7 @@ fn decode(root: &NamedTag, registry: &BlockRegistry, biomes: &Biomes) -> Option<
             }
         }
         let section = Arc::make_mut(&mut chunk.sections[si]);
-        section.light = Light::from_slice(&data);
+        section.light = Light::Full(data);
         section.compact();
     }
     chunk.lit = true;

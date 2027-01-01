@@ -68,9 +68,8 @@ impl Game<'_> {
         }
         l.last_inputs = inputs;
     }
-    /// A sound the loom, stonecutter or cartography table menu played: the
-    /// result's once per tick (`lastSoundTime`), on `SoundSource.BLOCKS` as
-    /// the menus' `onTake` plays it.
+    /// A sound the loom or stonecutter menu played: the result's once per
+    /// tick (`lastSoundTime`).
     pub(super) fn station_sound(&mut self, sound: &str) {
         let ticks = self.ticks;
         let Some(s) = self.station.as_mut() else {
@@ -86,13 +85,7 @@ impl Game<'_> {
             f64::from(pos[1]) + 0.5,
             f64::from(pos[2]) + 0.5,
         ];
-        self.audio.play_on(
-            horizon_client::sound_engine::BLOCKS,
-            sound,
-            Some(at),
-            1.0,
-            1.0,
-        );
+        self.audio.play(sound, Some(at), 1.0, 1.0);
     }
     /// `LoomScreen.mouseClicked` on a pattern button: `clickMenuButton`, and
     /// the select sound when the menu took it.
@@ -105,7 +98,7 @@ impl Game<'_> {
         });
         if taken {
             self.audio
-                .play("minecraft:ui.loom.select_pattern", None, 0.25, 1.0);
+                .play("minecraft:ui.loom.select_pattern", None, 1.0, 1.0);
             self.remote_station_button(index as i32);
         }
         taken
@@ -164,8 +157,8 @@ impl Game<'_> {
         else {
             return;
         };
-        let (_, oy) = self.inventory_origin(&HudBatch::new(size, self.settings.gui_scale_inputs()));
-        let cursor_y = self.cursor.input().1;
+        let (_, oy) = self.inventory_origin(&self.interface_batch(size));
+        let cursor_y = self.cursor.1;
         let Some(l) = self.station.as_mut().map(|s| &mut s.loom) else {
             return;
         };
@@ -201,7 +194,7 @@ impl Game<'_> {
         base: &str,
         layers: &[BannerLayer],
     ) {
-        let banners = self.active_banners();
+        let banners = &self.stations().banners;
         let layers: Vec<(String, String)> = layers
             .iter()
             .map(|l| (banners.layer_texture(l), l.color.to_string()))
@@ -354,7 +347,7 @@ impl Game<'_> {
             dye: &dye,
             mouse: local,
         };
-        let draws = screen_layout::loom(&view, self.active_banners());
+        let draws = screen_layout::loom(&view, &self.stations().banners);
         self.paint_screen(batch, ox, oy, &draws, false)
     }
 }

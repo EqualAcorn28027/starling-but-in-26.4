@@ -74,7 +74,6 @@ impl Reader {
         Ok(PendingScreenshot {
             path: request.path.clone(),
             background: request.background,
-            no_replace: false,
             image: mod_api::ScreenshotImage::new(width, height, pixels),
             hdr,
         })
@@ -89,11 +88,6 @@ pub(super) struct Readbacks(
     #[cfg(test)] Vec<std::thread::JoinHandle<()>>,
 );
 impl Readbacks {
-    /// No readback is running or waiting to be polled.
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
     pub fn start(
         &mut self,
         reader: Reader,
@@ -156,7 +150,12 @@ mod tests {
     #[ignore = "daily"]
     fn a_background_save_writes_the_png_off_the_render_thread() {
         let _gpu = crate::gfx::test_gpu::lock();
-        let Some((_, device, queue)) = crate::gfx::test_gpu::optional_device() else {
+        let instance = crate::gfx::test_gpu::instance();
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+            return;
+        };
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&Default::default()))
+        else {
             return;
         };
         let dir = std::env::temp_dir().join(format!("horizon-shot-{}", std::process::id()));
@@ -237,7 +236,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         };
         assert_eq!(saved_path, path);
-        assert_eq!(result.map(|saved| saved.size), Ok([w, h]));
+        assert_eq!(result, Ok([w, h]));
         let decoder =
             png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&path).unwrap()));
         let mut reader = decoder.read_info().unwrap();

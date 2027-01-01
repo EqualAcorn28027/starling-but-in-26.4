@@ -2,7 +2,7 @@
 //! The development scene has no entities, block entities or world border.
 //! Entity-dependent rules use the defaults for players and the supported mobs.
 // The defining module of the collide entries: they delegate to each other and
-// the border tests exercise them directly; the `clippy.toml` ban (arismoko/horizon#2414)
+// the border tests exercise them directly; the `clippy.toml` ban (#2414)
 // targets their callers elsewhere, not this file.
 #![allow(clippy::disallowed_methods)]
 use crate::{Result, world::World};
@@ -53,9 +53,6 @@ pub struct PowderSnowSubject<'a> {
     /// A strider: lava sources hold it up (`canStandOnFluid`), on its
     /// `getLiquidCollisionShape`.
     pub lava_walker: bool,
-    /// Collide with the position context's entity class (none), so content shapes declared
-    /// for the living class do not apply: an armor stand without leather boots.
-    pub position_class: bool,
 }
 /// `Strider.getLiquidCollisionShape`: `Block.column(16.0, 0.0, 8.0)`.
 fn strider_liquid_shape() -> VoxelShape {
@@ -241,7 +238,7 @@ impl<'w> SceneCollisions<'w, '_> {
         self.resolve_with_context(bounds, movement, max_step, on_ground, self.context(bounds))
     }
     /// [`Self::resolve`], also stopped by the world border's walls when one is
-    /// given with the moving entity's x and z: `Entity.collectAllColliders` adds
+    /// given with the moving entity's x and z: `Entity.collectColliders` adds
     /// `WorldBorder.getCollisionShape` for any entity inside and close to it.
     pub fn resolve_in_border(
         self,
@@ -297,22 +294,14 @@ impl<'w> SceneCollisions<'w, '_> {
         )?)
     }
     fn context(&self, bounds: Aabb) -> CollisionContext<'w> {
-        Self::subject_context(self.subject, bounds.min_position().y)
-    }
-    /// The context a move with `subject` at feet height `y` collides in: a position context
-    /// without a subject, otherwise the subject's entity context.
-    pub fn subject_context(subject: Option<PowderSnowSubject<'w>>, y: f64) -> CollisionContext<'w> {
-        let Some(subject) = subject else {
+        let y = bounds.min_position().y;
+        let Some(subject) = self.subject else {
             return CollisionContext::position(y);
         };
         CollisionContext::for_entity(
             CollisionEntity {
                 identity: EntityIdentity(0),
-                kind: if subject.position_class {
-                    horizon_world::collision_context::EntityContextKind::None
-                } else {
-                    horizon_world::collision_context::EntityContextKind::Living
-                },
+                kind: horizon_world::collision_context::EntityContextKind::Living,
                 y,
                 descending: false,
                 main_hand: Some(subject.main_hand.unwrap_or(CollisionItem::EMPTY)),
@@ -331,6 +320,26 @@ impl<'w> SceneCollisions<'w, '_> {
             },
         )?)
     }
+}
+/// Whether a section of `chunk` may hold a block colliding outside its own
+/// cell: one of its palette's states may (the global palette always may).
+pub fn section_may_reach(
+    binding: &BlockCollisionRegistry<'_>,
+    chunk: &crate::chunk::Chunk,
+    section: i32,
+) -> bool {
+    // 26.4's container API: a section outside the column, or a global palette,
+    // may; otherwise any palette state whose collision reaches out does.
+    let blocks = usize::try_from(section - (chunk.min_y() >> 4))
+        .ok()
+        .and_then(|s| chunk.sections.get(s))
+        .map(|section| &section.blocks);
+    blocks.is_none_or(|blocks| {
+        blocks.is_global()
+            || blocks.maybe_has(|v| {
+                binding.reaches_out(horizon_world::registry::BlockStateId(v))
+            })
+    })
 }
 /// `noCollision(null, box)`: block collisions under the empty collision
 /// context, as entity-less queries such as spawn checks use.
@@ -626,24 +635,6 @@ impl DynamicCollisionWorld for SceneCollisions<'_, '_> {
             previous_progress: s.progress_old,
             progress: s.progress,
         }))
-    }
-    /// The collision its block entity published (`BlockEntityShapes`); None: nothing published.
-    fn block_entity_collision_shape(
-        &mut self,
-        _: BlockStateId,
-        [x, y, z]: [i32; 3],
-    ) -> io::Result<Option<VoxelShape>> {
-        Ok(published_collision(self.world, [x, y, z]))
-    }
-}
-/// The collision boxes the mod block entity at `position` published for its block; None when
-/// there is none, or it published nothing (its block's declared shape stands).
-pub fn published_collision(world: &World, [x, y, z]: [i32; 3]) -> Option<VoxelShape> {
-    match world.block_entities.get(&(x, y, z)) {
-        Some(crate::containers::BlockEntity::Mod(entity)) => {
-            entity.shapes().map(|s| s.collision_shape().clone())
-        }
-        _ => None,
     }
 }
 impl LiquidCollisionWorld for SceneCollisions<'_, '_> {

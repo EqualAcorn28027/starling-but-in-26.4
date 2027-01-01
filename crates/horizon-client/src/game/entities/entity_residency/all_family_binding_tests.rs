@@ -23,7 +23,7 @@ static VALUE: AttachmentType<i32> = AttachmentType {
 };
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn every_ordinary_resident_family_binds_its_actual_owned_slot() {
     with_game(|game| {
         let index = Arc::new(Mutex::new(AttachmentIndex::default()));
@@ -110,7 +110,7 @@ fn every_ordinary_resident_family_binds_its_actual_owned_slot() {
         game.lan_assign_ids();
         let id = game.dragon.as_ref().unwrap().id;
         bind(game, id, Kind::Dragon);
-        // arismoko/horizon#792: a general row joins its own family's list; the lookup is the
+        // #792: a general row joins its own family's list; the lookup is the
         // same table path every family takes.
         game.resident_entities
             .general
@@ -124,20 +124,11 @@ fn every_ordinary_resident_family_binds_its_actual_owned_slot() {
                 previous: horizon_core::geometry::Vec3::ZERO,
                 velocity: horizon_core::geometry::Vec3::ZERO,
                 rotation: [0.0, 0.0],
-                previous_rotation: [0.0, 0.0],
-                age: 0,
-                dimensions_override: None,
-                render_bounds_override: None,
                 fall_distance: 0.0,
                 payload_version: 1,
                 payload_bytes: Vec::new(),
-                custom_name: None,
-                custom_name_visible: false,
                 mount: None,
-                vehicle_order: 0,
-                boarding_cooldown: 0,
                 attachment_lifetime: Default::default(),
-                base: Default::default(),
             });
         bind(game, 4242, Kind::General);
         assert_eq!(maps.len(), 22);

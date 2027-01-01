@@ -211,7 +211,7 @@ impl Game<'_> {
         friends_screen::draw(
             batch,
             &self.gui.atlas,
-            self.cursor.pixel(),
+            self.cursor,
             &view,
             true,
             &mut |phase, batch| self.draw_screen_phase(batch, phase),
@@ -220,7 +220,7 @@ impl Game<'_> {
     pub(super) fn friends_screen_click(&mut self) {
         let view = self.friends_view();
         let Some(action) =
-            friends_screen::click(&self.gui.atlas, self.gui_size(), self.cursor.input(), &view)
+            friends_screen::click(&self.gui.atlas, self.gui_size(), self.cursor, &view)
         else {
             return;
         };

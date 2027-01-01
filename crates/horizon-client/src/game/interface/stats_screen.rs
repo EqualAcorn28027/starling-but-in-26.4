@@ -2,6 +2,7 @@
 //! the player's statistics, with the Done button.
 use super::{Game, Screen};
 use horizon_client::{hud::HudBatch, items::ItemStack, text::Text, ui};
+use std::fmt::Write as _;
 use winit::keyboard::KeyCode;
 
 /// `Stats.CUSTOM` in registration order with its formatter.
@@ -93,7 +94,6 @@ enum Format {
     Time,
 }
 fn two(v: f64) -> String {
-    // `DecimalFormat("########0.00")`: HALF_EVEN on the exact binary value, as `{:.2}` does.
     format!("{v:.2}")
 }
 /// `StatFormatter`.
@@ -140,7 +140,9 @@ fn format(f: Format, v: i32) -> String {
                 format!("{} min", two(min))
             } else {
                 // Java's double + " s".
-                format!("{} s", horizon_core::java_number::double_to_string(s))
+                let mut t = String::new();
+                let _ = write!(t, "{s:?}");
+                format!("{t} s")
             }
         }
     }
@@ -160,7 +162,12 @@ const COLUMNS: [(&str, &str); 6] = [
 fn item_rows(stats: &super::stats::Stats, block_item: impl Fn(&str) -> String) -> Vec<String> {
     let mut items: Vec<String> = Vec::new();
     for (ty, _) in COLUMNS {
-        for (k, v) in stats.type_map(&format!("minecraft:{ty}")).iter() {
+        for (k, v) in stats
+            .values
+            .get(&format!("minecraft:{ty}"))
+            .into_iter()
+            .flatten()
+        {
             let item = if ty == "mined" {
                 block_item(k)
             } else {
@@ -194,23 +201,6 @@ fn sort_rows(rows: &mut [String], order: i32, key: impl Fn(&str) -> (i32, usize)
     if order < 0 {
         rows.reverse();
     }
-}
-/// The rows for `present` mob ids in `registry` order; ids the registry lacks
-/// (a modded type) follow in their first-seen order.
-fn mobs_in_registry_order(registry: &[String], present: Vec<String>) -> Vec<String> {
-    let set: std::collections::HashSet<&str> = present.iter().map(String::as_str).collect();
-    let mut rows: Vec<String> = registry
-        .iter()
-        .filter(|id| set.contains(id.as_str()))
-        .cloned()
-        .collect();
-    let known: std::collections::HashSet<&str> = registry.iter().map(String::as_str).collect();
-    for id in present {
-        if !known.contains(id.as_str()) && !rows.contains(&id) {
-            rows.push(id);
-        }
-    }
-    rows
 }
 #[derive(Default)]
 pub(super) struct StatsUi {
@@ -294,12 +284,6 @@ const TAB_H: f32 = 24.0;
 const FOOTER: f32 = 33.0;
 impl Game<'_> {
     pub(super) fn open_stats(&mut self) {
-        self.open_stats_inner(false);
-    }
-    pub(super) fn open_stats_direct(&mut self) {
-        self.open_stats_inner(true);
-    }
-    fn open_stats_inner(&mut self, direct: bool) {
         self.load_stats();
         // StatsScreen.init: a server's client asks for its statistics.
         if self.remote.is_some() {
@@ -308,12 +292,7 @@ impl Game<'_> {
             ));
         }
         self.stats_ui = StatsUi::default();
-        if direct {
-            self.apply_screen_with_mod_book(Screen::Stats, None);
-            self.capture(false);
-        } else {
-            self.set_screen(Screen::Stats);
-        }
+        self.set_screen(Screen::Stats);
     }
     /// The list's scrollbar column (right of the 280 pixel list) and the
     /// pixels it scrolls.
@@ -373,26 +352,18 @@ impl Game<'_> {
             Some(self.res.facts().get(state).name.to_string())
         })
     }
-    /// `MobsStatisticsList.<init>`: `BuiltInRegistries.ENTITY_TYPE` in registry
-    /// (network id) order, the types killed or killing the player.
     fn stat_mobs(&self) -> Vec<String> {
-        let counted = |ty: &str| {
-            self.stats
-                .type_map(&format!("minecraft:{ty}"))
-                .iter()
-                .filter(|(_, v)| **v > 0)
-                .map(|(k, _)| k.clone())
-                .collect::<Vec<_>>()
-        };
-        let present: Vec<String> = ["killed", "killed_by"]
-            .into_iter()
-            .flat_map(counted)
-            .collect();
-        let registry = super::remote::builtin_registries(&self.options.resources);
-        let order = registry
-            .as_deref()
-            .and_then(|b| b.get("minecraft:entity_type"));
-        mobs_in_registry_order(order.map_or(&[], |ids| &ids.names), present)
+        let mut mobs: Vec<String> = Vec::new();
+        for ty in ["killed", "killed_by"] {
+            if let Some(m) = self.stats.values.get(&format!("minecraft:{ty}")) {
+                for (k, v) in m {
+                    if *v > 0 && !mobs.contains(k) {
+                        mobs.push(k.clone());
+                    }
+                }
+            }
+        }
+        mobs
     }
     /// `MobRow`: the mob's name, its kills and killed-by lines, and their
     /// colours (grey when none).
@@ -429,7 +400,6 @@ impl Game<'_> {
         (name, k, b, colors)
     }
     pub(super) fn draw_stats(&mut self, batch: &mut HudBatch) {
-        let cursor = self.cursor.pixel();
         horizon_client::widgets::begin_screen(|| {
             horizon_client::widgets::ScreenInfo::new(
                 "stats",
@@ -455,8 +425,8 @@ impl Game<'_> {
                 row.hint = Some(String::new());
                 row
             };
-            let hovered =
-                (0..TABS.len()).find(|&i| ui::hovered(cursor, x0 + tw * i as f32, 0.0, tw, TAB_H));
+            let hovered = (0..TABS.len())
+                .find(|&i| ui::hovered(self.cursor, x0 + tw * i as f32, 0.0, tw, TAB_H));
             Narratable::new(
                 What::List {
                     kind: ListKind::Tabs,
@@ -479,7 +449,7 @@ impl Game<'_> {
                     horizon_client::widgets::Kind::Tab(selected),
                 );
             }
-            let hover = ui::hovered(cursor, x, 0.0, tw, TAB_H);
+            let hover = ui::hovered(self.cursor, x, 0.0, tw, TAB_H);
             if hover && !active {
                 tab_tip = true;
             }
@@ -513,7 +483,7 @@ impl Game<'_> {
         let visible = |y: f32| y >= top && y + row_h <= bottom;
         // The list's row under the mouse (`getHovered`).
         let hovered_row = {
-            let (cx, cy) = cursor;
+            let (cx, cy) = self.cursor;
             let i = ((cy - (top + 4.0) + scroll) / row_h).floor();
             let inside = cy >= top && cy < bottom && cx >= left && cx < left + 280.0;
             (inside && i >= 0.0 && (i as usize) < rows).then_some(i as usize)
@@ -591,7 +561,7 @@ impl Game<'_> {
                 if visible(y) {
                     for (c, (ty, sprite)) in COLUMNS.iter().enumerate() {
                         let x = left + 75.0 + 40.0 * c as f32 - 18.0;
-                        let hover = ui::hovered(cursor, x, y + 1.0, 18.0, 18.0);
+                        let hover = ui::hovered(self.cursor, x, y + 1.0, 18.0, 18.0);
                         // StatSortButton: an ImageButton named by its stat
                         // type, which is its tooltip too.
                         horizon_client::widgets::narratable(|| {
@@ -632,7 +602,7 @@ impl Game<'_> {
                     let stack = ItemStack::new(item, 1);
                     // ItemRowWidget, an ItemDisplayWidget: "Item: <name>".
                     horizon_client::widgets::narratable(|| {
-                        let name = self.stack_hover_name(&stack);
+                        let name = horizon_client::stations::hover_name(&self.pack.names, &stack);
                         horizon_client::widgets::Narratable::text(
                             tr("narration.item", &[&name]),
                             [left + 1.0, y + 1.0, 18.0, 18.0],
@@ -649,7 +619,7 @@ impl Game<'_> {
                     );
                     self.draw_item(batch, &stack, left + 2.0, y + 2.0);
                     // `ItemRowWidget.extractTooltip`: the item's tooltip at the slot's corner.
-                    if ui::hovered(cursor, left + 1.0, y + 1.0, 18.0, 18.0) {
+                    if ui::hovered(self.cursor, left + 1.0, y + 1.0, 18.0, 18.0) {
                         tip = Some((stack.clone(), left + 19.0, y + 19.0));
                     }
                     let atlas = &self.gui.atlas;
@@ -711,13 +681,13 @@ impl Game<'_> {
             let atlas = &self.gui.atlas;
             let tip = Text::translate("gui.stats.none_found", &[]);
             // Tooltip.splitTooltip: font.split(message, 170).
-            ui::tooltip(batch, atlas, &atlas.font.split(&tip, 170.0), cursor);
+            ui::tooltip(batch, atlas, &atlas.font.split(&tip, 170.0), self.cursor);
         }
     }
     fn draw_stats_footer(&self, batch: &mut HudBatch, w: f32, h: f32) {
         let atlas = &self.gui.atlas;
         let (bx, by) = ((w / 2.0 - 100.0).floor(), h - FOOTER + 6.0);
-        let hover = ui::hovered(self.cursor.pixel(), bx, by, 200.0, 20.0);
+        let hover = ui::hovered(self.cursor, bx, by, 200.0, 20.0);
         ui::action_button(
             batch,
             atlas,
@@ -746,16 +716,15 @@ impl Game<'_> {
         }
     }
     pub(super) fn stats_click(&mut self, size: [u32; 2]) {
-        let cursor = self.cursor.input();
         // A press on the scrollbar holds it and clicks nothing else.
         if self.stats_press_scrollbar(size) {
             return;
         }
-        let b = HudBatch::new(size, self.settings.gui_scale_inputs());
+        let b = self.interface_batch(size);
         let (w, h) = (b.width, b.height);
         let (x0, tw) = tabs(w);
         for i in 0..3 {
-            if ui::hovered(cursor, x0 + tw * i as f32, 0.0, tw, TAB_H)
+            if ui::hovered(self.cursor, x0 + tw * i as f32, 0.0, tw, TAB_H)
                 && self.stats_ui.tab != i
                 && self.stats_tab_active(i)
             {
@@ -767,7 +736,7 @@ impl Game<'_> {
             }
         }
         if ui::hovered(
-            cursor,
+            self.cursor,
             (w / 2.0 - 100.0).floor(),
             h - FOOTER + 6.0,
             200.0,
@@ -783,7 +752,7 @@ impl Game<'_> {
             let y = TAB_H + 4.0 - self.stats_ui.scroll.amount;
             for c in 0..COLUMNS.len() {
                 let x = left + 75.0 + 40.0 * c as f32 - 18.0;
-                if ui::hovered(cursor, x, y + 1.0, 18.0, 18.0) {
+                if ui::hovered(self.cursor, x, y + 1.0, 18.0, 18.0) {
                     // sortByColumn: descending, ascending, off.
                     self.stats_ui.sort = match self.stats_ui.sort {
                         Some((sc, -1)) if sc == c => Some((c, 1)),
@@ -807,16 +776,12 @@ impl Game<'_> {
     /// A press on the statistics list's scrollbar holds it
     /// (`AbstractSelectionList.updateScrolling`).
     pub(super) fn stats_press_scrollbar(&mut self, size: [u32; 2]) -> bool {
-        let b = HudBatch::new(size, self.settings.gui_scale_inputs());
+        let b = self.interface_batch(size);
         let (w, h) = (b.width, b.height);
         let content = self.stats_content();
-        self.stats_ui.scroll.press(
-            self.cursor.input(),
-            Self::stats_bar(w),
-            TAB_H,
-            h - FOOTER,
-            content,
-        )
+        self.stats_ui
+            .scroll
+            .press(self.cursor, Self::stats_bar(w), TAB_H, h - FOOTER, content)
     }
     /// The pointer moved while the scrollbar is held.
     pub(super) fn stats_drag(&mut self) {
@@ -827,7 +792,7 @@ impl Game<'_> {
         let content = self.stats_content();
         self.stats_ui
             .scroll
-            .drag(self.cursor.input().1, TAB_H, h - FOOTER, content);
+            .drag(self.cursor.1, TAB_H, h - FOOTER, content);
     }
     /// The button came up: the scrollbar lets go.
     pub(super) fn stats_release(&mut self) {
@@ -839,39 +804,6 @@ impl Game<'_> {
 mod tests {
     use super::*;
     use winit::keyboard::KeyCode::{Digit0, Digit1, Digit2, Digit3, Numpad8, Tab};
-
-    /// Registry (network id) order, not alphabetical: a killed-by-only mob
-    /// earlier in the registry precedes a killed-only one later; unknown ids
-    /// follow.
-    #[test]
-    fn mob_rows_follow_registry_order() {
-        let reg: Vec<String> = [
-            "minecraft:enderman",
-            "minecraft:ender_dragon",
-            "minecraft:zombie",
-        ]
-        .map(String::from)
-        .to_vec();
-        let present = [
-            "minecraft:zombie",
-            "minecraft:mod_b",
-            "minecraft:ender_dragon",
-            "minecraft:enderman",
-            "minecraft:mod_a",
-        ]
-        .map(String::from)
-        .to_vec();
-        assert_eq!(
-            mobs_in_registry_order(&reg, present),
-            [
-                "minecraft:enderman",
-                "minecraft:ender_dragon",
-                "minecraft:zombie",
-                "minecraft:mod_b",
-                "minecraft:mod_a"
-            ]
-        );
-    }
 
     /// `ItemStatisticsList`: a mined block's row is its item (`Block.asItem`),
     /// air dropped, and a `BlockItem`'s Mined column reads its block's count.
@@ -1007,13 +939,5 @@ mod tests {
         assert!(ui.key(Tab, true, false, [true, true, true]));
         assert_eq!(ui.tab, 1);
         assert_eq!(ui.scroll.amount, 0.0);
-    }
-
-    /// `StatFormatter`'s seconds are Java's `double + " s"`; its decimals are
-    /// `DecimalFormat` on the binary value, so `1.005 km` (just below the midpoint) is `"1.00 km"`.
-    #[test]
-    fn stat_formatter_matches_java_number_text() {
-        assert_eq!(format(Format::Distance, 100_500), "1.00 km");
-        assert_eq!(format(Format::Time, 20), "1.0 s");
     }
 }

@@ -87,7 +87,6 @@ fn game<'a>(resources: &'a mut Option<std::sync::Arc<crate::game::Resources>>) -
             max_players: 2,
             integrated: false,
             levels: Default::default(),
-            level_seeds: Default::default(),
         },
     )
     .unwrap();
@@ -170,7 +169,7 @@ fn targets_guest(game: &mut Game<'_>, ticks: usize) -> bool {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_golem_targets_the_guest_its_villager_hates() {
     let mut resources = None;
     let mut game = game(&mut resources);
@@ -182,7 +181,7 @@ fn a_golem_targets_the_guest_its_villager_hates() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_golem_leaves_a_guest_at_minus_95_alone() {
     let mut resources = None;
     let mut game = game(&mut resources);
@@ -191,7 +190,7 @@ fn a_golem_leaves_a_guest_at_minus_95_alone() {
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn control_with_the_guest_as_the_level_player_the_golem_targets_it() {
     // The same scene, the mobs' reputation snapshot keyed by the guest: the
     // goal itself works, only the identity it reads differs.
@@ -206,7 +205,7 @@ fn control_with_the_guest_as_the_level_player_the_golem_targets_it() {
 // host, UUID 1) is hated and the selected guest is not: no defence. Then the
 // host is the nearest player: its own gossip makes it the target.
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn control_a_hated_host_does_not_turn_the_golem_on_the_selected_guest() {
     let mut resources = None;
     let mut game = game(&mut resources);

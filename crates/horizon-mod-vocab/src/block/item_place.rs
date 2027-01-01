@@ -139,16 +139,6 @@ pub enum ItemPlace {
         /// The place the player reaches.
         inner: Box<ItemPlace>,
     },
-    /// A stack outside the world whose item may change: a private two-slot copy, as
-    /// `DispenseFluidContainer` runs a dispensed container, so an empty bucket can become a
-    /// full one. [`ItemsServerHost::scratch_slots`](crate::prelude::ItemsServerHost::scratch_slots)
-    /// makes one in a transaction with the stack in its first slot, and
-    /// [`scratch_take_slots`](crate::prelude::ItemsServerHost::scratch_take_slots) takes both
-    /// slots back out. Reads and extracts are the first slot's; an insert fills the first slot
-    /// where it is empty or holds the same item and components, and what doesn't fit goes to
-    /// the second (`forHandlerIndex`), as a changed item split off a stack does. It lives and
-    /// aborts as a [`Scratch`](Self::Scratch) stack does.
-    ScratchSlots(u64),
 }
 
 impl Clone for ItemPlace {
@@ -231,7 +221,6 @@ impl Clone for ItemPlace {
                     };
                 }
                 Self::Scratch(id) => break Self::Scratch(*id),
-                Self::ScratchSlots(id) => break Self::ScratchSlots(*id),
             }
         };
         for link in links.into_iter().rev() {
@@ -323,21 +312,6 @@ impl<T: ?Sized + 'static> ItemCapabilityKey<T> {
             default: None,
             handler: PhantomData,
         }
-    }
-
-    /// Whether an enabled mod's part, or the game's own provider by item type, answers this
-    /// capability for `item`: what a menu slot's rule asks (`menu_slot_rules`, on the server and
-    /// on the client alike) when it needs no place, stack or transaction, as NeoForge's
-    /// `ItemCapability` registration is by item. It answers for the type: a provider may still
-    /// give nothing for one stack. A game default that reads the stack itself ([`ITEM_ITEMS`]'s
-    /// container slots) is not counted.
-    pub fn covers(&self, host: &dyn crate::Host, item: crate::ItemKey) -> bool {
-        host.capability_providers()
-            .item_provider(self.name, item, &mut 0)
-            .is_some()
-            || crate::content::registry_keys::item_id(item).is_some_and(|id| {
-                crate::parts::installation::builtin_item_capability_registered(self.name, id)
-            })
     }
 }
 
@@ -530,35 +504,6 @@ impl ItemPlace {
         self.stack(host).map_or(0, |stack| stack.count())
     }
 
-    /// Canonical backing-slot identity for this place when it names a block-entity container
-    /// slot: [`Self::BlockEntity`] asks its [`ITEMS`] handler's
-    /// [`ResourceHandler::backing`](crate::ResourceHandler::backing), [`Self::MenuSlot`] maps
-    /// [`MenuSlotBacking::BlockEntity`], [`Self::Strict`] and [`Self::OneByOne`] unwrap, and
-    /// every other place returns `None`.
-    pub fn backing(&self, host: &mut dyn ServerHost) -> Option<crate::StorageSlot> {
-        let mut place = self;
-        while let ItemPlace::Strict(inner) | ItemPlace::OneByOne(inner) = place {
-            place = inner;
-        }
-        match place {
-            ItemPlace::BlockEntity {
-                level,
-                pos,
-                side,
-                slot,
-            } => level
-                .capability(host, &ITEMS, *pos, *side)?
-                .backing(host, *slot),
-            ItemPlace::MenuSlot { menu, slot } => match menu.slot_backing(host, *slot)? {
-                MenuSlotBacking::BlockEntity { level, pos, slot } => {
-                    Some(crate::StorageSlot::new(level, pos, slot))
-                }
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
     /// Puts up to `amount` of `resource` here, in transaction `tx`: how much went
     /// (`ItemAccess.insert`). What doesn't stack with what is here, or doesn't fit, goes where
     /// vanilla puts an item split off it: a player's into their inventory, else dropped at the
@@ -566,8 +511,7 @@ impl ItemPlace {
     /// none, as `forInfiniteMaterials`); an item entity's dropped beside it at the root commit; a
     /// block entity's, an entity's or an item's slot's into that container's other slots
     /// (`forHandlerIndex`, refused instead around [`Strict`](Self::Strict)); a mod's place's
-    /// where its [`PlaceProvider`] puts it; a [`Scratch`](Self::Scratch) stack's nowhere; a
-    /// [`ScratchSlots`](Self::ScratchSlots) stack's into its second slot.
+    /// where its [`PlaceProvider`] puts it; a [`Scratch`](Self::Scratch) stack's nowhere.
     pub fn insert(
         &self,
         host: &mut dyn ServerHost,
@@ -619,10 +563,7 @@ impl ItemPlace {
 
     /// Edit the whole stack here, keeping its item and count. Unlike exchanging one,
     /// this changes every item in the slot together, without splitting off a copy.
-    /// For live worn or held stacks (`Equipment`, `PlayerHand`, `PlayerSlot`), updates only
-    /// the changed components of the live stack in place without re-equipping it (no equip
-    /// sound, game event or attribute re-application).
-    /// A missing stack, changed item/count or refused write returns false without
+    /// A missing stack, changed item/count or refused exchange returns false without
     /// changing the place. Successful writes are journaled in `tx` like [`Self::exchange`].
     pub fn edit(
         &self,
@@ -639,37 +580,7 @@ impl ItemPlace {
         if stack.item() != item || stack.count() != count {
             return false;
         }
-        let resource = ItemResource::of(&stack);
-        if let Some(target) = self.in_place_edit_target() {
-            let edited = host.transaction(|host, tx| {
-                if backend_mut_of(host)
-                    .and_then(|backend| backend.game_edit(target, &resource, tx).ok())
-                    == Some(true)
-                {
-                    Ok(())
-                } else {
-                    Err(())
-                }
-            });
-            return edited.is_ok();
-        }
-        self.exchange(host, tx, &resource, count) == count
-    }
-
-    /// Unwraps `Strict` wrappers to check if this place is a live worn/held slot that supports
-    /// in-place component edits without re-equipping.
-    fn in_place_edit_target(&self) -> Option<&ItemPlace> {
-        let mut place = self;
-        while let ItemPlace::Strict(inner) = place {
-            place = inner;
-        }
-        matches!(
-            place,
-            ItemPlace::Equipment { .. }
-                | ItemPlace::PlayerHand { .. }
-                | ItemPlace::PlayerSlot { .. }
-        )
-        .then_some(place)
+        self.exchange(host, tx, &ItemResource::of(&stack), count) == count
     }
 
     /// `insert` or `extract`: the wrappers undone, outermost first, in a loop rather than by
@@ -967,47 +878,3 @@ impl ItemPlace {
 #[cfg(test)]
 #[path = "item_place_wrapper_tests.rs"]
 mod wrapper_tests;
-
-#[cfg(all(test, feature = "testing"))]
-mod edit_in_place_tests {
-    use super::*;
-    use crate::prelude::ItemsHost;
-    use crate::testing::FakeHost;
-
-    #[test]
-    fn item_place_edit_updates_held_stack_in_place_and_rolls_back_on_abort() {
-        let mut host = FakeHost::new();
-        let sword_id = crate::Identifier::parse("minecraft:diamond_sword").unwrap();
-        host.registries.resolve_items([sword_id.clone()]).unwrap();
-        let sword = ItemStack::new(host.item_key(&sword_id).unwrap(), 1).unwrap();
-        let player = host.join(42, 1);
-        player.slots.insert(0, sword.clone());
-        let hand = ItemPlace::PlayerHand {
-            player: 42,
-            hand: Hand::Main,
-        };
-        let mut damaged = sword.clone();
-        damaged.set_damage(10);
-
-        // Aborting the transaction rolls back the in-place edit.
-        let aborted: Result<(), ()> = host.transaction(|host, tx| {
-            assert!(hand.edit(host, tx, |stack| {
-                stack.set_damage(10);
-            }));
-            assert_eq!(hand.stack(host), Some(damaged.clone()));
-            Err(())
-        });
-        assert_eq!(aborted, Err(()));
-        assert_eq!(hand.stack(&mut host), Some(sword.clone()));
-
-        // Committing keeps the edited component in place.
-        let committed: Result<(), ()> = host.transaction(|host, tx| {
-            assert!(hand.edit(host, tx, |stack| {
-                stack.set_damage(10);
-            }));
-            Ok(())
-        });
-        assert_eq!(committed, Ok(()));
-        assert_eq!(hand.stack(&mut host), Some(damaged));
-    }
-}

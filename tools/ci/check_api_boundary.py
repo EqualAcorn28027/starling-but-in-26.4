@@ -21,8 +21,7 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[2]
 ENGINE = {
     "horizon_world", "horizon_client", "horizon_client_lib",
-    "horizon_client_core", "horizon_client_render", "horizon_client_gameplay",
-    "horizon_gameplay", "horizon_items",
+    "horizon_client_core", "horizon_client_render", "horizon_items",
     "horizon_assets", "horizon_mod_package", "horizon_mods", "horizon_core",
 }
 # Shared Minecraft vocabulary: plain, engine-independent values, parity RNG,
@@ -285,6 +284,15 @@ def check(crate: Path):
     return findings
 
 
+def vocab_output(path: Path) -> bool:
+    """Whether `path` is in horizon-mod-vocab's build script output: `build/horizon-mod-vocab-<hash>/out`, or
+    `build/horizon-mod-vocab/<hash>/out` in the layout newer Cargo writes (Starling: its `checks` builds with
+    `+stable`, which found none in the old layout's place)."""
+    build = path.parent.parent
+    return bool(re.fullmatch(r"horizon-mod-vocab-[0-9a-f]+", build.name)) or (
+        bool(re.fullmatch(r"[0-9a-f]+", build.name)) and build.parent.name == "horizon-mod-vocab")
+
+
 def generated_findings(target: Path):
     """Scan the freshest vocabulary build output, never a fixture crate or stale profile.
 
@@ -292,8 +300,7 @@ def generated_findings(target: Path):
     from generation. Checking only the catalog would miss those public types.
     Cargo must run first; callers may not silently skip missing build output.
     """
-    candidates = [p for p in target.rglob("mod_api_generated.rs")
-                  if re.fullmatch(r"horizon-mod-vocab-[0-9a-f]+", p.parent.parent.name)]
+    candidates = [p for p in target.rglob("mod_api_generated.rs") if vocab_output(p)]
     if not candidates:
         return [Finding(str(target), 1, "missing-generated", "build horizon-mod-vocab before the full boundary audit")]
     newest = max(candidates, key=lambda p: p.stat().st_mtime_ns)
@@ -311,8 +318,6 @@ NEGATIVE = '''
 use horizon_items::items::ItemStack as Borrowed;
 pub use horizon_world::fluid::FluidState as Innocent;
 pub use horizon_client_core::text::*;
-pub use horizon_gameplay::combat::Damage;
-pub fn client_hook() -> horizon_client_gameplay::hud::State { todo!() }
 pub fn stack() -> Borrowed { todo!() }
 pub fn json() -> serde_json::Value { todo!() }
 pub mod __private { pub use horizon_world::fluid::FluidState; }
@@ -325,22 +330,11 @@ def negative_control():
     with tempfile.TemporaryDirectory() as directory:
         crate = Path(directory)
         (crate / "src/exports").mkdir(parents=True)
-        (crate / "Cargo.toml").write_text(
-            '[dependencies]\n'
-            'renamed = { package = "horizon-world", version = "1" }\n'
-            '[dev-dependencies]\n'
-            'horizon-gameplay = "1"\n'
-            '[build-dependencies]\n'
-            'client_gameplay = { package = "horizon-client-gameplay", version = "1" }\n'
-        )
+        (crate / "Cargo.toml").write_text('[dependencies]\nrenamed = { package = "horizon-world", version = "1" }\n')
         (crate / "src/exports/probe.rs").write_text(NEGATIVE)
         found = check(crate)
         required = {"engine-dependency", "engine-type", "json-signature", "private-export"}
-        return (
-            required <= {f.rule for f in found}
-            and sum(f.rule == "engine-dependency" for f in found) == 3
-            and sum(f.rule == "engine-type" for f in found) == 5
-        )
+        return required <= {f.rule for f in found} and sum(f.rule == "engine-type" for f in found) == 3
 
 
 def main():

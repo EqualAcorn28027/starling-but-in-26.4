@@ -12,30 +12,6 @@ use std::sync::atomic::AtomicUsize;
 mod prepared;
 pub use prepared::PreparedSlots;
 
-/// Calls the game's method through its own import, `name` (`owner::method#signature`), so the
-/// game links it by name and refuses a mod whose call it changed or removed. A native build of
-/// the guest has no imports: its test transport takes the game's `id` instead.
-macro_rules! host_import {
-    ($name:literal, $id:expr, $args:expr) => {{
-        #[cfg(target_arch = "wasm32")]
-        let reply = {
-            #[link(wasm_import_module = "horizon")]
-            unsafe extern "C" {
-                #[link_name = $name]
-                fn import(input: *const u8, len: u32, out: *mut u8, cap: u32) -> u32;
-            }
-            // SAFETY: the game reads `len` bytes at `input` and writes at most `cap` at `out`.
-            $crate::wire::guest::host_via(
-                |input, len, out, cap| unsafe { import(input, len, out, cap) },
-                $args,
-            )
-        };
-        #[cfg(not(target_arch = "wasm32"))]
-        let reply = $crate::wire::guest::host($id, $args);
-        reply
-    }};
-}
-
 mod generated {
     #![allow(clippy::all, unused, dead_code, non_snake_case)]
     use crate::__private::game::{BackendMutRefOf, BackendRefOf, ClientBackendMutRefOf};
@@ -44,46 +20,15 @@ mod generated {
 }
 pub use generated::{Guest, hook, hook_name};
 
-#[cfg(target_arch = "wasm32")]
 unsafe extern "Rust" {
     /// The mod's hooks, defined by `#[mod_api::horizon_mod]` in the mod's crate.
     safe fn __horizon_mod_hooks() -> Box<dyn crate::Hooks>;
 }
 
 /// The mod's hooks, made once.
-#[cfg(target_arch = "wasm32")]
 fn hooks() -> &'static dyn crate::Hooks {
     static HOOKS: std::sync::OnceLock<Box<dyn crate::Hooks>> = std::sync::OnceLock::new();
     &**HOOKS.get_or_init(__horizon_mod_hooks)
-}
-
-#[cfg(all(not(target_arch = "wasm32"), feature = "testing"))]
-static TEST_HOOKS: std::sync::OnceLock<&'static dyn crate::Hooks> = std::sync::OnceLock::new();
-
-/// Installs the process-wide fixture before the native loopback calls into the guest.
-#[doc(hidden)]
-#[cfg(all(not(target_arch = "wasm32"), feature = "testing"))]
-pub fn set_test_hooks(hooks: &'static dyn crate::Hooks) {
-    assert!(
-        TEST_HOOKS.set(hooks).is_ok(),
-        "guest test hooks already set"
-    );
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn hooks() -> &'static dyn crate::Hooks {
-    struct Empty;
-    impl crate::Hooks for Empty {
-        fn subscribed(&self) -> &'static [Option<crate::HookId>] {
-            &[]
-        }
-    }
-
-    #[cfg(feature = "testing")]
-    if let Some(hooks) = TEST_HOOKS.get() {
-        return *hooks;
-    }
-    &Empty
 }
 
 /// What one call of the mod needs: where its borrowed returns live, until it returns.
@@ -240,20 +185,20 @@ thread_local! {
 /// Words in the group's shared state: the std member exports this array as `horizon_group_state`,
 /// zeroed, for every mod of the group to read (one memory, one std, one state). A new word is taken
 /// from the end of this list; the array's length is part of the ABI.
-const GROUP_WORDS: usize = crate::wire::GROUP_WORDS;
+const GROUP_WORDS: usize = 32;
 #[cfg(any(target_arch = "wasm32", test))]
-const WORD_HANDLERS: usize = crate::wire::GROUP_WORD_HANDLERS;
-const WORD_BUDGET: usize = crate::wire::GROUP_WORD_BUDGET;
+const WORD_HANDLERS: usize = 0;
+const WORD_BUDGET: usize = 1;
 /// Non-zero while the group's eviction callbacks run, so an allocation that fails inside one fails.
-const WORD_EVICTING: usize = crate::wire::GROUP_WORD_EVICTING;
+const WORD_EVICTING: usize = 2;
 /// The first of the group's eviction slots: each holds a function-table index (the table is the
 /// group's, so an index a member registered is callable by any member), or zero when free.
-const WORD_EVICT: usize = crate::wire::GROUP_WORD_EVICT;
+const WORD_EVICT: usize = 3;
 /// How many eviction callbacks a group can register.
 pub const EVICTORS: usize = GROUP_WORDS - WORD_EVICT;
 
 /// What the mods of one group may hold at once in caches the host asked them to keep, in bytes.
-pub const GROUP_BUDGET_BYTES: usize = crate::wire::GROUP_BUDGET_BYTES;
+pub const GROUP_BUDGET_BYTES: usize = 256 << 20;
 
 #[cfg(target_arch = "wasm32")]
 unsafe extern "C" {
@@ -428,12 +373,7 @@ fn with_handlers<R>(f: impl FnOnce(&Handlers) -> R) -> R {
 
 /// One exact static reply ID decoded by this instance, or the reserved no-ID marker.
 pub fn static_ack() -> u32 {
-    RUNTIME.with(|rt| {
-        rt.borrow()
-            .strings
-            .last
-            .unwrap_or(crate::wire::NO_STATIC_ID)
-    })
+    RUNTIME.with(|rt| rt.borrow().strings.last.unwrap_or(u32::MAX))
 }
 
 /// Model a fresh wasm instance in a native transport fixture.
@@ -472,11 +412,9 @@ impl Reply {
         let tag: u8 = reader.take()?;
         let id: u32 = reader.take()?;
         let value = match tag {
-            crate::wire::STATIC_KNOWN => Value::Known(id),
-            crate::wire::STATIC_DEFINITION => Value::Definition(id, text(&mut reader)?),
-            crate::wire::STATIC_UNCACHED if id == crate::wire::NO_STATIC_ID => {
-                Value::Uncached(text(&mut reader)?)
-            }
+            0 => Value::Known(id),
+            1 => Value::Definition(id, text(&mut reader)?),
+            2 if id == u32::MAX => Value::Uncached(text(&mut reader)?),
             tag => return Err(WireError::Tag(u32::from(tag))),
         };
         let tail = reader.take()?;
@@ -513,27 +451,14 @@ impl Drop for Reply {
     }
 }
 
-/// Calls the game's import `id` with `args` and returns its answer: on wasm only the reserved
-/// ids (`HOST_RELEASE`, `HOST_LOG`); every API call has its own import (`host_via`).
+/// Calls the game's import `id` with `args` and returns its answer.
 pub fn host(id: u32, args: Writer) -> Reply {
-    exchange(args, |input, out| transport::call(id, input, out))
-}
-
-/// Calls the game through `import`, one method's own import, with `args`, and returns its answer.
-#[cfg(target_arch = "wasm32")]
-#[inline(always)]
-pub fn host_via(import: impl FnOnce(*const u8, u32, *mut u8, u32) -> u32, args: Writer) -> Reply {
-    exchange(args, |input, out| transport::call_via(import, input, out))
-}
-
-#[inline(always)]
-fn exchange(args: Writer, call: impl FnOnce(&[u8], &mut Vec<u8>)) -> Reply {
     let mut out = RUNTIME
         .with(|rt| rt.borrow_mut().spare.pop())
         .unwrap_or_default();
     out.clear();
     out.reserve(256);
-    call(args.bytes(), &mut out);
+    transport::call(id, args.bytes(), &mut out);
     RUNTIME.with(|rt| rt.borrow_mut().recycle(args.into_bytes()));
     Reply(out)
 }
@@ -555,24 +480,12 @@ mod transport {
         try_call(crate::wire::HOST_LOG, input, &mut Vec::new())
     }
     pub(super) fn call(id: u32, input: &[u8], out: &mut Vec<u8>) {
-        // SAFETY: `host` reads the input and writes at most `cap` bytes at `out`.
-        call_via(
-            |input, len, out, cap| unsafe { host(id, input, len, out, cap) },
-            input,
-            out,
-        )
-    }
-    #[inline(always)]
-    pub(super) fn call_via(
-        import: impl FnOnce(*const u8, u32, *mut u8, u32) -> u32,
-        input: &[u8],
-        out: &mut Vec<u8>,
-    ) {
         let cap = out.capacity();
         // SAFETY: the game writes at most `cap` bytes at `out`'s spare capacity, which it owns;
         // a longer answer is kept by the game and copied by `host_reply` into the grown buffer.
         unsafe {
-            let len = import(
+            let len = host(
+                id,
                 input.as_ptr(),
                 input.len() as u32,
                 out.as_mut_ptr(),
@@ -763,45 +676,19 @@ pub fn resource_scope() -> crate::wire::ResourceScope {
     generated::resource_scope()
 }
 
-/// Routes `log` records to the game's `HOST_LOG` import, carrying the level. On native the
-/// process logger hears guest code directly, so only wasm installs this.
-#[cfg(target_arch = "wasm32")]
-struct GuestLog;
-#[cfg(target_arch = "wasm32")]
-impl log::Log for GuestLog {
-    fn enabled(&self, _: &log::Metadata<'_>) -> bool {
-        true
-    }
-    fn log(&self, record: &log::Record<'_>) {
-        let mut args = Writer::new();
-        args.put(&(record.level() as u8));
-        args.put_str(&record.args().to_string());
-        let _ = transport::try_log(args.bytes());
-    }
-    fn flush(&self) {}
-}
-#[cfg(target_arch = "wasm32")]
-static GUEST_LOG: GuestLog = GuestLog;
-
 /// Runs export `id` on the input the game wrote and returns where its reply is: the pointer in
-/// the high half, the length in the low. A refused call answers `REFUSED` as the length and
+/// the high half, the length in the low. A refused call answers `u32::MAX` as the length and
 /// its reason, as a string, at the pointer.
 pub fn run(id: u32) -> (*const u8, u32) {
     static HOOK: std::sync::Once = std::sync::Once::new();
     // A trap says nothing about why: the game gets the panic's text first.
     HOOK.call_once(|| {
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = log::set_logger(&GUEST_LOG);
-            log::set_max_level(log::LevelFilter::Trace);
-        }
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             // A panic can originate while the pool is borrowed, outside a guest call in a
             // native harness, or in a native harness's game while it answers. Logging must not
             // borrow the pool, require a transport or re-enter the game's answer.
             let mut args = Writer::new();
-            args.put(&(log::Level::Error as u8));
             args.put_str(&info.to_string());
             if !transport::try_log(args.bytes()) {
                 previous(info);
@@ -809,10 +696,7 @@ pub fn run(id: u32) -> (*const u8, u32) {
         }));
     });
     let _resources = resource_scope();
-    // The game asks for the calls before anything else: the mod's own hooks are not made yet.
-    if id != crate::wire::CALLS {
-        let _ = hooks();
-    }
+    let _ = hooks();
     let (input, depth, mut reply) = RUNTIME.with(|rt| {
         let mut rt = rt.borrow_mut();
         let depth = rt.keeps.len();
@@ -829,17 +713,9 @@ pub fn run(id: u32) -> (*const u8, u32) {
     let mut reader = Reader::new(&input);
     let result = match id {
         crate::wire::INIT => reader
-            .take::<crate::wire::InitInput>()
+            .take::<Vec<crate::PackageInfo>>()
             .map(crate::install_guest_packages),
-        crate::wire::RELEASE => reader.take::<crate::wire::ReleaseInput>().map(release),
-        crate::wire::CALLS => {
-            let calls: crate::wire::CallsAnswer = crate::call_layouts()
-                .into_iter()
-                .map(|(name, layout, export)| (name.to_owned(), layout, export))
-                .collect();
-            reply.put(&calls);
-            Ok(())
-        }
+        crate::wire::RELEASE => reader.take::<Vec<Id>>().map(release),
         id => dispatch(id, &mut reader, &mut reply),
     };
     let result = result.and_then(|()| reply.error().map_or(Ok(()), Err));
@@ -852,7 +728,7 @@ pub fn run(id: u32) -> (*const u8, u32) {
         Err(error) => {
             reply.clear();
             reply.put_str(&error.to_string());
-            crate::wire::REFUSED
+            u32::MAX
         }
     };
     let pointer = reply.bytes().as_ptr();

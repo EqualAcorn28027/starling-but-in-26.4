@@ -9,7 +9,7 @@ use horizon_client::{
         BellEntity, ConduitServer, ConduitTarget, EndGateway, Shulker, ShulkerStatus, Ticker,
         closer_to_center_than,
     },
-    block_entity_render::{AnimKind, BlockAnim},
+    block_entity_render::BlockAnim,
     collisions::{SceneCollisions, no_collision_empty},
     containers::BlockEntity,
     effects::EffectInstance,
@@ -18,7 +18,6 @@ use horizon_client::{
     save::number,
     skins,
 };
-use horizon_core::jmath::Floor;
 use horizon_core::nbt::Tag;
 use horizon_core::{
     geometry::{Aabb, Vec3},
@@ -113,17 +112,17 @@ impl Game<'_> {
             _ => {}
         }
     }
-    /// `ChestBlockEntity.startOpen` / `stopOpen` for a non-spectator. A
-    /// guest's installed menu owns the count, not the use that requested it.
-    pub(super) fn container_opener_event(&mut self, key: (i32, i32, i32), open: bool) -> bool {
-        self.lan_acting.is_none() && !self.spectator() && self.container_openers_changed(key, open)
-    }
     /// A player opened (`open`) or closed the container at `key`: the opener
     /// count block event (`ContainerOpenersCounter` / `ShulkerBoxBlockEntity`
     /// `startOpen`/`stopOpen`) for chests, ender chests and shulker boxes,
     /// on both halves of a double chest (`CompoundContainer`). True when the
     /// count went from 0 to 1 or back to 0: the only moments the container
     /// plays its open or close sound.
+    pub(super) fn container_opener_event(&mut self, key: (i32, i32, i32), open: bool) -> bool {
+        // Spectators never count as openers.
+        !self.spectator() && self.container_openers_changed(key, open)
+    }
+    /// `container_opener_event` for a player who is not a spectator (a guest).
     pub(super) fn container_openers_changed(&mut self, key: (i32, i32, i32), open: bool) -> bool {
         let pos = [key.0, key.1, key.2];
         let state = self.world.block(pos[0], pos[1], pos[2]).0;
@@ -266,10 +265,7 @@ impl Game<'_> {
         }
     }
     /// `ShulkerBoxBlock.canOpen`: a closed box opens only when its lid has
-    /// room to rise (`level.noCollision` of the half-open lid box): no block
-    /// and no entity whose `canBeCollidedWith(null)` holds, a boat, a living
-    /// shulker or a happy ghast held still (`EntityGetter.getEntityCollisions`,
-    /// which looks 1e-7 beyond the box).
+    /// room to rise (`level.noCollision` of the half-open lid box).
     pub(super) fn shulker_can_open(&self, pos: [i32; 3]) -> bool {
         let state = self.world.block(pos[0], pos[1], pos[2]).0;
         let Some(Ticker::Shulker { facing }) = self.be_anims.ticker(state) else {
@@ -284,20 +280,15 @@ impl Game<'_> {
             return true;
         }
         let b = Shulker::lid_box(pos, facing);
-        let lid = Aabb::new(Vec3::new(b[0], b[1], b[2]), Vec3::new(b[3], b[4], b[5]));
         let mut scene = SceneCollisions {
             world: &self.world,
             binding: self.collision,
             subject: None,
         };
-        if !no_collision_empty(&mut scene, lid) {
-            return false;
-        }
-        let near = lid.inflate(Vec3::new(1.0e-7, 1.0e-7, 1.0e-7));
-        !self
-            .item_entity_collisions()
-            .iter()
-            .any(|entity| entity.intersects(near))
+        no_collision_empty(
+            &mut scene,
+            Aabb::new(Vec3::new(b[0], b[1], b[2]), Vec3::new(b[3], b[4], b[5])),
+        )
     }
     /// `BellBlockEntity.serverTick`: ringing server bells belong to the world,
     /// including when no renderer is attached.
@@ -384,20 +375,16 @@ impl Game<'_> {
         }
     }
 
-    /// The server tickers of bells and conduits, which a server runs without a window.
-    pub(super) fn tick_block_entity_servers(&mut self) {
-        self.tick_conduit_servers();
-        self.tick_bell_servers();
-    }
-
     /// The client tickers of the loaded animated and mod block entities, once
     /// per client tick (`ClientLevel.tickBlockEntities`).
     pub(super) fn tick_block_entity_anims(&mut self) {
         // A client's mod block entities with a client ticker (none off a server's client).
         self.client_tick_mod_block_entities();
-        // A client of a server only animates what it is sent.
+        // A server has no window, but its bells, gateways and conduits still run
+        // their server tickers; a client of one only animates what it is sent.
         if self.remote.is_none() {
-            self.tick_block_entity_servers();
+            self.tick_conduit_servers();
+            self.tick_bell_servers();
         }
         let Some(r) = &self.renderer else {
             return;
@@ -550,17 +537,30 @@ impl Game<'_> {
             self.tick_conduit_server(pos);
         }
     }
-    /// Sets `be_anims.conduit_servers` to the conduits in the chunks that
-    /// tick blocks, keeping the state of those already known. A conduit is a
-    /// block entity, and the resident block entities are the set the block
-    /// entity pass ticks: read them directly instead of walking every cell of
-    /// every resident section.
+    /// Sets `be_anims.conduit_servers` to the conduits in the
+    /// chunks that tick blocks, keeping the state of those already known.
     fn find_conduits(&mut self) {
         let levels = self.tickets.levels();
+        let kinds = &self.be_anims.kinds;
+        let is_conduit = |id: u32| matches!(kinds.get(id as usize), Some(Some(Ticker::Conduit)));
         let mut found = Vec::new();
-        for (&(x, y, z), entity) in self.world.block_entities.iter() {
-            if matches!(entity, BlockEntity::Conduit(_)) && levels.block_ticking_at(x, z) {
-                found.push([x, y, z]);
+        for (&(cx, cz), chunk) in &self.world.chunks {
+            if !levels.block_ticking_at(cx * 16, cz * 16) {
+                continue;
+            }
+            for (si, section) in chunk.sections.iter().enumerate() {
+                if !section.blocks.maybe_has(is_conduit) {
+                    continue;
+                }
+                for i in 0..4096 {
+                    if is_conduit(section.get(i)) {
+                        found.push([
+                            cx * 16 + (i & 15) as i32,
+                            self.world.bottom_y() + si as i32 * 16 + (i >> 8) as i32,
+                            cz * 16 + ((i >> 4) & 15) as i32,
+                        ]);
+                    }
+                }
             }
         }
         let mut old = std::mem::take(&mut self.be_anims.conduit_servers);
@@ -662,7 +662,7 @@ impl Game<'_> {
             let top = at.y + f64::from(p.dimensions.height);
             // BlockPos.closerThan: the squared distance under range squared.
             let d = [at.x, at.y, at.z]
-                .map(|v| v.floor_i64())
+                .map(|v| v.floor() as i64)
                 .iter()
                 .zip(pos)
                 .map(|(a, b)| (a - i64::from(b)).pow(2))
@@ -690,8 +690,7 @@ impl Game<'_> {
         if self.remote.is_some() {
             return self.raining_at(p) || self.raining_at(up);
         }
-        // The rain at a block is the level's (weather, biome, height map): no guest list is needed.
-        self.with_level_alone(|b, level, _| b.is_raining_at(level, p) || b.is_raining_at(level, up))
+        self.with_level(|b, level, _| b.is_raining_at(level, p) || b.is_raining_at(level, up))
     }
     /// `ConduitBlockEntity.updateAndAttackTarget`: while the conduit hunts
     /// (42 frame blocks) its target stays until it dies or leaves the 8
@@ -720,7 +719,7 @@ impl Game<'_> {
                 .iter()
                 .find(|m| m.id == id && !m.removed)
                 .filter(|m| {
-                    let at = [m.position.x, m.position.y, m.position.z].map(|v| v.floor_i64());
+                    let at = [m.position.x, m.position.y, m.position.z].map(|v| v.floor() as i64);
                     m.alive()
                         && at
                             .iter()
@@ -767,9 +766,7 @@ impl Game<'_> {
         let near: Vec<(u32, bool, Vec3, f64)> = self
             .mobs
             .iter()
-            // `instanceof Enemy`, not the monster category: the zombie horse,
-            // camel husk and zombie nautilus are `Animal`s.
-            .filter(|m| m.is_enemy() && !m.removed && m.bounds().intersects(area))
+            .filter(|m| m.hostile() && !m.removed && m.bounds().intersects(area))
             .map(|m| {
                 let top = m.position.y + f64::from(m.height());
                 (m.id, m.fluids.in_water, m.position, top)
@@ -790,14 +787,9 @@ impl Game<'_> {
             .unwrap_or(0);
         Some(candidates[pick as usize])
     }
-    /// The conduit's `destroyTarget` as the client draws it: the block
-    /// entity's `Target`, which `sendBlockUpdated` keeps in step for every
-    /// window; the server's own copy answers where there is no block entity.
+    /// The conduit's `destroyTarget` as the client draws it.
     fn conduit_target(&self, pos: [i32; 3]) -> Option<ConduitTarget> {
-        let id = match self.world.block_entities.get(&(pos[0], pos[1], pos[2])) {
-            Some(BlockEntity::Conduit(target)) => self.mob_by_uuid((*target)?)?,
-            _ => self.be_anims.conduit_servers.get(&pos)?.target?,
-        };
+        let id = self.be_anims.conduit_servers.get(&pos)?.target?;
         let m = self.mobs.iter().find(|m| m.id == id && !m.removed)?;
         Some(ConduitTarget {
             position: [m.position.x, m.position.y, m.position.z],
@@ -827,7 +819,7 @@ impl Game<'_> {
         if aged {
             // `TheEndGatewayBlockEntity.portalTick` ends with `setChanged`: the
             // age the beam and the chunk save read moved.
-            self.world.mark_dirty((pos.0 >> 4, pos.2 >> 4));
+            self.world.modified.insert((pos.0 >> 4, pos.2 >> 4));
         }
         if triggered {
             self.gateway_cooldown_event(key);
@@ -894,37 +886,25 @@ impl Game<'_> {
                 })
             })
     }
-    fn pot_sherds(&self, pos: [i32; 3]) -> [Option<String>; 4] {
-        let sherds = self.saved_tag(pos).and_then(|t| t.get("sherds"));
-        ["back", "left", "right", "front"].map(|side| match sherds.and_then(|s| s.get(side)) {
-            // An item id, or the item stack the processed templates hold.
-            Some(Tag::String(id)) => Some(id.to_string_lossy()),
-            Some(stack) => horizon_client::save::item_from_nbt(stack).map(|s| s.item.to_string()),
-            None => None,
-        })
-    }
     /// The renderer's view of the block entity at `pos`, with a decorated
     /// pot's saved `sherds` (back, left, right, front).
     pub(super) fn block_anim(&self, pos: [i32; 3], partial: f32) -> BlockAnim {
         let state = self.world.block(pos[0], pos[1], pos[2]);
         let sherds = if &*self.res.facts().get(state).name == "minecraft:decorated_pot" {
-            self.pot_sherds(pos)
+            let sherds = self.saved_tag(pos).and_then(|t| t.get("sherds"));
+            ["back", "left", "right", "front"].map(|side| match sherds.and_then(|s| s.get(side)) {
+                // An item id, or the item stack the processed templates hold.
+                Some(Tag::String(id)) => Some(id.to_string_lossy()),
+                Some(stack) => {
+                    horizon_client::save::item_from_nbt(stack).map(|s| s.item.to_string())
+                }
+                None => None,
+            })
         } else {
             Default::default()
         };
         self.be_anims
             .block_anim(pos, self.world.game_time, partial, sherds)
-    }
-    /// Block-entity animation state for a known render `kind`, avoiding `world.block()`,
-    /// `BlockFacts` lookup, and unrelated animation map probes per block entity.
-    pub(super) fn block_anim_for(&self, pos: [i32; 3], kind: AnimKind, partial: f32) -> BlockAnim {
-        let sherds = if kind == AnimKind::DecoratedPot {
-            self.pot_sherds(pos)
-        } else {
-            Default::default()
-        };
-        self.be_anims
-            .block_anim_for(pos, kind, self.world.game_time, partial, sherds)
     }
     /// The client chest ticker, also used when replaying a moved chest.
     pub(super) fn tick_chest_lid(&mut self, pos: [i32; 3]) {
@@ -959,12 +939,11 @@ impl Game<'_> {
         // `Dynamic` (name- or id-only) profile.
         let download = skin.download.clone().or_else(|| {
             let key = skin.dynamic.as_ref()?;
-            let skins::Resolve::Done(Some(profile)) =
-                self.skin_profiles.borrow_mut().state_for_game(key)
+            let skins::Resolve::Done(Some(profile)) = self.skin_profiles.borrow_mut().state(key)
             else {
                 return None;
             };
-            let (value, signature) = profile.textures(skins::profile_property_keys())?;
+            let (value, signature) = profile.textures()?;
             let url = skins::unpack(&value, signature, skins::texture_uris()).skin?;
             let location = skins::skin_location(&skins::texture_hash(&url)?);
             Some((url, location))
@@ -990,8 +969,9 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
-    /// A server-side game over one empty chunk at (0, 0), on prepared resources.
-    fn with_game(test: impl FnOnce(&mut crate::game::Game<'_>)) {
+    #[test]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
+    fn replacing_a_gateway_discards_its_old_cooldown() {
         use crate::game::*;
         let root = std::path::PathBuf::from(
             std::env::var_os("HORIZON_TEST_RESOURCES").expect("set HORIZON_TEST_RESOURCES"),
@@ -1033,101 +1013,51 @@ mod tests {
         );
         game.streaming.forced.insert((0, 0));
         game.build_registries();
-        test(&mut game);
-    }
-
-    fn command(game: &mut crate::game::Game<'_>, line: &str) -> bool {
-        game.as_console(|game| game.run_command(line))
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn replacing_a_gateway_discards_its_old_cooldown() {
-        with_game(|game| {
-            let portal = game
-                .pack
-                .assets
-                .registry
-                .default_state("minecraft:end_gateway")
-                .unwrap();
-            for x in [2, 4] {
-                assert!(command(
-                    game,
-                    &format!(
-                        "setblock {x} 200 2 end_gateway{{Age:200L,exit_portal:[I;8,210,8],ExactTeleport:1b}}"
-                    )
-                ));
-                assert_eq!(game.world.block(x, 200, 2), portal);
-                assert!(
-                    game.gateway_enter([x, 200, 2]),
-                    "fresh gateway admits a traveller"
-                );
-                assert!(
-                    !game.gateway_available([x, 200, 2]),
-                    "entry starts its cooldown"
-                );
-            }
-            assert!(command(game, "setblock 2 200 2 air"));
-            assert!(game.res.facts().is_air(game.world.block(2, 200, 2)));
+        fn command(game: &mut Game<'_>, line: &str) -> bool {
+            game.as_console(|game| game.run_command(line))
+        }
+        let portal = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:end_gateway")
+            .unwrap();
+        for x in [2, 4] {
             assert!(command(
-                game,
-                "setblock 2 200 2 end_gateway{Age:200L,exit_portal:[I;8,210,8],ExactTeleport:1b}"
+                &mut game,
+                &format!(
+                    "setblock {x} 200 2 end_gateway{{Age:200L,exit_portal:[I;8,210,8],ExactTeleport:1b}}"
+                )
             ));
-            assert_eq!(game.world.block(2, 200, 2), portal);
+            assert_eq!(game.world.block(x, 200, 2), portal);
             assert!(
-                game.gateway_enter([2, 200, 2]),
-                "replacement is a fresh block entity, not the cooling predecessor"
+                game.gateway_enter([x, 200, 2]),
+                "fresh gateway admits a traveller"
             );
             assert!(
-                !game.gateway_available([4, 200, 2]),
-                "the untouched gateway stays on cooldown"
+                !game.gateway_available([x, 200, 2]),
+                "entry starts its cooldown"
             );
-            assert!(
-                !game.gateway_enter([2, 200, 2]),
-                "the replacement starts its own cooldown"
-            );
-        });
-    }
-
-    /// `ShulkerBoxBlock.canOpen` counts the entities that `canBeCollidedWith(null)`
-    /// where the lid rises: a living shulker, a boat and a happy ghast held still keep
-    /// the box shut; a happy ghast free to float, like a pig, does not.
-    #[test]
-    #[ignore = "daily"]
-    fn a_shulker_box_stays_shut_under_a_shulker_a_boat_or_a_still_happy_ghast() {
-        with_game(|game| {
-            let cases = [
-                ([2, 200, 2], Some("shulker 2.5 201 2.5 {NoAI:1b}"), false),
-                ([2, 200, 8], Some("oak_boat 2.5 201 8.5"), false),
-                (
-                    [8, 200, 2],
-                    Some("happy_ghast 8.5 201 2.5 {NoAI:1b,still_timeout:100}"),
-                    false,
-                ),
-                (
-                    [13, 200, 13],
-                    Some("happy_ghast 13.5 201 13.5 {NoAI:1b}"),
-                    true,
-                ),
-                ([8, 200, 13], Some("pig 8.5 201 13.5 {NoAI:1b}"), true),
-                ([13, 200, 8], None, true),
-            ];
-            for (pos, _, _) in cases {
-                let [x, y, z] = pos;
-                assert!(command(
-                    game,
-                    &format!("setblock {x} {y} {z} shulker_box[facing=up]")
-                ));
-            }
-            for (_, entity, _) in cases {
-                if let Some(entity) = entity {
-                    assert!(command(game, &format!("summon {entity}")), "{entity}");
-                }
-            }
-            for (pos, entity, opens) in cases {
-                assert_eq!(game.shulker_can_open(pos), opens, "{entity:?} over the lid");
-            }
-        });
+        }
+        assert!(command(&mut game, "setblock 2 200 2 air"));
+        assert!(game.res.facts().is_air(game.world.block(2, 200, 2)));
+        assert!(command(
+            &mut game,
+            "setblock 2 200 2 end_gateway{Age:200L,exit_portal:[I;8,210,8],ExactTeleport:1b}"
+        ));
+        assert_eq!(game.world.block(2, 200, 2), portal);
+        assert!(
+            game.gateway_enter([2, 200, 2]),
+            "replacement is a fresh block entity, not the cooling predecessor"
+        );
+        assert!(
+            !game.gateway_available([4, 200, 2]),
+            "the untouched gateway stays on cooldown"
+        );
+        assert!(
+            !game.gateway_enter([2, 200, 2]),
+            "the replacement starts its own cooldown"
+        );
     }
 
     /// A chest a player opened, then closed without the close path (a death, a
@@ -1204,217 +1134,6 @@ mod bell_ownership_tests {
 }
 
 #[cfg(test)]
-mod conduit_target_tests {
-    //! `ConduitBlockEntity.selectNewTarget` picks `Enemy`s only, and its
-    //! `Target` reaches every window through `sendBlockUpdated`; the window
-    //! then spits a nautilus particle at the mob.
-    use super::*;
-    use crate::game::{Audio, Options, Progress, Settings, execution_role, load_resources};
-    use horizon_client::chunk::Chunk;
-    use std::sync::Arc;
-
-    const CONDUIT: [i32; 3] = [8, 100, 8];
-
-    fn game_with(
-        resources: &mut Option<Arc<crate::game::Resources>>,
-        role: execution_role::ExecutionRole,
-    ) -> Game<'_> {
-        let root = std::path::PathBuf::from(
-            std::env::var_os("HORIZON_TEST_RESOURCES")
-                .expect("set HORIZON_TEST_RESOURCES to prepared resources"),
-        );
-        let settings = Settings::default();
-        let loaded = load_resources(
-            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            std::time::Instant::now(),
-            false,
-            role,
-            &Progress::new(),
-            &mut |_, _| unreachable!(),
-        )
-        .unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        options.execution_role = role;
-        let res = resources.insert(loaded.resources);
-        let mut game = Game::new(
-            res,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.clone(),
-            )),
-            None,
-        )
-        .unwrap();
-        game.build_registries();
-        game.set_allow_commands(true);
-        game.world
-            .chunks
-            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-        game
-    }
-
-    /// A conduit in a loaded chunk.
-    fn setup(game: &mut Game<'_>) {
-        for command in [
-            "difficulty normal",
-            "forceload add 0 0",
-            "setblock 8 100 8 minecraft:conduit",
-        ] {
-            assert!(game.run_command(command), "{command}");
-        }
-    }
-
-    /// A level of a server.
-    fn game(resources: &mut Option<Arc<crate::game::Resources>>) -> Game<'_> {
-        let mut game = game_with(resources, execution_role::ExecutionRole::IntegratedServer);
-        setup(&mut game);
-        game
-    }
-
-    /// A window of one: a client game with no conduit state of its own, and a
-    /// conduit block whose block entity arrives from the server.
-    fn client(resources: &mut Option<Arc<crate::game::Resources>>) -> Game<'_> {
-        let mut game = game_with(resources, execution_role::ExecutionRole::Client);
-        let (pipe, _server) = horizon_protocol::connection::Pipe::pair();
-        game.connect_local(pipe, "Window").unwrap();
-        game.world
-            .chunks
-            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-        let state = game
-            .pack
-            .assets
-            .registry
-            .default_state("minecraft:conduit")
-            .expect("the conduit's block state");
-        game.world
-            .set(CONDUIT[0], CONDUIT[1], CONDUIT[2], state)
-            .unwrap();
-        // The block entity a chunk's block entities build (`from_name`).
-        game.world.block_entities.insert(
-            (CONDUIT[0], CONDUIT[1], CONDUIT[2]),
-            BlockEntity::Conduit(None),
-        );
-        game
-    }
-
-    /// A mob of `kind` beside the conduit, in the water.
-    fn summon(game: &mut Game<'_>, kind: &str) -> u32 {
-        assert!(game.run_command(&format!("summon minecraft:{kind} 4.5 100 8.5")));
-        let id = game.mobs.last().unwrap().id;
-        game.mobs.last_mut().unwrap().fluids.in_water = true;
-        id
-    }
-
-    /// `selectNewTarget`'s `instanceof Enemy`: the monster-category animals
-    /// (a zombie horse, camel husk, zombie nautilus) are not enemies, so a
-    /// conduit beside them picks nothing; a zombie is.
-    #[test]
-    #[ignore = "daily"]
-    fn a_conduit_hunts_only_enemies() {
-        let mut resources = None;
-        let mut game = game(&mut resources);
-        for kind in ["zombie_horse", "camel_husk", "zombie_nautilus"] {
-            summon(&mut game, kind);
-        }
-        assert_eq!(
-            game.conduit_new_target(CONDUIT),
-            None,
-            "monster-category animals are not Enemy"
-        );
-        let zombie = summon(&mut game, "zombie");
-        assert_eq!(game.conduit_new_target(CONDUIT), Some(zombie));
-    }
-
-    /// `updateAndAttackTarget` puts the target in the block entity's `Target`
-    /// and sends it (`sendBlockUpdated`); the window loads that tag, finds the
-    /// mob and `animationTick` draws one nautilus particle at its eye. A tag
-    /// without a `Target` takes the mob away again.
-    #[test]
-    #[ignore = "daily"]
-    fn a_conduits_target_reaches_the_client_as_a_particle() {
-        let mut server_resources = None;
-        let mut server = game(&mut server_resources);
-        let drowned = summon(&mut server, "drowned");
-        server.world.block_log = Some(Vec::new());
-        server.conduit_attack(&mut ConduitServer::default(), CONDUIT, true);
-        let uuid = server.persist.uuids[&drowned];
-        let key = (CONDUIT[0], CONDUIT[1], CONDUIT[2]);
-        // What `sendBlockUpdated` puts on the wire.
-        let tag = crate::lan::chunks::entity_tag(&server.world.block_entities[&key], false)
-            .expect("a conduit has an update tag");
-        assert_eq!(tag.get("Target"), Some(&Tag::IntArray(uuid.to_vec())));
-        assert!(
-            server.world.block_log.as_ref().unwrap().contains(&key),
-            "the new target is sent"
-        );
-        // The window: no `conduit_servers` of its own, the same mob, and the
-        // server's tag through `handleBlockEntityData`.
-        let mut client_resources = None;
-        let mut client = client(&mut client_resources);
-        let watched = client
-            .spawn_mob(
-                "drowned",
-                [4.5, 100.0, 8.5],
-                false,
-                crate::game::creatures::SpawnSite::Plain,
-            )
-            .expect("a mob for the window");
-        client.persist.uuids.insert(watched, uuid);
-        let kind = client
-            .remote
-            .as_ref()
-            .and_then(|r| r.builtin.get("minecraft:block_entity_type"))
-            .and_then(|ids| ids.id("minecraft:conduit"))
-            .expect("the conduit's block entity type");
-        client.remote_block_entity_data(
-            CONDUIT,
-            kind,
-            mod_api::BlockEntityDataSource::UpdatePacket,
-            &tag,
-        );
-        let target = client
-            .conduit_target(CONDUIT)
-            .expect("the window sees the hunted mob");
-        let (position, eye_y) = {
-            let m = client.mobs.iter().find(|m| m.id == watched).unwrap();
-            (m.position, m.eye_y())
-        };
-        assert_eq!(target.eye_y, eye_y);
-        let mut anims = horizon_client::block_entity_anim::Conduit::default();
-        let particles = anims.client_tick(
-            CONDUIT,
-            1,
-            |_| true,
-            |_| false,
-            Some(target),
-            &mut client.world.random,
-        );
-        // One particle, at the eye: a frame's own particles need a frame block.
-        assert_eq!(particles.len(), 1);
-        assert_eq!(particles[0].0, [position.x, eye_y, position.z]);
-        // The conduit stopped hunting: its empty tag drops the target.
-        client.remote_block_entity_data(
-            CONDUIT,
-            kind,
-            mod_api::BlockEntityDataSource::UpdatePacket,
-            &Tag::Compound(Default::default()),
-        );
-        assert!(
-            client.conduit_target(CONDUIT).is_none(),
-            "the target is dropped"
-        );
-    }
-}
-
-#[cfg(test)]
 mod gateway_age_tests {
     use super::*;
     use crate::game::game_tests::tests::server_game;
@@ -1422,7 +1141,7 @@ mod gateway_age_tests {
     /// `TheEndGatewayBlockEntity.portalTick`: an age that moved is a change
     /// to save.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn a_gateway_that_ages_marks_the_chunk() {
         let mut resources = None;
         let mut game = server_game(&mut resources);

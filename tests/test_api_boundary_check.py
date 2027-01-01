@@ -27,12 +27,6 @@ class ApiBoundaryCheckTests(unittest.TestCase):
                 with patch.object(boundary, "check", mutant):
                     self.assertFalse(boundary.negative_control())
 
-    def test_negative_control_needs_each_gameplay_split_package(self):
-        for crate in ("horizon_gameplay", "horizon_client_gameplay"):
-            with self.subTest(crate=crate):
-                with patch.object(boundary, "ENGINE", boundary.ENGINE - {crate}):
-                    self.assertFalse(boundary.negative_control())
-
     def test_private_type_alias_is_not_a_loophole(self):
         self.assert_rule("type X = horizon_world::fluid::FluidState; pub fn f() -> X {}")
 
@@ -143,6 +137,20 @@ class ApiBoundaryCheckTests(unittest.TestCase):
             missing = boundary.generated_findings(target)
             self.assertEqual([(f.rule, f.detail) for f in missing],
                              [("missing-generated", "mod_api_generated_host.rs")])
+
+    def test_newer_cargos_build_layout_is_found_too(self):
+        # `build/<package>/<hash>/out`, as `cargo +stable` writes it; another package's stays out.
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory)
+            other = target / "debug/build/horizon-mod-api-gen-tests/fedcba/out"
+            other.mkdir(parents=True)
+            (other / "mod_api_generated.rs").write_text('pub use horizon_world::*;')
+            self.assertEqual(boundary.generated_findings(target)[0].rule, "missing-generated")
+            out = target / "debug/build/horizon-mod-vocab/abcdef0123/out"
+            out.mkdir(parents=True)
+            (out / "mod_api_generated.rs").write_text('pub struct BlocksEvent { pub blocks: Vec<horizon_mod_package::content::Block> }')
+            (out / "mod_api_generated_host.rs").write_text('pub trait Host {}')
+            self.assertEqual({f.rule for f in boundary.generated_findings(target)}, {"engine-type"})
 
     def test_dependency_aliases_and_target_tables(self):
         with tempfile.TemporaryDirectory() as directory:

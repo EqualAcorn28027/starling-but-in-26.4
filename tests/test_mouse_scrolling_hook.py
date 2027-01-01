@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 import unittest
 
-from test_world_input_capture import gui_pointer_source, method
+from test_world_input_capture import method
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -23,38 +23,37 @@ class MouseScrollingHookTests(unittest.TestCase):
                             ("hotbar_takes_wheel", "hotbar_scroll_canceled", "hotbar_wheel_step"))
         fixture = r"""
 use std::collections::HashSet;
+const MOBILE_PLATFORM: bool = false;
 #[allow(dead_code)]
 #[path = "MOUSE_PATH"] mod mouse;
 mod horizon_client { pub mod mouse { pub use crate::mouse::*; } }
 #[derive(Clone, Copy, PartialEq, Eq, Hash)] enum MouseButton { Left, Middle, Right }
 #[derive(Clone, Copy, PartialEq)] enum Screen { Playing, Other }
-struct Point { x: f64, y: f64 }
-enum MouseScrollDelta { LineDelta(f32, f32), PixelDelta(Point) }
-struct Extras { macos_shift_hotbar_scroll_fix: bool }
-struct Settings { discrete_scroll: bool, mouse_wheel_sensitivity: f32, extras: Extras }
+#[derive(Clone, Copy)] struct Point { x: f64, y: f64 }
+#[derive(Clone, Copy)] enum MouseScrollDelta { LineDelta(f32, f32), PixelDelta(Point) }
+struct Settings { discrete_scroll: bool, mouse_wheel_sensitivity: f32 }
 struct Player { flying_speed: f32 }
 struct SpectatorGui { active: bool }
-struct Replay { playing: bool }
-impl Replay { fn playing(&self) -> bool { self.playing } }
 impl SpectatorGui { fn is_menu_active(&self) -> bool { self.active } }
 fn glfw_modifiers(bits: u32) -> u32 { bits }
 struct Game { screen: Screen, overlay: bool, sleeping: Option<()>, player: Option<Player>,
-    cancel: bool, mouse: mouse::MouseLook, selected: usize, legacy_block_suppressed: Option<usize>,
-    settings: Settings, physical_buttons: HashSet<MouseButton>, cursor: GuiPointer, modifiers: u32,
-    spectator: bool, spectator_gui: SpectatorGui, menu_scrolls: Vec<i32>, replay: Replay,
+    cancel: bool, mouse: mouse::MouseLook, selected: usize,
+    settings: Settings, physical_buttons: HashSet<MouseButton>, cursor: (f32, f32), modifiers: u32,
+    spectator: bool, spectator_gui: SpectatorGui, menu_scrolls: Vec<i32>, claim: bool, wheels: Vec<f32>,
     calls: Vec<([f64; 2], [i32; 2], [bool; 3], [f32; 2], u32)> }
 impl Game {
-    fn has_shift_down(&self) -> bool { (self.modifiers & 1) != 0 }
     fn new() -> Self { Self { screen: Screen::Playing, overlay: false, sleeping: None,
         player: Some(Player { flying_speed: 0.1 }),
-        cancel: false, mouse: mouse::MouseLook::default(), selected: 4, legacy_block_suppressed: None,
-        settings: Settings { discrete_scroll: false, mouse_wheel_sensitivity: 1.0, extras: Extras { macos_shift_hotbar_scroll_fix: false } },
+        cancel: false, mouse: mouse::MouseLook::default(), selected: 4,
+        settings: Settings { discrete_scroll: false, mouse_wheel_sensitivity: 1.0 },
         physical_buttons: HashSet::from([MouseButton::Left, MouseButton::Right]),
-        cursor: (10.0, 20.0).into(), modifiers: 5, spectator: false, spectator_gui: SpectatorGui { active: false },
-        menu_scrolls: vec![], replay: Replay { playing: false }, calls: vec![] } }
+        cursor: (10.0, 20.0), modifiers: 5, spectator: false, spectator_gui: SpectatorGui { active: false },
+        menu_scrolls: vec![], claim: false, wheels: vec![], calls: vec![] } }
     fn screen_over_playing(&self) -> bool { self.overlay }
     fn spectator(&self) -> bool { self.spectator }
     fn spectator_scroll(&mut self, steps: i32) { self.menu_scrolls.push(steps); }
+    // Starling's old wheel hook (game/starling/native_compat.rs): a claim keeps the steps from the hotbar.
+    fn native_wheel_event(&mut self, steps: f32) -> bool { self.wheels.push(steps); self.claim }
     fn native_mouse_scrolling(&mut self, scroll: [f64;2], accumulated: [i32;2], buttons: [bool;3],
         cursor: [f32;2], modifiers: u32, canceled: &mut bool) {
         self.calls.push((scroll, accumulated, buttons, cursor, modifiers)); *canceled = self.cancel;
@@ -102,10 +101,15 @@ fn cancellation_consumes_steps_and_preserves_gameplay() {
     }
 }
 #[test]
-fn a_replay_leaves_the_hotbar_but_mods_still_hear_the_wheel() {
-    let mut game = Game::new(); game.replay.playing = true;
+fn the_old_wheel_hook_hears_the_steps_first_and_may_keep_them() {
+    let mut game = Game::new();
     game.wheel(MouseScrollDelta::LineDelta(0.0,1.0)).unwrap();
-    assert_eq!(game.calls.len(), 1);
+    assert_eq!(game.wheels.len(), 1);
+    assert_eq!(game.selected, 3);
+    let mut game = Game::new(); game.claim = true;
+    game.wheel(MouseScrollDelta::LineDelta(0.0,1.0)).unwrap();
+    assert_eq!(game.wheels.len(), 1);
+    assert!(game.calls.is_empty());
     assert_eq!(game.selected, 4);
 }
 #[test]
@@ -122,6 +126,6 @@ fn gameplay_gates() {
 """.replace("MOUSE_PATH", (ROOT / "crates/horizon-client-input/src/mouse.rs").as_posix()).replace("NORMALIZE", normalize).replace("HOTBAR", hotbar).replace("DISPATCH", dispatch)
         with tempfile.TemporaryDirectory() as folder:
             src, exe = Path(folder) / "scroll.rs", Path(folder) / "scroll.exe"
-            src.write_text(fixture + gui_pointer_source(), encoding="utf-8")
+            src.write_text(fixture, encoding="utf-8")
             subprocess.run(["rustc", "--edition=2024", "--test", str(src), "-o", str(exe)], check=True)
             subprocess.run([str(exe)], check=True)

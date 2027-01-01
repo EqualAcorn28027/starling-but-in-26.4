@@ -225,10 +225,7 @@ impl Goal for DefendTrader {
             return false;
         };
         if !t.alive
-            || t.is_player
-                && (t.creative
-                    || !t.can_be_seen_as_enemy
-                    || cx.w.selected_player().is_some_and(|p| p.spectator))
+            || t.is_player && (t.creative || cx.w.player.as_ref().is_some_and(|p| p.spectator))
         {
             return false;
         }
@@ -289,7 +286,6 @@ mod defend_trader_tests {
     /// through `TargetingConditions.DEFAULT`, which never accepts a
     /// spectator.
     #[test]
-    #[ignore = "daily"]
     fn a_trader_llama_does_not_defend_the_trader_from_a_spectator() {
         let mut outcomes = Vec::new();
         if !with_test_world(&[], |w, _| {

@@ -1,4 +1,4 @@
-//! A player's collision exclusions for mods (arismoko/horizon#3717): boxes of its own level in which that level's
+//! A player's collision exclusions for mods (#3717): boxes of its own level in which that level's
 //! blocks don't stop it, as a portal in a wall needs. The server keeps them on the guest, and its
 //! body takes them at each turn; a client keeps its own player's on the body it moves. Neither
 //! side sends its set to the other: a mod sets both.
@@ -86,7 +86,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn a_server_mod_sets_a_guests_exclusions_and_a_refused_set_keeps_them() {
         crate::game::native_guest_turn_tests::with_guests(|game| {
             let entity = game.player(12).unwrap().entity();
@@ -137,7 +137,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn a_client_sets_its_own_players_and_a_respawn_or_another_level_clears_them() {
         use horizon_protocol::packets::play::{self, Clientbound as C};
         let mut resources = None;

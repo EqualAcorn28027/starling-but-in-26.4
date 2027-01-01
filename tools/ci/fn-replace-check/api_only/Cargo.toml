@@ -6,3 +6,4 @@ publish = false
 
 [dependencies]
 horizon-mod-api = { path = ".horizon/sdk/api/crates/horizon-mod-api" }
+horizon-mod-points = { path = ".horizon/sdk/api/crates/horizon-mod-points" }

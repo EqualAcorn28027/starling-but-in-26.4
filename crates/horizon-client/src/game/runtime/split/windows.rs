@@ -92,11 +92,6 @@ pub(super) struct Surface {
     pub(super) title: String,
 }
 
-/// Window `number`'s name, as Setup says it.
-pub(super) fn window_name(number: u8) -> String {
-    horizon_client::lang::tr("horizon.splitscreen.setup.window", &[&number])
-}
-
 impl<'a> Split<'a> {
     /// The window player `i` chose, by number.
     pub(super) fn window_number(&self, i: usize) -> u8 {
@@ -165,9 +160,11 @@ impl<'a> Split<'a> {
             .enumerate()
             .find(|(_, (n, _))| n == name)?;
         let size = m.size();
-        Some(horizon_client::lang::tr(
-            "horizon.splitscreen.monitor_size",
-            &[&(n + 1), &size.width, &size.height],
+        Some(format!(
+            "Monitor {} ({}x{})",
+            n + 1,
+            size.width,
+            size.height
         ))
     }
 
@@ -213,16 +210,13 @@ impl<'a> Split<'a> {
             }
             Some((self.monitor_label(name)?, Spot::Fill(name.clone())))
         });
-        std::iter::once((window_name(1), Spot::Window(1)))
+        std::iter::once((WINDOW_1.to_owned(), Spot::Window(1)))
             .chain(
                 open.into_iter()
                     .filter(|&n| n != 1)
                     .map(|n| (self.window_label(n), Spot::Window(n))),
             )
-            .chain(std::iter::once((
-                horizon_client::lang::tr("horizon.splitscreen.setup.new_window", &[]),
-                Spot::New,
-            )))
+            .chain(std::iter::once((NEW_WINDOW.to_owned(), Spot::New)))
             .chain(monitors)
             .collect()
     }
@@ -247,12 +241,10 @@ impl<'a> Split<'a> {
     pub(super) fn window_label(&self, number: u8) -> String {
         match self.placement(number) {
             Some(Placement::Fill(name)) if number != 1 => match self.monitor_label(name) {
-                Some(monitor) => {
-                    horizon_client::lang::tr("horizon.splitscreen.window_on", &[&number, &monitor])
-                }
-                None => window_name(number),
+                Some(monitor) => format!("Window {number}, {monitor}"),
+                None => format!("Window {number}"),
             },
-            _ => window_name(number),
+            _ => format!("Window {number}"),
         }
     }
 
@@ -344,7 +336,7 @@ impl<'a> Split<'a> {
                 window.focus_window();
             }
             if moved && before.get(i).is_some() {
-                let label = window_name(self.window_of(i));
+                let label = format!("Window {}", self.window_of(i));
                 self.tag(i, &label);
             }
             if let Some((player, id)) = self.player(i) {
@@ -369,10 +361,7 @@ impl<'a> Split<'a> {
                 continue;
             }
             for k in 0..=others {
-                let label = horizon_client::lang::tr(
-                    "horizon.splitscreen.place_of",
-                    &[&label, &(k + 1), &(others + 1)],
-                );
+                let label = format!("{label} ({} of {})", k + 1, others + 1);
                 stops.push((label, spot.clone(), k));
             }
         }
@@ -434,7 +423,10 @@ impl<'a> Split<'a> {
         self.choose(i, next);
         self.put_at(i, k);
         if let Some(game) = self.game_mut(i) {
-            game.split_hud.place = Some(Place::now(shown, true));
+            game.split_hud.place = Some((
+                format!("LB < {shown} > RB"),
+                Instant::now() + Duration::from_secs(3),
+            ));
         }
     }
 
@@ -470,7 +462,7 @@ impl<'a> Split<'a> {
             .collect();
         let name = match self.surfaces[k].key {
             1 if self.surfaces.len() == 1 => String::new(),
-            n => format!(" - {}", window_name(n)),
+            n => format!(" - Window {n}"),
         };
         if self.players() > 1 && !who.is_empty() {
             format!("Horizon{name} · {}", who.join(", "))
@@ -493,6 +485,7 @@ impl<'a> Split<'a> {
             .iter()
             .map(|w| (w.number, w.placement.clone()))
             .collect();
+        let before = self.surfaces.len();
         for s in &self.surfaces {
             // A free window's place only: a monitor's would open a later free one monitor-sized.
             if s.key != 1
@@ -507,9 +500,10 @@ impl<'a> Split<'a> {
                     .insert(s.key, (at.to_logical(scale), size));
             }
         }
-        let mut changed = self.close_surfaces(|s| {
+        self.surfaces.retain(|s| {
             s.key == 1 || (wanted.contains(&s.key) && placements.get(&s.key) == Some(&s.placement))
         });
+        let mut changed = self.surfaces.len() != before;
         // macOS would join new windows to the game's as tabs (when the system prefers tabs).
         #[cfg(target_os = "macos")]
         {
@@ -635,19 +629,6 @@ impl<'a> Split<'a> {
             }
         }
         changed
-    }
-
-    /// The windows `keep` turns down close: whether any did. A surface releases its swapchain
-    /// as it is dropped, and that waits for the device to come idle, which Vulkan forbids
-    /// while another thread submits to the device's queue (the driver crashed, #20927): the
-    /// frames on the submit threads are submitted first, and only when a window does close.
-    pub(super) fn close_surfaces(&mut self, keep: impl Fn(&Surface) -> bool) -> bool {
-        if self.surfaces.iter().all(&keep) {
-            return false;
-        }
-        self.wait_queues();
-        self.surfaces.retain(keep);
-        true
     }
 
     /// A window other than Window 1 was closed: its players leave, P1 goes back to Window 1.

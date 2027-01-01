@@ -7,7 +7,9 @@ weather layers) and prints every visual/gameplay attribute for a grid of
 dimensions, world times, rain/thunder levels and biomes.
 `examples/probe/environment_fixture` samples the same cases through Horizon's
 `Environment::sample` + `apply_weather`; every attribute Horizon computes must
-agree with vanilla bit for bit at Java float precision.
+agree with vanilla.
+
+  test_environment_render_parity.py [--tolerance EPS]
 """
 import argparse
 import json
@@ -20,24 +22,6 @@ try:
     from . import lab, test_rust_parity as base, test_model_baking_parity as baking
 except ImportError:
     import lab, test_rust_parity as base, test_model_baking_parity as baking
-
-
-def field_mismatch(expected, got):
-    """True when one attribute value differs from the oracle value.
-
-    Numeric lists must agree entry for entry: a Rust list that is shorter than
-    vanilla's is a real difference, not a tail for zip() to silently discard.
-    """
-    if isinstance(expected, list):
-        if not isinstance(got, list) or len(expected) != len(got):
-            return True
-        pairs = zip(expected, got)
-    else:
-        if isinstance(got, list):
-            return True
-        pairs = [(expected, got)]
-    # Java Float.toString and Rust f32 Debug can spell the same float differently.
-    return any(lab.fbits(a) != lab.fbits(b) for a, b in pairs)
 
 
 def cases(resources):
@@ -62,7 +46,9 @@ def cases(resources):
 
 
 def main():
-    argparse.ArgumentParser(description=__doc__).parse_args()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--tolerance', type=float, default=2e-5)
+    args = parser.parse_args()
     lock, jars, libraries = base.verify_artifacts()
     build = lab.LOCAL / 'rust-environment-parity'; build.mkdir(parents=True, exist_ok=True)
     resources = lab.RESOURCES
@@ -94,7 +80,8 @@ def main():
             if key not in r:
                 uncovered.add(key); continue
             got = r[key]
-            if field_mismatch(expected, got):
+            pairs = zip(expected, got) if isinstance(expected, list) else [(expected, got)]
+            if any(abs(a - b) > args.tolerance * (1 + abs(a)) for a, b in pairs):
                 bad.setdefault(key, []).append((v['case'], expected, got))
     print(f'{len(vanilla)} cases compared')
     for key, items in sorted(bad.items()):

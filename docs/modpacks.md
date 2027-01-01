@@ -133,7 +133,7 @@ derivative work. These rules are part of the pipeline, not advice to users:
    Minecraft's own files: nothing is redistributed.
 2. **The licence is recorded per mod** in the inventory (`license` from `mods.toml` or
    `fabric.mod.json`, plus Modrinth's SPDX id where one exists) and travels with the port into
-   its `horizon-mod.toml` (`ported_from = { id, version, license, url }`).
+   its `horizon-mod.toml` (`ported-from = { id, version, license, url }`).
 3. **Publishing needs permission.** A port can go into a mod index, the launcher browser or a
    server's download list only if its licence allows redistributing derivatives (permissive,
    or copyleft with the port under the same licence and its source published) or the author
@@ -148,9 +148,36 @@ derivative work. These rules are part of the pipeline, not advice to users:
    the mod's observed behaviour (the oracle and the harness), its own data files and its
    public documentation. The repository holds the pipeline, the API, metadata (ids, names, versions, licences, counts)
    and test fixtures we write ourselves.
-5. **Contacting authors or publishing any port is the council's call.** Agents ask first.
 
-This is engineering policy, not legal advice. Before anything is published, the council decides,
+   **Starling** (this fork) narrows the rule by licence: a mod whose code is MIT, or under another
+   licence that allows copying and modifying it, may be read and its code ported, with its
+   copyright and licence notice kept beside what came from it (`licenses/`). Create's code is
+   MIT (its assets are All Rights Reserved and stay out). Mods under any other licence keep
+   rule 4 as written.
+
+   A port whose code may be shared but whose assets may not ships without them, and the game
+   fetches them on the player's device from the mod's own file on Modrinth (Starling,
+   `horizon_mods::fetch`), as `prepare` gets Minecraft's from Mojang. The manifest names the
+   file by its SHA-512 and the folders the game takes from it:
+
+   ```toml
+   [assets.fetch]
+   modrinth = "create"
+   version = "6.0.10+mc1.21.1"
+   file = "create-1.21.1-6.0.10.jar"
+   size = 19123767
+   sha512 = "11cc8fc0…"
+   take = ["assets/create/"]
+   ```
+
+   The first start with the mod on asks Modrinth for the file with that hash, downloads it from
+   Modrinth's CDN, checks it and unpacks the folders as `carry` does (the same skipped paths, the
+   `items/` definitions) into `cache/mod-assets/`; the mod's content reads them as its own, its
+   own files winning. The jar's code never runs and the jar is deleted. Without them (no network)
+   the mod loads untextured and its row on the Mods page says why.
+5. **Contacting authors or publishing any port is Ludovic's call.** Agents ask first.
+
+This is engineering policy, not legal advice. Before anything is published, Ludovic decides,
 with advice if needed.
 
 ## What packs need, and what runs today
@@ -228,7 +255,7 @@ shape. It selects a list of boxes by one template state property:
 ```
 
 Each box is `[min_x, min_y, min_z, max_x, max_y, max_z]` in block units.
-Each value of the template property needs an entry. Multiple boxes form a union;
+Each value of the template property needs an entry. Up to 16 boxes form a union;
 an empty list is an empty shape. Invalid bounds or values reject the content root.
 Without `shapes`, both shapes remain the template's. Other properties such as
 occlusion, light, and support still come from the template.
@@ -244,6 +271,69 @@ data tier without code. Templates also give mod blocks every behaviour Horizon a
 implements and the harnesses already check. Items work the same way (`"template":
 "minecraft:diamond"`, overriding `max_stack_size`, `rarity`, `crafting_remainder` and any
 data component in `components`; a block's item takes `components` too).
+
+A block shaped unlike its template declares its own shape (Starling): `"properties": {"shape":
+[[0, 6, 0, 16, 10, 16], [5, 0, 5, 11, 16, 11]]}`, boxes in sixteenths as model elements are
+(-16 to 32: a block out at most), made for a state facing up (or along y) and turned to each
+state's `facing`, else its `axis`, as Create's shapers are. Its outline and collision are
+those boxes, and it hides none of its neighbours' faces nor their light (a cogwheel on a
+chain's template, a crushing wheel that is a whole block but lets its neighbours show).
+
+
+A block that keeps items of its own declares the **machine** it is, `"machine": "depot" |
+"basin" | "belt" | "burner" | "funnel" | "chute"` (Starling, `machines.json` in the root): its block entity
+is a tag the chunk saves (its id its block's), sent to the players near with a Starling-only
+block entity type, and its items drop when it breaks (game/machine_entities.rs). Hoppers put into
+a depot, a millstone, a basin or a saw and take from their outputs. A `funnel` (its states'
+`facing`, `extracting` and `powered`) faces away from the inventory behind it: it puts what comes
+in at its open side into it, or extracts and drops what it gives every 8 ticks (one item, a
+`brass` one's block up to a stack), while no redstone signal is beside it; a `*_belt_funnel` over
+a belt takes what passes off it, or pushes onto it (its `shape`: `pulling`, `pushing`,
+`retracted`, `extended`), and a sideways funnel placed over a belt or depot becomes one
+(game/funnels.rs). Items fall through a `chute` (its `facing` down, or a diagonal one's way) from
+the inventory above or landing on it to the one below, the chute it leads into, or dropped
+(game/chutes.rs). A block may also declare `models`, more models the game draws for it in the
+order its machine names them (a blaze burner's blaze, rods and flame: `block-models.json`).
+
+A block can also be a **kinetic part** (Starling: rotation passed from block to block, as
+Create's; `horizon_client::kinetics`): `"kinetic": { "part": "shaft" | "cogwheel" |
+"large_cogwheel" | "gearbox" | "motor" | "crank" | "drill" | "crushing_wheel" | "millstone" |
+"press" | "mixer" | "fan" | "water_wheel" | "clutch" | "gearshift" | "belt" | "saw" | "bearing" |
+"arm", "rpm": 16,
+"spins": true, "half": "<ns>:block/<model>", "extra": "<ns>:block/<model>", "stress": 4,
+"capacity": 32 }`. `stress` is what a part takes from its network per RPM it turns at, `capacity`
+what a source gives per RPM it turns the network at; a network taking more than its sources give
+stands still (Create's stress units). Its axis or facing is its state's `axis`
+or `facing` (a shaft-like part with only a `facing`, a water wheel, is an axle along it). A part that turns whole (`spins`) declares `"render_shape": "ENTITYBLOCK_ANIMATED"`
+in its properties, so the terrain leaves it to the game, which draws it turning; `half` is a
+model drawn turning at each face it joins through (a gearbox's shaft ends), `extra` one turning
+with it (a crank's handle), turned as the blockstate turns the block's own model unless
+`"extra_facing": "north"` (or another direction) says which way it is made pointing; it is then
+turned from there to the state's `facing`. The game draws only the faces of these models that
+look at the camera, as the terrain does. Where the game simulates the world (its own server, not a
+remote one), a `drill` turned through its back breaks the block it faces and `crushing_wheel`s two
+apart turning towards each other crush the items that fall between them, by the content root's
+`create:crushing` (else `create:milling`) recipes; a hopper facing the gap fills it
+(`game/kinetic_machines.rs`, ported from Create's code, MIT). A `millstone` (a small cogwheel
+also joined from below) mills what falls on it or a hopper puts in; a `press` (an axle along its
+facing) presses a depot's item two blocks below, items lying under it, or compacts a basin's
+(`create:compacting`, and 2x2 and 3x3 crafting); a `mixer` (a small cogwheel) mixes a basin's
+two blocks below (`create:mixing`, shapeless crafting, fluids, heat); a `fan` blows or pulls
+items along its current and water, lava, fire and soul fire in it wash, blast, smoke and haunt
+them (game/processing.rs, basins.rs, fans.rs). A `water_wheel` is a source the water flowing past
+it turns, 8 RPM; a `clutch` breaks and a `gearshift` reverses its axle while powered. `head` and
+`pole` name the models a press or a mixer moves down as it works. A `saw` facing sideways cuts the
+wood, leaves and plants it faces as a drill does and fells the tree above, which tips over away
+from it and breaks where it lands (Starling: Create breaks it standing); facing up it is an
+axle across it (its `axis_along_first`) cutting the items put on it (`create:cutting`, the
+stonecutter's recipes, and the wood recipes Create makes as the game loads), its `models` the
+blade's: sideways running, reversed and still, then upright (game/saws.rs). A `bearing` (a
+drill's axle behind it, its `models` its top) carries the blocks attached in front of it round
+its facing's axis, a windmill one (its id says so) being a source by its sails; an `arm` (a
+small cogwheel about y, joined below or, `ceiling`, above; its `models` its parts) moves items
+between the points marked with it in hand before it is placed (game/bearings.rs, arms.rs).
+The build gathers
+the parts in the root's `kinetic.json`.
 
 How the game loads them, without touching vanilla's path:
 
@@ -288,10 +378,7 @@ How the game loads them, without touching vanilla's path:
   (a multipart value the block does not have), a block model that is missing or does not parse,
   and a recipe that does not parse are logged and skipped: the block gets no model or the
   missing model, the recipe is absent, everything else loads. Vanilla's own files never hit
-  these paths. A recipe whose `type` no installed mod registers — a carried mod's own machine
-  recipe, `oritech:assembler` before its port exists — is logged and skipped the same way; one
-  whose namespace is vanilla's or an installed code mod's is refused whole, as that code was to
-  register it.
+  these paths.
 - Multiplayer works when the server and its players run the same content mods: a client whose
   mods add different blocks, items, effects, entity types or menus is refused when it joins.
 - Not in 0.2: worlds opened without a mod they used (vanilla turns unknown blocks into air; we
@@ -323,20 +410,16 @@ them all for what a player's machine can port (content mods of the data tier), a
 launcher's "Import modpack" does:
 
 ```
-cargo run -p horizon-port-pack-cli -- import ~/Downloads/pack.mrpack ~/.horizon/ports/pack
-cargo run -p horizon-port-pack-cli -- inventory ~/.horizon/ports/pack     # --offline reuses modrinth.json
-cargo run -p horizon-port-pack-cli -- fetch ~/.horizon/ports/pack         # the portable mods' jars, or name them
+cargo run -p horizon-port-pack -- import ~/Downloads/pack.mrpack ~/.horizon/ports/pack
+cargo run -p horizon-port-pack -- inventory ~/.horizon/ports/pack     # --offline reuses modrinth.json
+cargo run -p horizon-port-pack -- fetch ~/.horizon/ports/pack         # the portable mods' jars, or name them
 #   --from <folder>: copy the player's own jars (an installed instance, a downloads folder)
-cargo run -p horizon-port-pack-cli -- carry ~/.horizon/ports/pack         # content mods with a jar, or name them
+cargo run -p horizon-port-pack -- carry ~/.horizon/ports/pack         # content mods with a jar, or name them
 #   --resources <prepared root>: only templates Horizon's tables have
-cargo run -p horizon-port-pack-cli -- report ~/.horizon/ports/pack        # coverage.json and coverage.md
-cargo run -p horizon-port-pack-cli -- events ~/.horizon/ports/pack/jars   # NeoForge events the mods listen to, and their hooks
-cargo run -p horizon-port-pack-cli -- port ~/Downloads/pack.zip ~/.horizon/ports/pack [--from <folder>] [--resources <root>]
+cargo run -p horizon-port-pack -- report ~/.horizon/ports/pack        # coverage.json and coverage.md
+cargo run -p horizon-port-pack -- events ~/.horizon/ports/pack/jars   # NeoForge events the mods listen to, and their hooks
+cargo run -p horizon-port-pack -- port ~/Downloads/pack.zip ~/.horizon/ports/pack [--from <folder>] [--resources <root>]
 ```
-
-The executable is still named `horizon-port-pack`. Its tool-layer package supplies the download
-host policy from `horizon-addresses`; the reusable `horizon-port-pack` library takes that policy
-from its caller, so the launcher and CLI follow the same checked redirect rules.
 
 ### Data packs in mod jars
 
@@ -402,7 +485,7 @@ events a mod listens to and the capabilities it uses. A listener is an `@Subscri
 parameter, or a method reference or lambda that takes one event
 (`NeoForge.EVENT_BUS.addListener(this::onTick)`). It looks each name up in the hook catalog's
 `neoforge` names, generated at build time from the Rust hook declarations (see the
-[hook notes](https://github.com/horizon-rust/horizon/tree/main/crates/horizon-mod-vocab/src/hooks)). An optional JSON
+[hook notes](https://arismoko.github.io/horizon/reference/hook-notes.html)). An optional JSON
 file with `hooks` entries containing `name` and `neoforge` can replace those labels for a report.
 Over a folder of jars it ranks the names by how many mods use them. Each name gets one of eight answers:
 
@@ -419,7 +502,7 @@ Over a folder of jars it ranks the names by how many mods use them. Each name ge
 - none.
 
 The load-phase events follow the modding book's
-[load phases](https://github.com/horizon-rust/horizon/blob/main/docs/modding/src/concepts/load-phases.md).
+[load phases](https://arismoko.github.io/horizon/concepts/load-phases.html).
 `FMLCommonSetupEvent`'s work goes in `Hooks::register`, then the first server reload.
 `FMLLoadCompleteEvent`'s goes after the initial config and before `server_about_to_start`.
 `FMLDedicatedServerSetupEvent`'s goes in `server_about_to_start`, when its `dedicated` flag is set.
@@ -504,13 +587,8 @@ whose shapes, sounds, set type and wood type match best, with the mod's own hard
 resistance, light, tool need, friction, map colour and sounds as overrides. `--resources
 <prepared>` limits templates to blocks Horizon's tables have. `carry-report.json` lists, per
 block, what the template does not reproduce (other shapes, sounds no vanilla block has, a class
-of its own), and the blocks left out. When no vanilla block of the class has the block's states,
-the one sharing the most of its properties is the template and the block declares the rest
-(`state_properties`, with its defaults in `default_state`): an ore with a `lit` flag, a pillar with a
-growth stage. Only a block with a property name or value the content format cannot spell (upper
-case, say) is left out for its states. An ore's template drops the experience the oracle exports for it
-(`xp_range`, a `DropExperienceBlock`'s `xpRange`): iron ore for none, diamond ore for 3–7; with facts exported before
-that, a template dropping none. An item of a vanilla tool or armour class
+of its own), and the blocks left out: those whose vanilla class has no vanilla block with the
+same states (Macaw's garage doors, multi-part gates). An item of a vanilla tool or armour class
 (`SwordItem`, `PickaxeItem`, `ArmorItem`, ...) gets the iron item of that class and slot as its
 template, and the oracle's durability, attribute modifiers, tool rules, enchantability and repair
 items as a component patch over it, minus what the template already has (`--resources` gives the
@@ -526,14 +604,6 @@ include them with the fewest left over (models often ignore `powered` or `waterl
 block's name breaking ties (`_pane`, `_gate`, `_trapdoor`). Walls and vines have the same
 property names; sides tested as `true` / `false` make a vine (Chipped's 11 vines, which the game
 refused as walls: their blockstates did not load).
-
-A mod's own processing recipes (a crusher's, an alloy smelter's) are recipes of a type the game
-has no recipe for. When one is a plain processing recipe - an input list, an output list and a
-time - carry writes it to `data/<id>/horizon/machine/<type path>.json`, grouped by recipe type:
-inputs in 26.3's ingredient form (`"id"`, `"#tag"`), outputs with their count and chance, the
-time in ticks and the energy in FE. Only the mod's own recipe types become machines, and a recipe
-whose result is an item the mod does not declare is left out as its recipe is. `carry-report.json`
-counts the machines and their recipes.
 
 ### 1. Import
 
@@ -642,28 +712,34 @@ Two cases the oracle fills in:
     mixin that keeps lakes out of its structures. Over chunks -64..63 that adds 13 starts at
     seed 1234 (pirate ships, churches, a tavern, the castle in the sky...) and 16 at seed 2,
     and every other start stays as it was.
-  - **Processors written in Java** that carry does not turn into the game's own types are
-    taken out of their lists and counted in the carry report (#822). The game, like vanilla,
-    refuses a list holding a type it does not know, and with it every pool naming the list.
-    A structure with such a processor generates without what it adds. The ones carried are
-    described below (spawners, pillars, fluid fixes, structure voids, rule tests, waterlogging,
-    Lithostitched's). Still taken out: YUNG's processors and Formations'.
+  - **Processors written in Java** are taken out of their lists (#822). The game, like
+    vanilla, refuses a list holding a type it does not know, and with it every pool naming the
+    list. The structures now generate undecorated (no pillars under them, spawners as the
+    template has them); 1,427 processors of 146 types in ATM10's mods, the most common
+    `lithostitched:block_swap`, Formations' `biome_replacements` and Repurposed Structures'
+    pillar, fluid and void processors.
   - **Spawner processors** carried as data (`horizon-port-pack/src/processors.rs`). Most
     chests in the mods' templates already name their loot table; what the Java processors add
     is the spawners' mobs. Moog's and Repurposed Structures' spawner randomizing processors
     become `horizon:spawner_mobs` (a weighted mob per spawner, picked with the placement's
     random as theirs do, and the spawner NBT they write; Repurposed's `rs_spawners` lists are
-    written in). Moog's vanilla loot swap acts only when a "replace vanilla" preset is on, and
-    they ship off. Moog's trial
+    written in). YUNG's Better Dungeons and Better Desert Temples turn a spawner or a
+    placeholder block (gravel, bone block, yellow wool...) into a spawner of a fixed mob: that
+    is vanilla's `rule` processor with an `append_static` block entity. Moog's vanilla loot
+    swap acts only when a "replace vanilla" preset is on, and they ship off. Moog's trial
     spawner and vault processors keep the block and change its block entity: one `rule` per
     block state, with the game's `horizon:edit` modifier, which takes out the state the
     template was saved with (a vault saved with `state_updating_resumes_at` far in the future
     never opens; a spawner's saved `spawn_data` blocks its own mobs) and merges in the
     spawner's normal and ominous configs (by id: the carry upgrades `trial_spawner/` files'
-    mobs to 26.3's `equipment`) or the vault's loot table and key. YUNG's own processors
-    (Better Dungeons' spawners and chests, Better Desert Temples' placeholder blocks, YUNG's
-    pillars, Better Ocean Monuments' ten) are not carried: they stay Java and are dropped until
-    the specification of YUNG's API covers them (see YUNG's API below).
+    mobs to 26.3's `equipment`) or the vault's loot table and key. Better Desert Temples'
+    placeholder blocks (orange, red and white glass, blue and yellow concrete, red wool,
+    polished diorite, blank pots) become what its processors make of them: the fixed swaps as
+    vanilla's `rule`, the random ones (suspicious sand, sand and sandstone, upside-down stairs,
+    cobwebs, sherds on the pots) as the game's `horizon:pick`, on the same `nextFloat` as the
+    mod. Better Dungeons' small dungeons keep one chest and each other one with a fifth's
+    chance, two at most (the game's `horizon:count_cap`, counted per placement as the mod's
+    DungeonContext is): 12 chests in five small dungeons at seed 1234 become 6.
     Lithostitched's processors (all in ChoiceTheorem's Overhauled Village in ATM10) are the
     game's own types, read as the mod writes them. `block_swap` keeps the properties the new
     block can have: a farm's ripe wheat becomes ripe carrots, but beetroot, whose age stops at
@@ -690,12 +766,29 @@ Two cases the oracle fills in:
     block down to the ground, with the processor list they run on each of its blocks written
     in), Repurposed's bottom pillars `horizon:bottom_pillar`, their fluid fix (a wall of the
     structure's block over water and lava sources next to its open blocks)
-    `horizon:close_off_fluid_sources`. They write only in the chunk being generated, as the mods
-    do. Dropped processors went from 570 to 456 in Repurposed Structures (its pillars, bottom
-    pillars and fluid fixes: 242 lists) and 14 to 1 in Moog's; the structure starts are the
-    same. Around spawn at seed 1234, 1,515 blocks change: the
+    `horizon:close_off_fluid_sources`, and YUNG's pillars (Better Fortresses, Better Jungle
+    Temples) and Better Fortresses' stair supports `horizon:yung_pillar` and
+    `horizon:stair_pillar`. They write only in the chunk being generated, as the mods do.
+    Dropped processors went from 570 to 456 in Repurposed Structures (its pillars, bottom
+    pillars and fluid fixes: 242 lists), 14 to 1 in Moog's, 10 to 5 in Better Fortresses and
+    52 to 50 in Better Jungle Temples; the structure starts are the same (382 starts, 37,451
+    pieces in chunks -64..63, seed 1234). Around spawn at seed 1234, 1,515 blocks change: the
     382 red glass placeholders under Repurposed's ocean outpost and pyramids become prismarine
-    columns, and their gravel and prismarine pillars reach the sea floor.
+    columns, and their gravel and prismarine pillars reach the sea floor. In the Nether, the
+    Better Fortresses fortress at chunk (-23, 9) stands on its pillars: its terracotta
+    placeholders become nether bricks and 41,487 blocks of air (and 2,163 of lava) under it
+    become brick and magma columns down to the netherrack, 64,568 blocks changed in its 180
+    chunks (the huge fungi there grow around the columns).
+    Better Ocean Monuments' ten processors are carried as well, so its monuments are no longer
+    dry: its templates are mostly air, which its air processor turns to water below the sea
+    level (the game's `horizon:flood_air`); its waterlog processor (`horizon:waterlog`)
+    waterlogs what can be and marks the water on the chunk's edges for postprocessing, its
+    structure void keeps the world's block (`horizon:keep_world_block`), its placeholder
+    blocks become slabs, sponges, seagrass, gravel and aged copper (vanilla's `rule`, and
+    `horizon:pick` with a new `nextFloat` for each chance, as the mod draws), and its legs and
+    Better Witch Huts' log and fence legs are `horizon:yung_pillar`. In the monument at chunk
+    (2, 8) (seed 1234), 318,512 blocks of air become water and none is left between y 30 and
+    60 (227,034 before); its 5,142 placeholder blocks are gone.
     Repurposed's opposite fix, which walls off the air and other liquids beside its ocean
     mineshafts' water, is `horizon:close_off_air_sources` (its 4 lists). It runs in the mod's
     order, so the walls it builds keep the later blocks of the template from the mod's "where
@@ -708,10 +801,12 @@ Two cases the oracle fills in:
     plain rails over a block that can occlude, which stay (waterlogged where the world holds
     water). Repurposed's dropped processors go from 253 to 182.
     Still taken out: Formations' biome replacements, blocks aged or propped up.
-    In the Nether of the 128×128-chunk square (seed 1234), the 52 empty spawners of Moog's
-    Nether Structures are filled (162, up from 110). Chests are unchanged. The game read loot
-    tables from `data/minecraft/` only, so every chest naming a mod's table opened empty; it
-    now reads every namespace, and an
+    In the 128×128-chunk square (seed 1234), every spawner of a mod structure now has its mob:
+    in the Overworld 83 Better Dungeons spawners held the template's placeholder pig and 17 of
+    Moog's were empty (763 spawners with a mob, up from 628); in the Nether the 52 empty ones
+    in Moog's Nether Structures are filled (162, up from 110). Chests are unchanged: 2,777
+    and 1,405 with a loot table. The game read loot tables from `data/minecraft/` only, so every one of
+    those chests naming a mod's table opened empty; it now reads every namespace, and an
     integer field written as a float (`"rolls": {"min": 3.0, ...}`, as Towns and Towers
     writes them) counts as vanilla's int codecs count it. Of the 675 chest and other
     non-block tables in ATM10's carried mods, 534 now fill a chest (seed 1; none before).
@@ -765,18 +860,20 @@ Two cases the oracle fills in:
     `add_template_pool_elements` modifiers whose load conditions hold for the mods ported
     along, and from CTOV's Java registration: its 21 village types and 11 outposts join
     vanilla's `villages` and `pillager_outposts` with the mod's default weights.
-  - **YUNG's API** (first #839, #846 in the game and #840, #847 in carry; redone from a
-    clean-room specification in `379692f355`). `horizon-port-pack` carries
-    `yungsapi:yung_jigsaw` structures and `yungsapi:yung_single_element` pool elements as the
-    mods write them (`yung.rs`), and the game draws from their pools the way YUNG's API does:
-    `is_priority` entries first, then weighted picks, an element's `name` capped at its
-    `max_count` (the start not counted), `min_required_depth`, and `ignore_bounds` placing
-    without the free-space test. What it does not run yet is counted by name in the carry
-    report: a structure's `adapt_noise`, `max_y`, `min_y` and `enhanced_terrain_adaptation`, and
-    an element's `condition`, `enhanced_terrain_adaptation` and `modifiers`. YUNG's other
-    structure, placement and processor types are left to the general code, which lists them as
-    unsupported or drops them: nothing writes the `horizon:yungsapi` and `horizon:disables`
-    keys any more, and no YUNG placement becomes a `horizon:` key.
+  - **YUNG's API** (#839, #846 in the game; #840, #847 in carry). `yungsapi:yung_jigsaw` and its
+    elements become vanilla's jigsaw and single element, with their rules under
+    `horizon:yungsapi`. The game assembles them as YUNG's `JigsawManager` does: priority
+    pieces, caps by name, depth ranges, `ignore_bounds` and the conditions tree, with
+    `piece_in_range`. Dead-end pools swap a piece that got no child for one of its dead-end
+    pool, and once the layout is done each piece's modifiers can turn it into another template
+    (`transform`) or place it last (`delay_generation`). Better Fortresses' bridges need all
+    three: over seed 1234's Nether chunks -64..63 it goes from 3,765 to 4,106 pieces. YUNG's
+    placements become `horizon:` keys on a random spread: `horizon:exclusion_zone` for the
+    enhanced exclusion zone, `horizon:avoid_biomes` for the temples' ocean and river search,
+    `horizon:ring_sections` for Better Strongholds' rings. `horizon:disables` on a YUNG
+    structure turns off the vanilla type its mod's mixin turns off. It is written only when
+    the game can start the replacement, so vanilla mineshafts stay while Better Mineshafts (a
+    Java type) can't.
   - **Repurposed Structures' and Moog's own assembler** (#850 in the game, #851 in carry). Both
     lay out their jigsaws with `PieceLimitedJigsawManager`, not vanilla's. Their structures, the
     Nether variants too, get `horizon:piece_limited`: `y_allowance`, burying, the pools whose
@@ -784,13 +881,14 @@ Two cases the oracle fills in:
     structure's piece caps and required pieces from the mod's `*_pieces_spawn_counts` files.
     The game assembles them the mods' way and runs their post-layout steps (centring,
     burying, the Nether land search).
-  - **Enhanced terrain adaptation.** MoogsStructureLib adds a kernel of its
+  - **Enhanced terrain adaptation.** YUNG's API and MoogsStructureLib add a kernel of their
     own to the Beardifier: its own size and falloff, carving or burying above and below each
     piece's floor. Carry writes it as `horizon:enhanced_terrain_adaptation` on the structure
     and on pool elements with their own (docs/modding/src/how-to/content-mods.md), and the game sums it after vanilla's
-    terrain density. In seed 1234's terrain before structures are placed, Moog's mega
-    fortress band held 45 % netherrack and now 30 %. YUNG's API has a kernel too, which carry
-    does not write: it is counted as lost in the carry report (see YUNG's API above).
+    terrain density. In seed 1234's terrain before structures are placed, Better Fortresses'
+    pieces held 39 to 41 % netherrack and now 3 to 7 %, the mod's open bridges; Moog's mega
+    fortress band 45 % and now 30 %; Better Strongholds' pieces, buried, go from 92 to 97 %
+    solid to 99 %, closing the caves that cut through them.
 
 
   Each mod's `carry-report.json` lists what was mapped, the rules and processors lost by name,
@@ -810,7 +908,7 @@ Two cases the oracle fills in:
     - Repurposed's mineshafts, mansions and monuments, Better Mineshafts and two Better
       Dungeons types: Java structure types;
     - the block processors written in Java
-      (YUNG's processors: its banners, decorations, pillars and Better Strongholds' legs);
+      (YUNG's banners and decorations, Better Strongholds' legs, Lithostitched's block swaps);
   - **Formations** (Overworld and Nether: 50 structures, 128 pool elements) places one
     template per start at a height found in the noise columns under its corners and centre: on
     the surface, on water or lava, or in a cave (on its floor, under its ceiling, buried in
@@ -891,7 +989,7 @@ through the step-4 upgrader and compares only the mod's own ids and effects.
 
 ```
 python3 tools/neoforge_oracle.py export --jars <mods> --deps <their libraries> --out <work>/oracle/facts.json
-cargo run -p horizon-port-pack-cli -- carry <work> --resources .local/horizon-client/26.3
+cargo run -p horizon-port-pack -- carry <work> --resources .local/horizon-client/26.3
 python3 tools/mod_port_harness.py --work <work>      # or --jars/--deps to export first
 ```
 
@@ -1164,7 +1262,7 @@ Adventure lost three of YUNG's mods at start ("both use the namespace yungsapi")
 the mods that need porting (not counting performance mods and libraries), 2 of 81 ported partly, 20 of 66 and 42 of
 375. Every ported mod is Partial: their Java code (block entities, entities, Mixins) doesn't come along.
 
-## Open questions for the council
+## Open questions for Ludovic
 
 - Contacting authors of permissively licensed mods to publish ports (none contacted).
 - Whether players should run code-port agents themselves (their own Claude Code or Codex

@@ -68,7 +68,7 @@ impl Game<'_> {
         if self.target_level(target) != self.dim {
             return None;
         }
-        let id = super::wire_entity_id_to_u32(self.network_entity_id(target)?);
+        let id = u32::try_from(self.network_entity_id(target)?).ok()?;
         self.entity(id)
     }
 
@@ -352,19 +352,14 @@ impl Game<'_> {
         })
     }
 
-    /// `AbstractArrow.isCritArrow`, for an arrow or a mob's trident.
+    /// `AbstractArrow.isCritArrow`, for an arrow.
     pub(super) fn projectile_critical(&self, projectile: ProjectileRef) -> Option<bool> {
         let p = self.native_projectile(projectile)?;
-        matches!(
-            p.kind,
-            ProjectileKind::Arrow { .. } | ProjectileKind::Trident { .. }
-        )
-        .then(|| p.critical())
+        matches!(p.kind, ProjectileKind::Arrow { .. }).then(|| p.critical())
     }
 
     /// `AbstractArrow.setCritArrow`; clients see the flag at once through the
-    /// entity data. False for a stale handle or a projectile that is neither
-    /// an arrow nor a trident.
+    /// entity data. False for a stale handle or a projectile that is not an arrow.
     pub(super) fn projectile_set_critical(
         &mut self,
         projectile: ProjectileRef,
@@ -374,10 +369,7 @@ impl Game<'_> {
             return false;
         };
         self.creatures.projectiles.update(index, |p| {
-            if !matches!(
-                p.kind,
-                ProjectileKind::Arrow { .. } | ProjectileKind::Trident { .. }
-            ) {
+            if !matches!(p.kind, ProjectileKind::Arrow { .. }) {
                 return false;
             }
             p.set_critical(critical);
@@ -397,7 +389,7 @@ mod tests {
     use mod_api::WorldEpoch;
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources"]
     fn a_boat_owned_snowball_excludes_its_owner_until_it_leaves() {
         use horizon_client::projectiles::{Hit, ProjectileWorld};
         use horizon_core::geometry::Aabb;
@@ -460,7 +452,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources"]
     fn a_vehicle_owned_trident_does_not_scale_damage_as_a_living_attacker() {
         use horizon_client::projectiles::Hit;
         with_game(|game| {
@@ -476,7 +468,7 @@ mod tests {
             ));
             let boat = game.entity(boat_id).unwrap();
             game.add_projectile(Projectile::new(
-                ProjectileKind::Trident { critical: false },
+                ProjectileKind::Trident,
                 Vec3::new(3.0, 0.0, 0.0),
                 None,
             ));
@@ -509,7 +501,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources"]
     fn projectile_handles_read_and_write_owner_deflection_and_arrow_state() {
         with_game(|game| {
             game.options.dedicated = Some(Vec::new());
@@ -671,7 +663,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources"]
     fn trident_and_rocket_handles_narrow_and_turn_with_their_own_random() {
         with_game(|game| {
             game.options.dedicated = Some(Vec::new());
@@ -777,7 +769,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources"]
     fn deflection_follows_vanilla_for_wind_charges_owners_random_and_known_speed() {
         with_game(|game| {
             game.options.dedicated = Some(Vec::new());
@@ -867,7 +859,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources"]
     fn momentum_follows_a_boats_displacement_and_a_refused_blow_still_attacks() {
         with_game(|game| {
             game.options.dedicated = Some(Vec::new());

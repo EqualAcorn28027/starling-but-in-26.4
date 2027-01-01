@@ -6,54 +6,35 @@ struct World;
 impl mod_api::Backend for World {}
 mod_api::impl_backend_areas!(World, except(items));
 impl ItemsBackend for World {
-    fn item_bundle_slots_configured(
+    fn item_bundle_slots(
         &self,
         stack: &mod_api::ItemStack,
-        _: &mod_api::BundleConfig,
-    ) -> Result<Option<Vec<Option<mod_api::ItemStack>>>, mod_api::BundleReadError> {
-        Ok(Some(vec![Some(stack.clone())]))
+    ) -> Option<Vec<Option<mod_api::ItemStack>>> {
+        Some(vec![Some(stack.clone())])
     }
-    fn item_bundle_capacity_configured(
+    fn item_bundle_capacity(
         &self,
         _: &mod_api::ItemStack,
-        _: &mod_api::BundleConfig,
         slot: usize,
         _: &mod_api::ItemStack,
-    ) -> Result<u32, mod_api::BundleReadError> {
-        Ok(if slot == 0 { 13 } else { 0 })
+    ) -> u32 {
+        if slot == 0 { 13 } else { 0 }
     }
-    fn item_bundle_insert_slot_configured(
+    fn item_bundle_insert_slot(
         &self,
         stack: &mod_api::ItemStack,
-        _: &mod_api::BundleConfig,
         slot: usize,
         item: &mod_api::ItemStack,
-    ) -> Result<Option<(u32, mod_api::ItemStack)>, mod_api::BundleReadError> {
-        Ok((slot == 0).then(|| (item.count().min(13), stack.clone())))
+    ) -> Option<(u32, mod_api::ItemStack)> {
+        (slot == 0).then(|| (item.count().min(13), stack.clone()))
     }
-    fn item_bundle_extract_configured(
+    fn item_bundle_extract(
         &self,
         stack: &mod_api::ItemStack,
-        _: &mod_api::BundleConfig,
         slot: usize,
         max: u32,
-    ) -> Result<Option<(Option<mod_api::ItemStack>, mod_api::ItemStack)>, mod_api::BundleReadError>
-    {
-        Ok((slot == 0 && max > 0).then(|| (Some(stack.clone()), stack.clone())))
-    }
-    fn item_bundle_metrics(
-        &self,
-        _: &mod_api::ItemStack,
-        _: &mod_api::BundleConfig,
-    ) -> Result<Option<mod_api::BundleMetrics>, mod_api::BundleReadError> {
-        Ok(Some(mod_api::BundleMetrics::new(
-            0.5,
-            false,
-            Some(mod_api::ItemBar {
-                width: 7,
-                color: 0x7087FF,
-            }),
-        )))
+    ) -> Option<(Option<mod_api::ItemStack>, mod_api::ItemStack)> {
+        (slot == 0 && max > 0).then(|| (Some(stack.clone()), stack.clone()))
     }
 }
 impl mod_api::Host for World {
@@ -94,46 +75,22 @@ fn bundle_backend_operations_round_trip() {
         unsafe { boundary::serve(id, &mut *cx.borrow_mut(), bytes, &mut out) }.unwrap();
         out.into_bytes()
     })));
-    let config = mod_api::BundleConfig::vanilla();
     assert_eq!(
-        guest::Guest.item_bundle_slots_configured(&stack, &config),
-        Ok(Some(vec![Some(stack.clone())]))
+        guest::Guest.item_bundle_slots(&stack),
+        Some(vec![Some(stack.clone())])
+    );
+    assert_eq!(guest::Guest.item_bundle_capacity(&stack, 0, &stack), 13);
+    assert_eq!(guest::Guest.item_bundle_capacity(&stack, 1, &stack), 0);
+    assert_eq!(
+        guest::Guest.item_bundle_insert_slot(&stack, 0, &stack),
+        Some((3, stack.clone()))
     );
     assert_eq!(
-        guest::Guest.item_bundle_capacity_configured(&stack, &config, 0, &stack),
-        Ok(13)
-    );
-    assert_eq!(
-        guest::Guest.item_bundle_capacity_configured(&stack, &config, 1, &stack),
-        Ok(0)
-    );
-    assert_eq!(
-        guest::Guest.item_bundle_insert_slot_configured(&stack, &config, 0, &stack),
-        Ok(Some((3, stack.clone())))
-    );
-    assert_eq!(
-        guest::Guest.item_bundle_extract_configured(&stack, &config, 0, 1),
-        Ok(Some((Some(stack.clone()), stack.clone())))
-    );
-    assert_eq!(
-        guest::Guest.item_bundle_metrics(&stack, &config),
-        Ok(Some(mod_api::BundleMetrics::new(
-            0.5,
-            false,
-            Some(mod_api::ItemBar {
-                width: 7,
-                color: 0x7087FF,
-            }),
-        )))
+        guest::Guest.item_bundle_extract(&stack, 0, 1),
+        Some((Some(stack.clone()), stack.clone()))
     );
     use mod_api::ResourceHandler;
-    let custom =
-        mod_api::BundleConfig::new(mod_api::ComponentId::new("sample:pouch_contents").unwrap())
-            .with_capacity_multiplier(2);
-    let handler = mod_api::BundleItems::with_config(
-        mod_api::ItemPlace::PlayerSlot { player: 7, slot: 0 },
-        custom,
-    );
+    let handler = mod_api::BundleItems::new(mod_api::ItemPlace::PlayerSlot { player: 7, slot: 0 });
     assert_eq!(handler.size(&mut guest::Guest), 1);
     assert_eq!(handler.amount(&mut guest::Guest, 0), 3);
     assert_eq!(

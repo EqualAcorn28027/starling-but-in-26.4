@@ -70,7 +70,7 @@ fn run(game: &mut Game<'_>, commands: &[&str]) {
 /// to it with it. The wire between connected to the torch when it was placed, and loses it again: a
 /// wire that has lost its connection is a cross, not a dot (`RedStoneWireBlock.getConnectionState`).
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_block_that_pops_off_in_the_neighbours_notice_leaves_the_wire_a_cross() {
     let mut game_resources = None;
     let mut game = game(&mut game_resources);
@@ -93,7 +93,7 @@ fn a_block_that_pops_off_in_the_neighbours_notice_leaves_the_wire_a_cross() {
 
 /// With nothing to take it off again the torch stays, and the wire is the line it connected.
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_torch_that_stays_connects_the_wire_in_a_line_and_powers_it() {
     let mut game_resources = None;
     let mut game = game(&mut game_resources);
@@ -120,7 +120,7 @@ fn a_torch_that_stays_connects_the_wire_in_a_line_and_powers_it() {
 /// changed and its update tag reaches the clients. Horizon applied the edit
 /// without marking the chunk.
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn editing_a_command_block_marks_its_chunk() {
     let mut resources = None;
     let mut game = game(&mut resources);
@@ -143,47 +143,11 @@ fn editing_a_command_block_marks_its_chunk() {
     );
 }
 
-/// `handleSetCommandBlock` calls `onUpdated` (the mark that saves the block
-/// entity and sends its update) only when command blocks are enabled: with
-/// the gamerule off the edit lands but the chunk is not marked.
-#[test]
-#[ignore = "daily"]
-fn editing_a_command_block_does_not_mark_its_chunk_when_command_blocks_are_off() {
-    let mut resources = None;
-    let mut game = game(&mut resources);
-    run(&mut game, &["setblock 5 100 2 command_block[facing=up]"]);
-    let edit = super::command_blocks::CommandBlockEdit {
-        pos: (5, 100, 2),
-        command: "say hi".into(),
-        track_output: false,
-        mode: horizon_client::command_block::Mode::Redstone,
-        conditional: false,
-        auto: false,
-    };
-    assert!(game.run_command("gamerule command_blocks_work false"));
-    game.world.modified.clear();
-    if let Some(log) = game.world.block_log.as_mut() {
-        log.clear();
-    }
-    game.apply_command_block(&edit);
-    assert!(
-        !game.world.modified.contains(&(0, 0)),
-        "no onUpdated while command blocks are off"
-    );
-    assert!(game.run_command("gamerule command_blocks_work true"));
-    game.world.modified.clear();
-    game.apply_command_block(&edit);
-    assert!(
-        game.world.modified.contains(&(0, 0)),
-        "the same edit marks the chunk when command blocks are on"
-    );
-}
-
 /// `TestBlock.ownSignal` reads the block state's `mode`, not the block
 /// entity's saved copy: a `start` state with a powered block entity answers
 /// 15 even when `/data merge` left a different mode in the entity.
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
 fn a_test_block_reads_the_state_mode_for_its_own_signal() {
     let mut resources = None;
     let mut game = game(&mut resources);

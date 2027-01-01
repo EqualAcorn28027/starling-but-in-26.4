@@ -126,7 +126,7 @@ fn one_mib_entry_stack(source: &Path, directory: &Path) -> PathBuf {
 }
 
 #[test]
-#[ignore = "the Windows launcher-processes job runs it by name"]
+#[ignore = "daily"]
 fn cli_settings_work_with_one_mib_process_stack() {
     let home = tempfile::tempdir().unwrap();
     let root = home.path();
@@ -155,18 +155,18 @@ fn cli_settings_work_with_one_mib_process_stack() {
             .output()
             .unwrap()
     };
-    let output = run(&["--json", "settings", "prune-old-versions", "off"]);
+    let output = run(&["--json", "settings", "opening-animation", "off"]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let settings: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(settings["prune_old_versions"], false);
+    assert_eq!(settings["opening_animation"], false);
     let saved: serde_json::Value =
         serde_json::from_slice(&fs::read(root.join("launcher/settings.json")).unwrap()).unwrap();
-    assert_eq!(saved["prune_old_versions"], false);
+    assert_eq!(saved["skip_opening"], true);
     // Command failures still leave the process with their original exit code.
-    let refused = run(&["--json", "settings", "prune-old-versions", "invalid"]);
+    let refused = run(&["--json", "settings", "opening-animation", "invalid"]);
     assert_eq!(refused.status.code(), Some(1), "{refused:?}");
     assert!(refused.stdout.is_empty(), "{refused:?}");
     let saved: serde_json::Value =
         serde_json::from_slice(&fs::read(root.join("launcher/settings.json")).unwrap()).unwrap();
-    assert_eq!(saved["prune_old_versions"], false);
+    assert_eq!(saved["skip_opening"], true);
 }

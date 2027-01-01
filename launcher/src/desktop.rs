@@ -16,44 +16,84 @@ use std::path::{Path, PathBuf};
 const ICONS: [(&str, &[u8]); 9] = [
     (
         "16x16",
-        include_bytes!("../../packaging/icons/hicolor/16x16/apps/horizon.png"),
+        if cfg!(horizon_fork_launcher) {
+            include_bytes!("../../packaging/icons/fork/16.png")
+        } else {
+            include_bytes!("../../packaging/icons/hicolor/16x16/apps/horizon.png")
+        },
     ),
     (
         "24x24",
-        include_bytes!("../../packaging/icons/hicolor/24x24/apps/horizon.png"),
+        if cfg!(horizon_fork_launcher) {
+            include_bytes!("../../packaging/icons/fork/24.png")
+        } else {
+            include_bytes!("../../packaging/icons/hicolor/24x24/apps/horizon.png")
+        },
     ),
     (
         "32x32",
-        include_bytes!("../../packaging/icons/hicolor/32x32/apps/horizon.png"),
+        if cfg!(horizon_fork_launcher) {
+            include_bytes!("../../packaging/icons/fork/32.png")
+        } else {
+            include_bytes!("../../packaging/icons/hicolor/32x32/apps/horizon.png")
+        },
     ),
     (
         "48x48",
-        include_bytes!("../../packaging/icons/hicolor/48x48/apps/horizon.png"),
+        if cfg!(horizon_fork_launcher) {
+            include_bytes!("../../packaging/icons/fork/48.png")
+        } else {
+            include_bytes!("../../packaging/icons/hicolor/48x48/apps/horizon.png")
+        },
     ),
     (
         "64x64",
-        include_bytes!("../../packaging/icons/hicolor/64x64/apps/horizon.png"),
+        if cfg!(horizon_fork_launcher) {
+            include_bytes!("../../packaging/icons/fork/64.png")
+        } else {
+            include_bytes!("../../packaging/icons/hicolor/64x64/apps/horizon.png")
+        },
     ),
     (
         "128x128",
-        include_bytes!("../../packaging/icons/hicolor/128x128/apps/horizon.png"),
+        if cfg!(horizon_fork_launcher) {
+            include_bytes!("../../packaging/icons/fork/128.png")
+        } else {
+            include_bytes!("../../packaging/icons/hicolor/128x128/apps/horizon.png")
+        },
     ),
     (
         "256x256",
-        include_bytes!("../../packaging/icons/hicolor/256x256/apps/horizon.png"),
+        if cfg!(horizon_fork_launcher) {
+            include_bytes!("../../packaging/icons/fork/256.png")
+        } else {
+            include_bytes!("../../packaging/icons/hicolor/256x256/apps/horizon.png")
+        },
     ),
     (
         "512x512",
-        include_bytes!("../../packaging/icons/hicolor/512x512/apps/horizon.png"),
+        if cfg!(horizon_fork_launcher) {
+            include_bytes!("../../packaging/icons/fork/512.png")
+        } else {
+            include_bytes!("../../packaging/icons/hicolor/512x512/apps/horizon.png")
+        },
     ),
     (
         "scalable",
-        include_bytes!("../../packaging/icons/hicolor/scalable/apps/horizon.svg"),
+        if cfg!(horizon_fork_launcher) {
+            include_bytes!("../../packaging/icons/fork/launcher.svg")
+        } else {
+            include_bytes!("../../packaging/icons/hicolor/scalable/apps/horizon.svg")
+        },
     ),
 ];
 
-const LAUNCHER_ENTRY: &str = "horizon-launcher.desktop";
-const GAME_ENTRY: &str = "horizon.desktop";
+const LAUNCHER_ENTRY: &str = crate::identity::DESKTOP_ENTRY;
+const GAME_ENTRY: &str = if cfg!(horizon_fork_launcher) {
+    "horizon-fork-arismoko.desktop"
+} else {
+    "horizon.desktop"
+};
 const GAME_ENTRY_TEXT: &str = include_str!("../../packaging/linux/horizon.desktop");
 
 /// `$XDG_DATA_HOME`, or `~/.local/share` when it is unset or not absolute (as the spec says).
@@ -64,15 +104,10 @@ pub fn data_home() -> Option<PathBuf> {
         .or_else(|| dirs::home_dir().map(|h| h.join(".local/share")))
 }
 
-/// Quotes a path for an `Exec` key: inside double quotes, `"`, `` ` ``, `$` and `\` are escaped,
-/// and `%` is doubled (`%%`) so FreeDesktop menus do not treat `%20` or similar as field codes.
+/// Quotes a path for an `Exec` key: inside double quotes, `"`, `` ` ``, `$` and `\` are escaped.
 pub(crate) fn quote(path: &Path) -> String {
     let mut out = String::from("\"");
     for c in path.to_string_lossy().chars() {
-        if c == '%' {
-            out.push_str("%%");
-            continue;
-        }
         if matches!(c, '"' | '`' | '$' | '\\') {
             out.push('\\');
         }
@@ -82,21 +117,9 @@ pub(crate) fn quote(path: &Path) -> String {
     out
 }
 
-const PERCENT_EXEC_PREFIX: &str = "sh -c 'exec \"$1\"' _ ";
-
-/// Formats `exe` for an `Exec` key. When `exe` contains `%`, GLib checks `argv[0]` on disk before
-/// expanding `%%` field codes, so we invoke `sh` and pass the `%%`-escaped path as `$1`.
-fn exec_value(exe: &Path) -> String {
-    if exe.to_string_lossy().contains('%') {
-        format!("{PERCENT_EXEC_PREFIX}{}", quote(exe))
-    } else {
-        quote(exe)
-    }
-}
-
 /// The launcher's entry, starting the binary at `exe`.
 pub fn launcher_entry(exe: &Path) -> String {
-    format!(
+    let entry = format!(
         "[Desktop Entry]\n\
          Type=Application\n\
          Name=Horizon\n\
@@ -108,10 +131,21 @@ pub fn launcher_entry(exe: &Path) -> String {
          Terminal=false\n\
          Categories=Game;\n\
          StartupWMClass=horizon-launcher\n",
-        exec_value(exe),
+        quote(exe),
         exe.display(),
         minecraft = horizon_platform::version::VANILLA_VERSION,
-    )
+    );
+    if cfg!(horizon_fork_launcher) {
+        entry
+            .replace("Name=Horizon\n", "Name=Horizon Fork Launcher (arismoko)\n")
+            .replace("Icon=horizon\n", "Icon=horizon-fork-arismoko\n")
+            .replace(
+                "StartupWMClass=horizon-launcher\n",
+                "StartupWMClass=io.github.arismoko.horizonfork.launcher\n",
+            )
+    } else {
+        entry
+    }
 }
 
 /// Every file this module writes, with its contents, under `data`.
@@ -123,14 +157,28 @@ fn files(data: &Path, exe: &Path) -> Vec<(PathBuf, Vec<u8>)> {
         ),
         (
             data.join("applications").join(GAME_ENTRY),
-            GAME_ENTRY_TEXT.as_bytes().to_vec(),
+            if cfg!(horizon_fork_launcher) {
+                GAME_ENTRY_TEXT
+                    .replace("Icon=horizon", "Icon=horizon-fork-arismoko")
+                    .into_bytes()
+            } else {
+                GAME_ENTRY_TEXT.as_bytes().to_vec()
+            },
         ),
     ];
     for (size, bytes) in ICONS {
         let name = if size == "scalable" {
-            "horizon.svg"
+            if cfg!(horizon_fork_launcher) {
+                "horizon-fork-arismoko.svg"
+            } else {
+                "horizon.svg"
+            }
         } else {
-            "horizon.png"
+            if cfg!(horizon_fork_launcher) {
+                "horizon-fork-arismoko.png"
+            } else {
+                "horizon.png"
+            }
         };
         out.push((
             data.join("icons/hicolor")
@@ -194,12 +242,6 @@ fn entry_target(entry: &str) -> Option<String> {
         return Some(program.to_string());
     }
     let exec = exec?;
-    let exec_arg = exec.strip_prefix(PERCENT_EXEC_PREFIX).unwrap_or(exec);
-    let program = unquote_exec_first_word(exec_arg)?;
-    (!program.is_empty()).then_some(program)
-}
-
-fn unquote_exec_first_word(exec: &str) -> Option<String> {
     let program = match exec.strip_prefix('"') {
         Some(rest) => {
             let (mut out, mut chars) = (String::new(), rest.chars());
@@ -207,10 +249,6 @@ fn unquote_exec_first_word(exec: &str) -> Option<String> {
                 match c {
                     '"' => break,
                     '\\' => out.extend(chars.next()),
-                    '%' if chars.as_str().starts_with('%') => {
-                        chars.next();
-                        out.push('%');
-                    }
                     c => out.push(c),
                 }
             }
@@ -219,29 +257,6 @@ fn unquote_exec_first_word(exec: &str) -> Option<String> {
         None => exec.split_whitespace().next()?.to_string(),
     };
     (!program.is_empty()).then_some(program)
-}
-
-/// Whether a Horizon-generated `.desktop` entry has a broken `Exec` `argv[0]` containing `%`
-/// (either unescaped `%20` or `%%20` which GLib rejects before field-code expansion).
-fn has_broken_percent_exec(entry: &str) -> bool {
-    let mut in_main = false;
-    let (mut name, mut exec) = (None, None);
-    for line in entry.lines().map(str::trim) {
-        if line.starts_with('[') {
-            in_main = line == "[Desktop Entry]";
-        } else if let Some((key, value)) = line.split_once('=').filter(|_| in_main) {
-            match key.trim() {
-                "Name" if name.is_none() => name = Some(value.trim()),
-                "Exec" if exec.is_none() => exec = Some(value.trim()),
-                _ => {}
-            }
-        }
-    }
-    name == Some("Horizon")
-        && exec.is_some_and(|e| {
-            !e.starts_with(PERCENT_EXEC_PREFIX)
-                && unquote_exec_first_word(e).is_some_and(|argv0| argv0.contains('%'))
-        })
 }
 
 /// Whether an entry's program is there: a path that exists, or a bare name found on `path`
@@ -254,14 +269,11 @@ fn target_exists(program: &str, path: Option<&OsStr>) -> bool {
 }
 
 /// Whether the launcher may write its entry by itself: there is none under `data`, or the one
-/// there starts a program that no longer exists (or has a broken `%` `Exec` line). An entry
-/// pointing at another launcher that still works is left alone.
+/// there starts a program that no longer exists. An entry pointing at another launcher that
+/// still works is left alone.
 pub fn needs_repair_in(data: &Path, path: Option<&OsStr>) -> bool {
     match fs::read_to_string(data.join("applications").join(LAUNCHER_ENTRY)) {
-        Ok(entry) => {
-            has_broken_percent_exec(&entry)
-                || !entry_target(&entry).is_some_and(|p| target_exists(&p, path))
-        }
+        Ok(entry) => !entry_target(&entry).is_some_and(|p| target_exists(&p, path)),
         Err(e) => e.kind() == io::ErrorKind::NotFound,
     }
 }
@@ -315,46 +327,11 @@ mod tests {
         let entry = launcher_entry(Path::new("/home/a b/Horizon \"x\"/horizon-launcher"));
         assert!(entry.contains("Exec=\"/home/a b/Horizon \\\"x\\\"/horizon-launcher\"\n"));
         assert!(entry.contains("TryExec=/home/a b/Horizon \"x\"/horizon-launcher\n"));
-        assert!(entry.contains("Icon=horizon\n"));
-
-        let percent = launcher_entry(Path::new("/home/u/Downloads/Horizon%20Launcher.AppImage"));
-        assert!(
-            percent.contains(
-                "Exec=sh -c 'exec \"$1\"' _ \"/home/u/Downloads/Horizon%%20Launcher.AppImage\"\n"
-            ),
-            "{percent}"
-        );
-        let without_try = percent.replace("TryExec=", "X-Old=");
-        assert_eq!(
-            entry_target(&without_try).as_deref(),
-            Some("/home/u/Downloads/Horizon%20Launcher.AppImage")
-        );
-
-        // An old Horizon entry with a valid TryExec but broken % Exec is flagged for repair,
-        // whereas a custom third-party entry is left alone.
-        let data = std::env::temp_dir().join(format!(
-            "horizon-desktop-percent-repair-{}",
-            std::process::id()
-        ));
-        let apps = data.join("applications");
-        let _ = fs::remove_dir_all(&data);
-        fs::create_dir_all(&apps).unwrap();
-        let target_bin = data.join("Horizon%20Launcher.AppImage");
-        fs::write(&target_bin, b"").unwrap();
-        let target_unix = target_bin.to_string_lossy().replace('\\', "/");
-        let broken_entry = format!(
-            "[Desktop Entry]\nName=Horizon\nExec=\"{}\"\nTryExec={target_unix}\n",
-            target_unix.replace('%', "%%"),
-        );
-        fs::write(apps.join(LAUNCHER_ENTRY), broken_entry).unwrap();
-        assert!(needs_repair_in(&data, None));
-
-        let custom_entry = format!(
-            "[Desktop Entry]\nName=My Custom Launcher\nExec=\"/opt/other\"\nTryExec={target_unix}\n",
-        );
-        fs::write(apps.join(LAUNCHER_ENTRY), custom_entry).unwrap();
-        assert!(!needs_repair_in(&data, None));
-        let _ = fs::remove_dir_all(&data);
+        assert!(entry.contains(if cfg!(horizon_fork_launcher) {
+            "Icon=horizon-fork-arismoko\n"
+        } else {
+            "Icon=horizon\n"
+        }));
     }
 
     #[test]
@@ -363,10 +340,18 @@ mod tests {
         let _ = fs::remove_dir_all(&data);
         assert!(install_in(&data, Path::new("/opt/a/horizon-launcher")).unwrap());
         assert!(!install_in(&data, Path::new("/opt/a/horizon-launcher")).unwrap());
-        let png = data.join("icons/hicolor/48x48/apps/horizon.png");
+        let png = data.join(if cfg!(horizon_fork_launcher) {
+            "icons/hicolor/48x48/apps/horizon-fork-arismoko.png"
+        } else {
+            "icons/hicolor/48x48/apps/horizon.png"
+        });
         assert!(fs::read(&png).unwrap().starts_with(b"\x89PNG"));
         assert!(data
-            .join("icons/hicolor/scalable/apps/horizon.svg")
+            .join(if cfg!(horizon_fork_launcher) {
+                "icons/hicolor/scalable/apps/horizon-fork-arismoko.svg"
+            } else {
+                "icons/hicolor/scalable/apps/horizon.svg"
+            })
             .exists());
         assert!(install_in(&data, Path::new("/opt/b/horizon-launcher")).unwrap());
         let entry = fs::read_to_string(data.join("applications").join(LAUNCHER_ENTRY)).unwrap();

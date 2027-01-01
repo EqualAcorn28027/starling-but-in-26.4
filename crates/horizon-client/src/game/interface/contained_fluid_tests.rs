@@ -7,6 +7,7 @@ use horizon_assets::item_model::{
 use mod_api::{
     ClientHost, ContainedFluidEvent, FluidKey, Hooks, ItemPart, Registrar, RegistrationContext,
 };
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// A canister's model: a bucket's base, the held fluid through the bucket's fluid mask, and
@@ -111,7 +112,10 @@ fn drawn_with(game: &crate::game::Game<'_>, item: &str, model: &str) -> Vec<Laye
     );
     Arc::make_mut(&mut models.prototypes).insert(
         item.into(),
-        serde_json::json!({"minecraft:item_model": item}),
+        BTreeMap::from([(
+            "minecraft:item_model".into(),
+            serde_json::Value::String(item.into()),
+        )]),
     );
     let context = Context {
         display: DisplayContext::Gui,
@@ -125,7 +129,7 @@ fn drawn_with(game: &crate::game::Game<'_>, item: &str, model: &str) -> Vec<Laye
 }
 
 #[test]
-#[ignore = "daily"]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES; process-wide mods"]
 fn a_mod_container_draws_the_fluid_its_part_reports() {
     crate::game::in_own_process(
         "game::contained_fluid_tests::a_mod_container_draws_the_fluid_its_part_reports",

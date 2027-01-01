@@ -13,11 +13,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// The patch crates' name (a lower game crate's is `<name>_<crate>`): the copies' ids and the library entry's
-/// `--extern` use it. It is not `horizon_patch`, the name of the library built from them: a library and a crate
-/// it links with one crate name are indistinguishable to rustc (E0519), and a registry workspace refuses two
-/// packages of one name.
-pub(super) const CRATE: &str = "horizon_patched";
+/// The patch crate's name: the copies' ids and the executable's `--extern` use it.
+pub(super) const CRATE: &str = "horizon_patch";
 
 /// The compiled patch crates, `(crate name, rlib)`, and the installation result expressions the
 /// generated `main` installs.
@@ -54,22 +51,6 @@ fn target_refusal(
             ("why", &refused.why),
         ],
     )
-}
-
-/// Removes what a previous run staged at `path`: `horizon-mixins apply` refuses an `--out` that
-/// already exists, and a stale directory must not pass for this run's output. A symlink is removed
-/// as the link itself, never followed into the directory it names.
-fn clear_output_dir(path: &Path) -> Result<(), String> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(format!("{}: {e}", path.display())),
-    };
-    if meta.is_dir() {
-        fs::remove_dir_all(path).map_err(|e| format!("{}: {e}", path.display()))
-    } else {
-        fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))
-    }
 }
 
 /// The support modules and bridges `bundles` add to the patch crate.
@@ -157,13 +138,12 @@ pub(super) fn build(
     game: &Path,
     out: &Path,
     projects: &[api::Project<'_>],
-    rlibs: &HashMap<&str, super::prebuilt::Compiled>,
+    rlibs: &HashMap<&str, PathBuf>,
     crates: &HashMap<&str, String>,
     sdk: &Identity,
     rustc: impl Fn(&str) -> std::process::Command,
-    verbose: bool,
 ) -> Result<Option<Patch>, String> {
-    let Some(prepared) = prepare(rust, game, out, projects, sdk, verbose)? else {
+    let Some(prepared) = prepare(rust, game, out, projects, sdk)? else {
         return Ok(None);
     };
     // The patched crates, against the prebuilt game and the mods.
@@ -178,7 +158,7 @@ pub(super) fn build(
                 super::source_digest(bundle)
                     .ok_or(crate::i18n::tr("Could not hash patch inputs"))?,
             );
-            rlibs[bundle.manifest.id.as_str()].hash_link(&mut hash);
+            hash.update(fs::read(&rlibs[bundle.manifest.id.as_str()]).map_err(|e| e.to_string())?);
         }
         let fingerprint = format!("{:x}", hash.finalize());
         let saved = rlib.with_extension("fingerprint");
@@ -209,11 +189,7 @@ pub(super) fn build(
         }
         for bundle in &prepared.bundles {
             let id = bundle.manifest.id.as_str();
-            externs.push(format!(
-                "--extern\n{}={}",
-                crates[id],
-                rlibs[id].path.display()
-            ));
+            externs.push(format!("--extern\n{}={}", crates[id], rlibs[id].display()));
         }
         let argfile = out.join(format!("{name}.externs"));
         fs::write(&argfile, externs.join("\n"))
@@ -221,7 +197,7 @@ pub(super) fn build(
         let mut arg = std::ffi::OsString::from("@");
         arg.push(&argfile);
         cmd.arg(arg);
-        super::run_verbose(cmd, "Compiling the patched functions", verbose, |_| {})?;
+        super::run(cmd, "Compiling the patched functions", |_| {})?;
         fs::write(saved, fingerprint).map_err(|e| e.to_string())?;
         compiled.push((name.clone(), rlib));
     }
@@ -259,16 +235,8 @@ impl Prepared<'_> {
                 ("count", &self.count.to_string()),
                 ("rows", &self.rows.to_string()),
                 ("copy", &self.copied.as_millis().to_string()),
-                (
-                    "tool",
-                    &(self.applied - self.copied).as_millis().to_string(),
-                ),
-                (
-                    "compile",
-                    &(self.started.elapsed() - self.applied)
-                        .as_millis()
-                        .to_string(),
-                ),
+                ("tool", &(self.applied - self.copied).as_millis().to_string()),
+                ("compile", &(self.started.elapsed() - self.applied).as_millis().to_string()),
                 ("total", &self.started.elapsed().as_millis().to_string()),
             ],
         ))
@@ -280,11 +248,8 @@ impl Prepared<'_> {
 /// replaces or redirects a filled loop's entry (anything but `HEAD` and `RETURN`, which compose
 /// around the loop), are refused by name.
 fn loop_slots(game: &Path, bundles: &[&Bundle]) -> Result<Vec<api_gen::patch::LoopSlots>, String> {
-    use horizon_platform::mod_package::manifest::mixin::Kind;
-    let rows: Vec<(
-        &Bundle,
-        &horizon_platform::mod_package::manifest::loops::Loop,
-    )> = bundles
+    use horizon_mod_package::manifest::mixin::Kind;
+    let rows: Vec<(&Bundle, &horizon_mod_package::manifest::loops::Loop)> = bundles
         .iter()
         .flat_map(|bundle| bundle.native().r#loop.iter().map(move |row| (*bundle, row)))
         .collect();
@@ -296,7 +261,7 @@ fn loop_slots(game: &Path, bundles: &[&Bundle]) -> Result<Vec<api_gen::patch::Lo
     }
     let published = match fs::read_to_string(&path) {
         Ok(text) => {
-            horizon_platform::mod_package::build_data::read::<Loops>(api_gen::loops::FILE, &text)
+            horizon_mod_package::build_data::read::<Loops>(api_gen::loops::FILE, &text)
                 .map_err(|e| format!("{}: {e}", path.display()))?
                 .1
                 .loops
@@ -401,7 +366,7 @@ fn function_index(game: &Path, commit: &str) -> Result<api_gen::functions::Funct
         )
     })?;
     let (build, index): (_, api_gen::functions::FunctionIndex) =
-        horizon_platform::mod_package::build_data::read(FILE, &text)
+        horizon_mod_package::build_data::read(FILE, &text)
             .map_err(|e| format!("E_MIXIN_INDEX: {e}"))?;
     if build.commit != commit {
         return Err(format!(
@@ -412,54 +377,6 @@ fn function_index(game: &Path, commit: &str) -> Result<api_gen::functions::Funct
     index.checked().map_err(|e| format!("E_MIXIN_INDEX: {e}"))
 }
 
-/// Refuses any `OVERWRITE` mixin row whose target function fingerprint is missing or does not
-/// match the current function span's SHA-256 in `index`, printing the current fingerprint so the
-/// mod author can re-verify the overwritten body after a game update.
-fn check_overwrite_fingerprints(
-    bundles: &[&Bundle],
-    index: &api_gen::functions::FunctionIndex,
-) -> Result<(), String> {
-    use horizon_platform::mod_package::manifest::mixin::Kind;
-    let mut refusals = Vec::new();
-    for bundle in bundles {
-        for mixin in &bundle.native().mixin {
-            if mixin.kind != Kind::Overwrite {
-                continue;
-            }
-            let key = api_gen::functions::key(&mixin.target);
-            let Some(function) = index.functions.get(&key) else {
-                continue;
-            };
-            let owner = format!("{}:{}", bundle.manifest.id, mixin.id);
-            match mixin.fingerprint.as_deref() {
-                Some(pinned) if pinned == function.sha256 => {}
-                Some(pinned) => refusals.push(trf(
-                    "E_MIXIN_OVERWRITE_FINGERPRINT: {owner}: {target}: pinned fingerprint `{pinned}` does not match current `{current}`",
-                    &[
-                        ("owner", &owner),
-                        ("target", &mixin.target),
-                        ("pinned", pinned),
-                        ("current", &function.sha256),
-                    ],
-                )),
-                None => refusals.push(trf(
-                    "E_MIXIN_OVERWRITE_FINGERPRINT: {owner}: {target}: OVERWRITE mixin must pin fingerprint = \"{current}\"",
-                    &[
-                        ("owner", &owner),
-                        ("target", &mixin.target),
-                        ("current", &function.sha256),
-                    ],
-                )),
-            }
-        }
-    }
-    if refusals.is_empty() {
-        Ok(())
-    } else {
-        Err(refusals.join("\n"))
-    }
-}
-
 /// Copies, generates and transforms the patch crates for `projects` into `out`, without
 /// compiling them; `None` when no mod has a mixin, module, bridge or loop.
 pub(super) fn prepare<'a>(
@@ -468,7 +385,6 @@ pub(super) fn prepare<'a>(
     out: &Path,
     projects: &[api::Project<'a>],
     sdk: &Identity,
-    verbose: bool,
 ) -> Result<Option<Prepared<'a>>, String> {
     let bundles: Vec<&Bundle> = projects
         .iter()
@@ -507,12 +423,11 @@ pub(super) fn prepare<'a>(
     let tool = if rows.is_empty() {
         None
     } else {
-        Some(super::mixins_patch::tool(rust, &|_| {}, verbose)?)
+        Some(super::mixins_patch::tool(rust, &|_| {})?)
     };
-    let source = super::source_until(sdk.commit(), &super::check_cancelled)?;
+    let source = super::source(sdk.commit())?;
     let started = std::time::Instant::now();
     let index = function_index(game, sdk.commit())?;
-    check_overwrite_fingerprints(&bundles, &index)?;
     // A filled loop's entry, or one whose loop function has rows, is copied like a mixin's target,
     // with the loop's body.
     let targets: Vec<String> = rows
@@ -544,7 +459,7 @@ pub(super) fn prepare<'a>(
         .collect();
     // The workspace horizon-mixins plans against: one patch crate per game crate with copies.
     let workspace = out.join("patch-workspace");
-    clear_output_dir(&workspace)?;
+    let _ = fs::remove_dir_all(&workspace);
     let write = |path: PathBuf, text: &str| {
         fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))
     };
@@ -581,15 +496,13 @@ pub(super) fn prepare<'a>(
         fs::create_dir_all(package.join("src")).map_err(|e| e.to_string())?;
         write(
             package.join("Cargo.toml"),
-            &format!(
-                "[package]\nname = \"{name}\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[lib]\npath = \"src/lib.rs\"\n"
-            ),
+            &format!("[package]\nname = \"{name}\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[lib]\npath = \"src/lib.rs\"\n"),
         )?;
         write(package.join("src/lib.rs"), lib)?;
     }
     // Each mod's rows, retargeted at the copies, as the tool's bundles.
     let mods = out.join("patch-mods");
-    clear_output_dir(&mods)?;
+    let _ = fs::remove_dir_all(&mods);
     for bundle in bundles
         .iter()
         .filter(|bundle| !bundle.native().mixin.is_empty())
@@ -599,8 +512,6 @@ pub(super) fn prepare<'a>(
         let mut rows = bundle.native().mixin.clone();
         for row in &mut rows {
             row.target = ids[row.target.as_str()].to_owned();
-            // Launcher-checked pin; horizon-mixins does not accept a `fingerprint` key.
-            row.fingerprint = None;
         }
         let mut manifest = toml::Table::new();
         manifest.insert(
@@ -627,16 +538,12 @@ pub(super) fn prepare<'a>(
         )?;
     }
     let copied = started.elapsed();
-    // A repeated build in one folder finds the last run's output: clear it unconditionally, so apply
-    // never stages into an existing `--out` and no stale copy survives a run with no tool.
-    let patched = out.join("patch-applied");
-    clear_output_dir(&patched)?;
     // With no rows (only modules or bridges), the crate compiles as generated.
     let patched = if let Some(tool) = &tool {
-        super::run_verbose(
+        let patched = out.join("patch-applied");
+        super::run(
             super::apply(rust, tool, &workspace, &mods, &patched),
             "Applying the mixins to their functions",
-            verbose,
             |_| {},
         )?;
         patched
@@ -687,36 +594,6 @@ pub(super) fn prepare<'a>(
 
 #[cfg(test)]
 mod refusal_tests {
-    #[test]
-    fn a_stale_patch_applied_directory_is_cleared_before_apply() {
-        let out = tempfile::tempdir().unwrap();
-        let patched = out.path().join("patch-applied");
-        std::fs::create_dir_all(patched.join("nested")).unwrap();
-        std::fs::write(patched.join("stale.rs"), "fn stale() {}").unwrap();
-        std::fs::write(patched.join("nested").join("also-stale.rs"), "").unwrap();
-        super::clear_output_dir(&patched).unwrap();
-        assert!(
-            !patched.exists(),
-            "a stale patch-applied directory must not survive: apply refuses an existing --out"
-        );
-        // A fresh or already-cleared path is not an error, so every run can clear unconditionally.
-        super::clear_output_dir(&patched).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_stale_patch_applied_symlink_is_removed_not_followed() {
-        let out = tempfile::tempdir().unwrap();
-        let target = out.path().join("elsewhere");
-        std::fs::create_dir_all(&target).unwrap();
-        std::fs::write(target.join("keep.rs"), "keep").unwrap();
-        let patched = out.path().join("patch-applied");
-        std::os::unix::fs::symlink(&target, &patched).unwrap();
-        super::clear_output_dir(&patched).unwrap();
-        assert!(patched.symlink_metadata().is_err());
-        assert!(target.join("keep.rs").is_file(), "the link's target stays");
-    }
-
     #[test]
     fn a_missing_or_foreign_function_index_is_refused_by_name() {
         let game = tempfile::tempdir().unwrap();
@@ -790,64 +667,6 @@ mod refusal_tests {
         assert_eq!(
             super::target_refusal(&refused, &requests),
             "E_MIXIN_NOT_REPLACEABLE: first:before, second:after: game::tick: no slot"
-        );
-    }
-
-    #[test]
-    fn overwrite_fingerprint_pin_matches_or_prints_current_fingerprint() {
-        use horizon_platform::mod_package::manifest::{mixin, Manifest};
-        let current = "b".repeat(64);
-        let stale = "a".repeat(64);
-        let mut index = super::api_gen::functions::FunctionIndex::default();
-        index.functions.insert(
-            "horizon_client::game::Game::tick".into(),
-            super::api_gen::functions::Function {
-                module: "horizon_client::game".into(),
-                file: "crates/horizon-client/src/game.rs".into(),
-                span: [0, 10],
-                signature_hash: "sig".into(),
-                sha256: current.clone(),
-            },
-        );
-        let bundle_with = |fingerprint: Option<String>| {
-            let text = format!(
-                "id='sample'\nname='Sample'\nversion='1.0.0'\napi='0.2'\ncapabilities=['registries']\n[native]\ngame='26.3'\nhorizon='{0}'\nmixins='{0}'\n",
-                "c".repeat(40)
-            );
-            let mut manifest = Manifest::parse(&text).unwrap();
-            manifest.native.as_mut().unwrap().mixin.push(mixin::Mixin {
-                id: "replace_tick".into(),
-                target: "horizon_client::game::Game::tick".into(),
-                kind: mixin::Kind::Overwrite,
-                helper: "src/tick.rs".into(),
-                fingerprint,
-                options: toml::Table::new(),
-            });
-            super::Bundle {
-                dir: std::path::PathBuf::new(),
-                manifest,
-            }
-        };
-
-        let matched = bundle_with(Some(current.clone()));
-        super::check_overwrite_fingerprints(&[&matched], &index).unwrap();
-
-        let unpinned = bundle_with(None);
-        let err = super::check_overwrite_fingerprints(&[&unpinned], &index).unwrap_err();
-        assert!(
-            err.contains("E_MIXIN_OVERWRITE_FINGERPRINT")
-                && err.contains("sample:replace_tick")
-                && err.contains(&current),
-            "{err}"
-        );
-
-        let mismatched = bundle_with(Some(stale.clone()));
-        let err = super::check_overwrite_fingerprints(&[&mismatched], &index).unwrap_err();
-        assert!(
-            err.contains("E_MIXIN_OVERWRITE_FINGERPRINT")
-                && err.contains(&stale)
-                && err.contains(&current),
-            "{err}"
         );
     }
 }

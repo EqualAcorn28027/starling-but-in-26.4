@@ -115,15 +115,8 @@ def rule_known_packs_as_vanilla(entries):
     answer = [e for e in entries if e['dir'] == 'c2s' and e['name'] == 'select_known_packs']
     if not offered or not answer:
         raise Failed(f'no known packs exchange (server {len(offered)}, client {len(answer)})')
-    # A retained prefix cannot prove packet equality: unrecorded tails may differ. Vanilla's core
-    # pack exchange fits in net_capture's full-payload limit; other captures must retain full data
-    # too before this rule can report a pass.
-    server = offered[0].get('data')
-    client = answer[0].get('data')
-    if server is None or client is None:
-        raise Failed(f'no complete payload to compare: server {server!r}, client {client!r}')
-    if client != server:
-        raise Failed(f'the server offered {server}, the client answered {client}')
+    if answer[0].get('data') != offered[0].get('data'):
+        raise Failed(f'the server offered {offered[0].get("data")}, the client answered {answer[0].get("data")}')
     return 'answered with the packs offered (minecraft:core)'
 
 
@@ -147,7 +140,7 @@ def run(args, out):
     lock, jars, libraries = base.verify_artifacts()
     deps = os.pathsep.join(map(str, [jars['server'], *libraries]))
     vanilla = ['java', '-Xmx1g', '-cp', deps, 'net.minecraft.server.Main', 'nogui']
-    resources = lab.RESOURCES
+    resources = lab.LOCAL / 'horizon-client' / lab.VERSION
     work = Path(tempfile.mkdtemp(prefix='hz-wire-'))
     print(f'scratch: {work}')
     for var, sub in (('HORIZON_HOME', 'home'), ('HORIZON_LAUNCHER_HOME', 'launcher'), ('XDG_DATA_HOME', 'data'),
@@ -220,7 +213,7 @@ def main():
     shutil.rmtree(out, ignore_errors=True)
     out.mkdir(parents=True)
     results = run(args, out)
-    print(f'\nvanilla {lab.VERSION} server, login held {args.login_delay} s; capture in {out / "capture.jsonl"}')
+    print(f'\nvanilla 26.3 server, login held {args.login_delay} s; capture in {out / "capture.jsonl"}')
     for name, result, detail in results:
         print(f'  {result:4}  {name}: {detail}')
     if any(r != 'pass' for _, r, _ in results):

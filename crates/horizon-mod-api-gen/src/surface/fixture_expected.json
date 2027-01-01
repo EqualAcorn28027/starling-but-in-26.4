@@ -873,6 +873,5 @@
       "doc": "New registries.",
       "kind": "manifest"
     }
-  ],
-  "behaviours": []
+  ]
 }

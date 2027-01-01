@@ -20,10 +20,7 @@ import net.minecraft.world.phys.Vec3;
  * constructor-free stand-in level. No server or world is started. */
 public final class VanillaLavaCauldronItemOracle {
     static final class Lvl extends ServerLevel {
-        int next, burns;
-        @Override public net.minecraft.world.flag.FeatureFlagSet enabledFeatures() {
-            return net.minecraft.world.flag.FeatureFlags.DEFAULT_FLAGS;
-        }
+        int next;
         DamageSources damage;
         net.minecraft.world.level.gamerules.GameRules rules;
         net.minecraft.world.level.block.state.BlockState primary, secondary;
@@ -37,12 +34,10 @@ public final class VanillaLavaCauldronItemOracle {
         }
         @Override public net.minecraft.world.level.material.FluidState getFluidState(BlockPos p) { return getBlockState(p).getFluidState(); }
         @Override public void gameEvent(net.minecraft.core.Holder<net.minecraft.world.level.gameevent.GameEvent> e, Vec3 p, net.minecraft.world.level.gameevent.GameEvent.Context c) {}
-        @Override public void playSound(Entity e, double x, double y, double z, net.minecraft.sounds.SoundEvent s, net.minecraft.sounds.SoundSource c, float v, float pitch) {
-            if (s == net.minecraft.sounds.SoundEvents.GENERIC_BURN) burns++;
-        }
+        @Override public void playSound(Entity e, double x, double y, double z, net.minecraft.sounds.SoundEvent s, net.minecraft.sounds.SoundSource c, float v, float pitch) {}
     }
 
-    static Lvl level() throws Exception {
+    public static void main(String[] args) throws Exception {
         ParityData.init();
         var unsafeField = Class.forName("sun.misc.Unsafe").getDeclaredField("theUnsafe");
         unsafeField.setAccessible(true);
@@ -54,28 +49,6 @@ public final class VanillaLavaCauldronItemOracle {
         unsafe.getClass().getMethod("putObject", Object.class, long.class, Object.class).invoke(unsafe, level, offset, ParityData.access);
         level.damage = new DamageSources(ParityData.access);
         level.rules = new net.minecraft.world.level.gamerules.GameRules(net.minecraft.world.flag.FeatureFlags.REGISTRY.allFlags());
-        return level;
-    }
-
-    static void apply(Lvl level, Entity entity) {
-        var effects = new InsideBlockEffectApplier.StepBasedCollector();
-        effects.advanceStep(0);
-        for (int x = 0; x < 2; x++) {
-            var pos = new BlockPos(x, 0, 0);
-            var state = level.getBlockState(pos);
-            if (state.isAir() || !entity.getBoundingBox().deflate((double) 1.0e-5F).intersects(new net.minecraft.world.phys.AABB(pos))) continue;
-            var shape = state.getEntityInsideCollisionShape(level, pos, entity);
-            if (entity.collidedWithShapeMovingFrom(entity.position(), entity.position(), shape.toAabbs().stream().map(b -> b.move(pos)).toList())) {
-                state.entityInside(level, pos, entity, effects, true);
-            }
-            var fluid = state.getFluidState();
-            if (!fluid.isEmpty() && entity.collidedWithFluid(fluid, pos, entity.position(), entity.position())) fluid.entityInside(level, pos, entity, effects);
-        }
-        effects.applyAndClear(entity);
-    }
-
-    public static void main(String[] args) throws Exception {
-        var level = level();
         Field health = ItemEntity.class.getDeclaredField("health");
         health.setAccessible(true);
         List<String> output = new ArrayList<>();
@@ -93,7 +66,20 @@ public final class VanillaLavaCauldronItemOracle {
                     item.setRemainingFireTicks(fire - 1);
                 }
                 if (!item.isRemoved()) {
-                    apply(level, item);
+                    var effects = new InsideBlockEffectApplier.StepBasedCollector();
+                    effects.advanceStep(0);
+                    for (int x = 0; x < 2; x++) {
+                        var pos = new BlockPos(x, 0, 0);
+                        var state = level.getBlockState(pos);
+                        if (state.isAir() || !item.getBoundingBox().deflate((double) 1.0e-5F).intersects(new net.minecraft.world.phys.AABB(pos))) continue;
+                        var shape = state.getEntityInsideCollisionShape(level, pos, item);
+                        if (item.collidedWithShapeMovingFrom(item.position(), item.position(), shape.toAabbs().stream().map(b -> b.move(pos)).toList())) {
+                            state.entityInside(level, pos, item, effects, true);
+                        }
+                        var fluid = state.getFluidState();
+                        if (!fluid.isEmpty() && item.collidedWithFluid(fluid, pos, item.position(), item.position())) fluid.entityInside(level, pos, item, effects);
+                    }
+                    effects.applyAndClear(item);
                 }
                 steps.add(health.getInt(item) + "," + item.getRemainingFireTicks() + "," + item.isRemoved());
             }

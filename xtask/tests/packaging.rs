@@ -26,7 +26,6 @@ fn client_and_server_layouts_require_and_ship_std() {
         "crates/horizon-prepare/fixture",
         "research-lock.json",
         "LICENSE",
-        "LICENSES/GPL-3.0.txt",
         "packaging/PLAY.txt",
         "exporters/manifest.json",
     ] {
@@ -98,7 +97,6 @@ fn client_and_server_layouts_require_and_ship_std() {
                 fs::read(out.join("horizon-wasm-std.wasm")).unwrap(),
                 b"wasm-member"
             );
-            assert!(out.join("LICENSES/GPL-3.0.txt").is_file());
             let engine = if task == "package" {
                 "horizon-client"
             } else {

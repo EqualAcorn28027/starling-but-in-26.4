@@ -30,20 +30,9 @@ pub fn notify_leash_holder(m: &mut Mob) {
 pub fn is_leash_holder(m: &Mob) -> bool {
     m.extra.scratch[1] > 0
 }
-/// `createAttributes`' default `Attributes.FLYING_SPEED`, and the speed `travel` uses at it
-/// (`* 5 / 3`). A mob reads its own value through [`flying_speed`].
+/// `Attributes.FLYING_SPEED` and the speed `travel` uses (`* 5 / 3`).
 pub const FLYING_SPEED: f64 = 0.05;
 pub const AIR_SPEED: f32 = 0.05 * 5.0 / 3.0;
-
-/// `getAttributeValue(FLYING_SPEED)`: the base and its modifiers (`/attribute`).
-pub fn flying_speed(m: &Mob) -> f64 {
-    super::finalize::value(m, super::finalize::Attr::FlyingSpeed)
-}
-/// `HappyGhast.travel`: `(float) getAttributeValue(FLYING_SPEED) * 5.0F / 3.0F`, in the
-/// air, in water and in lava.
-pub fn travel_speed(m: &Mob) -> f32 {
-    flying_speed(m) as f32 * 5.0 / 3.0
-}
 
 pub fn register(m: &mut Mob) {
     // No world at construction, and no ghastling to grow out of yet: the
@@ -189,14 +178,14 @@ pub fn move_control(m: &mut Mob, w: &MobWorld) {
     let [wx, wy, wz] = m.ai.mov.wanted;
     let travel = Vec3::new(wx - m.position.x, wy - m.position.y, wz - m.position.z);
     if can_reach(m, w, travel) {
-        // travel.normalize().scale(getAttributeValue(FLYING_SPEED) * 5 / 3)
+        // travel.normalize().scale(FLYING_SPEED * 5 / 3)
         let len = (travel.x * travel.x + travel.y * travel.y + travel.z * travel.z).sqrt();
         let unit = if len < f64::from(1.0e-5_f32) {
             Vec3::ZERO
         } else {
             Vec3::new(travel.x / len, travel.y / len, travel.z / len)
         };
-        let speed = flying_speed(m) * 5.0 / 3.0;
+        let speed = FLYING_SPEED * 5.0 / 3.0;
         m.velocity =
             m.velocity
                 .add_vector(Vec3::new(unit.x * speed, unit.y * speed, unit.z * speed));
@@ -341,37 +330,22 @@ pub fn still_tick(m: &mut Mob, w: &MobWorld) {
         m.extra.counter = 10;
     }
 }
-/// `scanPlayerAboveGhast`: of every player of the level (`level().players()`),
-/// one not spectating whose root vehicle (they themselves when they ride
-/// nothing) is no happy ghast and stands within a block around the top, up to
-/// half the ghast's height above it.
+/// `scanPlayerAboveGhast`: a player (not one riding a happy ghast) within
+/// a block around the top, up to half the ghast's height above it.
 pub fn player_above(m: &Mob, w: &MobWorld) -> bool {
+    let Some(p) = w.selected_player().filter(|p| !p.spectator) else {
+        return false;
+    };
+    if m.rider.is_some() {
+        return false;
+    }
     let b = m.bounds();
     let (lo, hi) = (b.min_position(), b.max_position());
     let area = Aabb::new(
         Vec3::new(lo.x - 1.0, hi.y - f64::from(1.0e-5_f32), lo.z - 1.0),
         Vec3::new(hi.x + 1.0, hi.y + (hi.y - lo.y) / 2.0, hi.z + 1.0),
     );
-    w.level_players().any(|(_, p)| {
-        if p.spectator {
-            return false;
-        }
-        // `getRootVehicle`: up the chain of vehicles the mobs see.
-        let mut root = (p.position, false);
-        let mut up = p.riding_vehicle;
-        while let Some(id) = up {
-            if id == m.id {
-                root = (m.position, true);
-                break;
-            }
-            let Some(s) = w.seen(id) else {
-                break;
-            };
-            root = (s.position, s.species == super::Species::HappyGhast);
-            up = s.vehicle;
-        }
-        !root.1 && area.contains(root.0)
-    })
+    area.contains(p.position)
 }
 /// `HappyGhastFloatGoal`: a `FloatGoal` off a still timeout.
 #[derive(Clone, Debug)]
@@ -404,31 +378,12 @@ impl Goal for HappyGhastFloat {
 #[derive(Clone, Debug, Default)]
 struct GhastTempt {
     calm_down: i32,
-    /// `TemptGoal.player`.
-    player: Option<super::PlayerKey>,
 }
 impl GhastTempt {
     fn wants(m: &Mob, item: &Option<std::sync::Arc<str>>) -> bool {
         let Some(i) = item else { return false };
         let harness = !wearing_harness(m) && !m.is_baby() && i.ends_with("_harness");
         harness || m.kind.food.iter().any(|f| f.as_str() == &**i)
-    }
-    /// The tempt conditions for the tick's player.
-    fn tempted_by(m: &Mob, w: &MobWorld) -> bool {
-        let Some(p) = w.selected_player() else {
-            return false;
-        };
-        // getNearestPlayer(TargetingConditions.forNonCombat()
-        // .ignoreLineOfSight().range(TEMPT_RANGE 16)): creative players too.
-        // The selector (the held items) comes before the range in
-        // `TargetingConditions.test`, and the range asks the visibility.
-        if !p.alive || p.spectator || !(Self::wants(m, &p.main_hand) || Self::wants(m, &p.off_hand))
-        {
-            return false;
-        }
-        let visibility = w.player_visibility(p, m.id, p.visibility_percent(m.species()));
-        let range = (16.0_f64 * visibility).max(2.0);
-        m.distance_sqr(p.position) <= range * range
     }
 }
 impl Goal for GhastTempt {
@@ -444,19 +399,29 @@ impl Goal for GhastTempt {
             self.calm_down -= 1;
             return false;
         }
-        // The nearest of every player of the level that tempts it.
-        let at = m.position;
-        self.player = cx.w.nearest_player(m, at, |m, w| Self::tempted_by(m, w));
-        self.player.is_some()
+        let Some(p) = cx.w.selected_player() else {
+            return false;
+        };
+        // getNearestPlayer(TargetingConditions.forNonCombat()
+        // .ignoreLineOfSight().range(TEMPT_RANGE 16)): creative players too.
+        // The selector (the held items) comes before the range in
+        // `TargetingConditions.test`, and the range asks the visibility.
+        if !p.alive || p.spectator || !(Self::wants(m, &p.main_hand) || Self::wants(m, &p.off_hand))
+        {
+            return false;
+        }
+        let visibility =
+            cx.w.player_visibility(p, m.id, p.visibility_percent(m.species()));
+        let range = (16.0_f64 * visibility).max(2.0);
+        m.distance_sqr(p.position) <= range * range
     }
     fn stop(&mut self, m: &mut Mob, _: &mut Cx) {
         // stopNavigation: setWait; calmDown = reducedTickDelay(100).
         m.ai.mov.operation = Operation::Wait;
         self.calm_down = super::goals::reduced(100);
-        self.player = None;
     }
     fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
-        let Some(p) = self.player.and_then(|key| cx.w.player_view(key)).cloned() else {
+        let Some(p) = cx.w.selected_player().cloned() else {
             return;
         };
         m.look_at(p.eye);
@@ -587,7 +552,7 @@ pub fn ridden(m: &mut Mob) {
     if r.jumping {
         up += 0.5;
     }
-    let scale = 3.9 * flying_speed(m) as f32;
+    let scale = 3.9 * FLYING_SPEED as f32;
     m.ai.xxa = r.strafe * scale;
     m.ai.yya = up * scale;
     m.ai.zza = forward * scale;
@@ -690,72 +655,20 @@ pub fn anim(m: &Mob, s: &State, p: &mut Poses) {
     super::nether::ghast_anim(s, p);
 }
 /// Texture of the harness layer for the worn item.
-pub fn harness_texture(item: &str) -> Option<std::borrow::Cow<'static, str>> {
+pub fn harness_texture(item: &str) -> Option<String> {
     let name = item.strip_prefix("minecraft:")?;
-    if !name.ends_with("_harness") {
-        return None;
-    }
-    Some(match name {
-        "white_harness" => {
-            std::borrow::Cow::Borrowed("entity/equipment/happy_ghast_body/white_harness")
-        }
-        "orange_harness" => {
-            std::borrow::Cow::Borrowed("entity/equipment/happy_ghast_body/orange_harness")
-        }
-        "magenta_harness" => {
-            std::borrow::Cow::Borrowed("entity/equipment/happy_ghast_body/magenta_harness")
-        }
-        "light_blue_harness" => {
-            std::borrow::Cow::Borrowed("entity/equipment/happy_ghast_body/light_blue_harness")
-        }
-        "yellow_harness" => {
-            std::borrow::Cow::Borrowed("entity/equipment/happy_ghast_body/yellow_harness")
-        }
-        "lime_harness" => {
-            std::borrow::Cow::Borrowed("entity/equipment/happy_ghast_body/lime_harness")
-        }
-        "pink_harness" => {
-            std::borrow::Cow::Borrowed("entity/equipment/happy_ghast_body/pink_harness")
-        }
-        "gray_harness" => {
-            std::borrow::Cow::Borrowed("entity/equipment/happy_ghast_body/gray_harness")
-        }
-        "light_gray_harness" => {
-            std::borrow::Cow::Borrowed("entity/equipment/happy_ghast_body/light_gray_harness")
-        }
-        "cyan_harness" => {
-            std::borrow::Cow::Borrowed("entity/equipment/happy_ghast_body/cyan_harness")
-        }
-        "purple_harness" => {
-            std::borrow::Cow::Borrowed("entity/equipment/happy_ghast_body/purple_harness")
-        }
-        "blue_harness" => {
-            std::borrow::Cow::Borrowed("entity/equipment/happy_ghast_body/blue_harness")
-        }
-        "brown_harness" => {
-            std::borrow::Cow::Borrowed("entity/equipment/happy_ghast_body/brown_harness")
-        }
-        "green_harness" => {
-            std::borrow::Cow::Borrowed("entity/equipment/happy_ghast_body/green_harness")
-        }
-        "red_harness" => {
-            std::borrow::Cow::Borrowed("entity/equipment/happy_ghast_body/red_harness")
-        }
-        "black_harness" => {
-            std::borrow::Cow::Borrowed("entity/equipment/happy_ghast_body/black_harness")
-        }
-        other => std::borrow::Cow::Owned(format!("entity/equipment/happy_ghast_body/{other}")),
-    })
+    name.ends_with("_harness")
+        .then(|| format!("entity/equipment/happy_ghast_body/{name}"))
 }
-/// `HappyGhast.addPassenger` / `removePassenger`: `playSound(HARNESS_GOGGLES_DOWN/UP)`
-/// for the player getting on or off, nothing for a silent ghast.
-pub fn goggles(down: bool, m: &Mob) -> Option<MobEvent> {
-    m.play_sound(
+/// Events for the player getting on or off.
+pub fn goggles(down: bool, m: &Mob) -> MobEvent {
+    MobEvent::Sound(
         if down {
             "entity.happy_ghast.harness_goggles_down"
         } else {
             "entity.happy_ghast.harness_goggles_up"
         },
+        m.center(),
         1.0,
         1.0,
     )
@@ -785,44 +698,6 @@ mod tests {
     #[test]
     fn travel_speed_is_five_thirds_of_the_flying_speed() {
         assert!((f64::from(AIR_SPEED) - FLYING_SPEED * 5.0 / 3.0).abs() < 1e-7);
-    }
-
-    /// `HappyGhast.getRiddenInput` scales by `3.9F * getAttributeValue(FLYING_SPEED)` and
-    /// `travel` flies at `(float) getAttributeValue(FLYING_SPEED) * 5.0F / 3.0F`, so
-    /// `/attribute ... minecraft:flying_speed base set` changes both; the default is 0.05.
-    #[test]
-    fn a_happy_ghast_rides_and_flies_at_its_flying_speed_attribute() {
-        use crate::mobs::{Species, finalize};
-        let mut t = (*crate::mobs::sensor_scan_tests::kind()).clone();
-        t.species = Species::HappyGhast;
-        // `createAttributes`' value, as the registry's table carries it.
-        t.attributes = std::sync::Arc::new(
-            [("minecraft:flying_speed".to_owned(), 0.05)]
-                .into_iter()
-                .collect(),
-        );
-        let mut m = Mob::new(
-            1,
-            std::sync::Arc::new(t),
-            horizon_core::geometry::Vec3::ZERO,
-            0.0,
-        );
-        m.rider = Some(crate::mobs::equine::Rider {
-            forward: 1.0,
-            ..Default::default()
-        });
-
-        ridden(&mut m);
-        assert_eq!(m.ai.zza, 3.9 * 0.05_f32);
-        assert_eq!(travel_speed(&m), 0.05_f32 * 5.0 / 3.0);
-        assert_eq!(travel_speed(&m), AIR_SPEED);
-
-        finalize::set_base(&mut m, finalize::Attr::FlyingSpeed, 0.17);
-
-        ridden(&mut m);
-        assert_eq!(m.ai.zza, 3.9 * 0.17_f32);
-        assert_eq!(travel_speed(&m), 0.17_f32 * 5.0 / 3.0);
-        assert_eq!(flying_speed(&m), 0.17);
     }
 
     /// `HappyGhast.ageBoundaryReached` runs the setup at the age crossing, not
@@ -888,7 +763,6 @@ mod still_float_tests {
     /// the still-timeout guard is re-checked on a running float goal too: a
     /// ghast a player stands on stops floating instead of hopping in water.
     #[test]
-    #[ignore = "daily"]
     fn a_happy_ghast_on_a_still_timeout_stops_floating() {
         let mut t = (*crate::mobs::sensor_scan_tests::kind()).clone();
         t.species = Species::HappyGhast;
@@ -965,7 +839,6 @@ mod cloud_heal_tests {
     /// `Entity.isInClouds` is half of `isFastHealing`: a hurt ghast whose box
     /// reaches the cloud band heals on tick 20, one just below it on tick 600.
     #[test]
-    #[ignore = "daily"]
     fn a_happy_ghast_in_the_clouds_heals_every_second() {
         let dim = cloudy(0.8);
         let mut seen = None;
@@ -995,7 +868,6 @@ mod cloud_heal_tests {
     /// the bottom is in (`getY() + getBbHeight() < cloudBottom` is false), and
     /// so are feet exactly at the top (`getY() <= cloudTop`), but not above it.
     #[test]
-    #[ignore = "daily"]
     fn the_cloud_band_is_the_four_blocks_over_its_bottom() {
         let dim = cloudy(0.8);
         let mut seen = None;
@@ -1026,7 +898,6 @@ mod cloud_heal_tests {
     /// A dimension whose `visual/cloud_color` is transparent has no clouds to
     /// stand in (the Nether and the End), so the slow interval stays.
     #[test]
-    #[ignore = "daily"]
     fn a_dimension_without_clouds_never_counts_as_in_them() {
         let dim = cloudy(0.0);
         let mut seen = None;

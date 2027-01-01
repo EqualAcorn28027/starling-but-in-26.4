@@ -83,10 +83,8 @@
     {
       "name": "BlockShapeKind",
       "path": "crate::block::types::BlockShapeKind",
-      "hash": "26b35dc13795f0c0",
-      "canonical_path": "crate::block::types::BlockShapeKind",
-      "baseline_hash": "14430ed2bc77c8d0",
-      "contract_change": "#22357 adds Visual at ordinal 2; ordinals 0 and 1 remain unchanged. Hash independently mixed from the three literal variant names using the original FNV layout algorithm."
+      "hash": "14430ed2bc77c8d0",
+      "canonical_path": "crate::block::types::BlockShapeKind"
     },
     {
       "name": "BonemealSource",
@@ -139,16 +137,20 @@
     {
       "name": "ClipBlock",
       "path": "crate::world::types::ClipBlock",
-      "hash": "ccf9fdc4c2ef70b5",
-      "canonical_path": "crate::world::types::ClipBlock",
-      "baseline_hash": "7debbb35f44e1e9a",
-      "contract_change": "#22357 adds Visual at ordinal 2; ordinals 0 and 1 remain unchanged. Hash independently mixed from the three literal variant names using the original FNV layout algorithm."
+      "hash": "7debbb35f44e1e9a",
+      "canonical_path": "crate::world::types::ClipBlock"
     },
     {
       "name": "ClipFluid",
       "path": "crate::world::types::ClipFluid",
-      "hash": "3f02fc9a2b449b62",
+      "hash": "93b5dfaf810e335a",
       "canonical_path": "crate::world::types::ClipFluid"
+    },
+    {
+      "name": "CommandArgumentKind",
+      "path": "crate::command::command_argument::CommandArgumentKind",
+      "hash": "a5907557541253ff",
+      "canonical_path": "crate::command::command_argument::CommandArgumentKind"
     },
     {
       "name": "ConfigEntryKind",
@@ -183,8 +185,7 @@
     {
       "name": "DataMapError",
       "path": "crate::world::data_maps::DataMapError",
-      "hash": "3c338ccd2a00316e",
-      "contract_change": "arismoko/horizon#4199 appends DataMapError::InvalidKey; ordinals 0, 1, 2 remain unchanged; the frozen hash was 38e6144ff0918aa9",
+      "hash": "38e6144ff0918aa9",
       "canonical_path": "crate::world::data_maps::DataMapError"
     },
     {
@@ -337,9 +338,8 @@
     {
       "name": "GameRuleError",
       "path": "crate::world::types::GameRuleError",
-      "hash": "b0678faa207c25fa",
-      "canonical_path": "crate::world::types::GameRuleError",
-      "contract_change": "arismoko/horizon#3316 appends GameRuleError::InvalidRange; ordinals 0, 1, 2 remain unchanged; the frozen hash was e76f57d2c9f945cb"
+      "hash": "e76f57d2c9f945cb",
+      "canonical_path": "crate::world::types::GameRuleError"
     },
     {
       "name": "Hand",
@@ -555,7 +555,7 @@
     {
       "name": "ParticleBlend",
       "path": "crate::particle_groups::ParticleBlend",
-      "hash": "6560ddf9fe1ce5c4",
+      "hash": "47bb6488ff677f03",
       "canonical_path": "crate::particle_groups::ParticleBlend"
     },
     {
@@ -691,6 +691,12 @@
       "path": "crate::world::scheduler::ScheduleError",
       "hash": "bd7d79b5cdfd02ab",
       "canonical_path": "crate::world::scheduler::ScheduleError"
+    },
+    {
+      "name": "ScreenOpening",
+      "path": "crate::client::types::ScreenOpening",
+      "hash": "9ed3c4e52a797d6c",
+      "canonical_path": "crate::client::types::ScreenOpening"
     },
     {
       "name": "Sentiment",
@@ -847,7 +853,7 @@
     {
       "name": "ToastKind",
       "path": "crate::client::types::ToastKind",
-      "hash": "62483c89c21c543d",
+      "hash": "b2ef0bed43ad3826",
       "canonical_path": "crate::client::types::ToastKind"
     },
     {
@@ -890,8 +896,6 @@
   "retired_identities": [
     "crate::client::keyframe_animation::AnimationTarget",
     "crate::client::keyframe_animation::Interpolation",
-    "crate::client::types::ScreenOpening",
-    "crate::command::command_argument::CommandArgumentKind",
     "crate::content::payloads::ConnectionPhase",
     "crate::content::payloads::PayloadDirection",
     "crate::content::payloads::PayloadPhase",

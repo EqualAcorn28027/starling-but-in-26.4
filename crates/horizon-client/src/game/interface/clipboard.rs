@@ -39,6 +39,7 @@ impl Game<'_> {
             return None;
         }
         let m = self.modifiers;
+        // The keys the player holds: Toggle Sprint and Toggle Sneak hold Ctrl and Shift too.
         let held = |keys: [KeyCode; 2]| keys.iter().any(|k| self.physical_keys.contains(k));
         clipboard::edit_shortcut(
             clipboard::shortcut_letter(&event.logical_key, event.physical_key),
@@ -53,6 +54,7 @@ impl Game<'_> {
     /// keys, never `keys`: a latched sprint or sneak toggle puts Control or
     /// Shift in `keys` without the key being down.
     pub(super) fn has_control_down_with_quirk(&self) -> bool {
+        // The keys the player holds: Toggle Sprint holds Ctrl too.
         let held = |keys: [KeyCode; 2]| keys.iter().any(|k| self.physical_keys.contains(k));
         if cfg!(target_os = "macos") {
             self.modifiers.super_key() || held([KeyCode::SuperLeft, KeyCode::SuperRight])
@@ -143,18 +145,6 @@ impl Game<'_> {
             self.creative_screen.scroll = 0.0;
         }
     }
-    /// `EditBox.keyPressed` on the creative search box: the arrows, Home,
-    /// End, Delete and Backspace, word-stepping on
-    /// `hasControlDownWithQuirk`. True when the key handled.
-    pub(super) fn creative_search_key(&mut self, key: KeyCode) -> bool {
-        let before = self.creative_screen.search.value.clone();
-        let (ctrl, shift) = (self.has_control_down_with_quirk(), self.has_shift_down());
-        let handled = self.creative_screen.search.key(key, ctrl, shift);
-        if handled && self.creative_screen.search.value != before {
-            self.creative_screen.scroll = 0.0;
-        }
-        handled
-    }
     /// A backspace in the creative search box: with Ctrl, the whole word
     /// before the caret (`EditBox.deleteWords(-1)`), otherwise one character.
     /// A selection is what it deletes, as in `EditBox.keyPressed`.
@@ -221,7 +211,7 @@ mod tests {
     /// A tick and a frame reach no clipboard, read or write; a click from the window does,
     /// and its copy is what the clipboard holds after.
     #[test]
-    #[ignore = "daily"]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn a_mod_reaches_the_clipboard_only_while_input_is_handled() {
         let reads = Reads::default();
         let mods: mod_api::Mods = vec![ModEntry::new("paste", Box::new(Mod(reads.clone())))].into();
