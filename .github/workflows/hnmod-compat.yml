@@ -39,7 +39,7 @@ jobs:
     outputs:
       shards: ${{ steps.split.outputs.shards }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: The index's native mods, unpacked (no mod code runs)
@@ -54,7 +54,7 @@ jobs:
           else
             echo "shards=$(python3 -I tools/starling/hnmod_fetch.py --shards "${SHARDS:-8}" "$RUNNER_TEMP/mods")" >> "$GITHUB_OUTPUT"
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: mods
           path: ${{ runner.temp }}/mods
@@ -68,10 +68,10 @@ jobs:
       matrix:
         mods: ${{ fromJSON(needs.list.outputs.shards) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: mods
           path: ${{ runner.temp }}/mods
@@ -95,7 +95,7 @@ jobs:
         run: |
           # shellcheck disable=SC2086
           bash tools/starling/hnmod_compat.sh . "$RUNNER_TEMP/mods" "$RUNNER_TEMP/out" $MODS
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: check-${{ strategy.job-index }}
@@ -107,10 +107,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: check-*
           path: ${{ runner.temp }}/results
