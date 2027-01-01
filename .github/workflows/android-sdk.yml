@@ -27,7 +27,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install the NDK build_apk.py pins
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;28.2.13676358" > /dev/null
@@ -79,12 +79,12 @@ jobs:
             done
           done
           echo "A: ${{ steps.source.outcome }}  B: ${{ steps.prebuilt.outcome }}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: android-dylib-toy
           path: ${{ runner.temp }}/a
           if-no-files-found: ignore
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: android-dylib-toy-prebuilt-std
           path: ${{ runner.temp }}/b
@@ -101,11 +101,11 @@ jobs:
       MODS: ${{ inputs.mods || 'accelerateddecay cloudglass' }}
       PROFILE: ${{ inputs.profile || 'quick' }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '25'
@@ -172,13 +172,13 @@ jobs:
           done
           ls -la target/android "$RUNNER_TEMP/native-libs"
           cat "$RUNNER_TEMP/native-libs/native-mods.json"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: starling-preview-dylib-arm64-v8a
           path: target/android/starling-*.apk
           if-no-files-found: ignore
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: native-libs
           path: ${{ runner.temp }}/native-libs
